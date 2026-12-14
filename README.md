@@ -323,11 +323,16 @@ functions skip it. Disable it with `-mllvm -riscv-c906-dynamic-vl=false`.
 ### Optional C906 vector half arithmetic
 
 Use `-march=rv64gc_xtheadvector -mtune=thead-c906 -mllvm -riscv-c906-vector-half`
-for direct load / binary operation / store loops. Add
+for direct load / operation / store loops. Add
 `-Xclang -ffloat16-excess-precision=none -ffp-contract=off` to request
 half-precision operations in C. This opt-in covers addition, subtraction,
-multiplication and division. It leaves the scalar ISA, comparisons, min/max,
-conversions and strict FP functions alone. It does not advertise Zfh.
+multiplication, division, negation, absolute value and sign copying.
+It also handles direct casts between FP16 and FP32, signed i16 or
+unsigned i16. The narrow group for an FP32 conversion can use m1, m2
+or m4. On PCIe the measured conversion issue intervals are 4, 8 and
+16 cycles respectively. Float-to-integer conversions temporarily select
+round-toward-zero and restore FRM. Comparisons, min/max and strict FP
+functions keep the original path. This option does not advertise Zfh.
 For LTO and ThinLTO also pass `-Wl,-mllvm,-riscv-c906-vector-half` at
 link time. With LLVM 23.1.7 avoid combining `-ffp-model=strict` and
 `-Xclang -ffloat16-excess-precision=none` on scalar targets without Zfh.

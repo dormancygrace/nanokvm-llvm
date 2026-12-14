@@ -285,7 +285,16 @@ if grep -Fq 'th.vf' half-off.s; then exit 1; fi
   -S "$d/half.c" -o half-strict.s
 "$cc" "${isa[@]}" "${xt[@]}" "${hf[@]}" -O3 -mllvm -riscv-c906-vector-half \
   -DNEGATIVE -S "$d/half.c" -o half-other.s
-if grep -Fq 'th.vf' half-strict.s half-other.s; then exit 1; fi
+if grep -Fq 'th.vf' half-strict.s; then exit 1; fi
+for name in other chain; do
+  sed -n "/^$name:/,/^\.Lfunc_end/p" half-other.s >half-neg.s
+  test -s half-neg.s
+  if grep -Fq 'th.vf' half-neg.s; then exit 1; fi
+done
+sed -n '/^convert:/,/^\.Lfunc_end/p' half-other.s >half-convert.s
+grep -Fq 'th.vfncvt.f.f.v' half-convert.s
+"$cc" "${isa[@]}" "${xt[@]}" "${hf[@]}" -O3 -DNEGATIVE -S "$d/half.c" -o half-disabled.s
+if grep -Fq 'th.vf' half-disabled.s; then exit 1; fi
 for level in 2 3; do
   "$cc" "${isa[@]}" "${xt[@]}" "${hf[@]}" -O"$level" -mllvm -riscv-c906-vector-half -c "$d/half.c" -o half.o
   "$tool/bin/llvm-objdump" -d -M no-aliases half.o >half.dump
