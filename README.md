@@ -71,7 +71,8 @@ Widening MAC needs a destination group of at least m2. The default
 `-mllvm -riscv-c906-lmul=2` or `-mllvm -riscv-c906-auto-lmul`. The loop
 vectorizer must still pick a wide enough group.
 
-Auto LMUL estimates the peak number of locally live integer values,
+Auto LMUL estimates local integer pressure in narrow input groups, includes
+single-block recurrences and live-outs, accounts for widening,
 counts physical vector groups and reserves space for masks and temporary
 values. It considers a smaller epilogue group for simple byte and halfword
 binary streams. This favors long runs at a code size and short-run cost.
@@ -247,6 +248,8 @@ the high byte of a 16-bit sum of unsigned byte products over two to four
 consecutive fields. For example, `(77*r + 150*g + 29*b) >> 8` on packed RGB
 can use a 16-pixel segment load, widening multiply-accumulate and a
 narrowing shift. It validates all lanes independently of the width hint.
+For two fields with a unit coefficient the compiler leaves width selection
+to LLVM because the packed expression can lose a multiply.
 The scheduling reference for explicit
 tuple pseudos remains a hot byte stream.
 
