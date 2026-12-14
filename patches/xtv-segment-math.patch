@@ -11,10 +11,10 @@ index a787beb..b40ea16 100644
            FPM.addPass(C906LastPolicy(*this));
          }
 diff --git a/llvm/lib/Target/RISCV/RISCVXTVInterleave.h b/llvm/lib/Target/RISCV/RISCVXTVInterleave.h
-index c5613cf..bcde209 100644
+index c5613cf..563f769 100644
 --- a/llvm/lib/Target/RISCV/RISCVXTVInterleave.h
 +++ b/llvm/lib/Target/RISCV/RISCVXTVInterleave.h
-@@ -184,6 +184,237 @@ struct XTVSegment {
+@@ -184,6 +184,241 @@ struct XTVSegment {
    }
  };
  
@@ -245,14 +245,18 @@ index c5613cf..bcde209 100644
 +      addStringMetadataToLoop(L, "llvm.loop.interleave.count", 1);
 +      Changed = true;
 +    }
-+    return Changed ? PreservedAnalyses::none() : PreservedAnalyses::all();
++    if (!Changed)
++      return PreservedAnalyses::all();
++    PreservedAnalyses PA;
++    PA.preserveSet<CFGAnalyses>();
++    return PA;
 +  }
 +};
 +
  static bool lowerXTVSegments(Function &F) {
    bool Changed = false;
    for (auto &BB : F) {
-@@ -196,7 +427,7 @@ static bool lowerXTVSegments(Function &F) {
+@@ -196,7 +431,7 @@ static bool lowerXTVSegments(Function &F) {
        Changed |= XTVSegment::split(L);
      for (auto &I : make_early_inc_range(BB))
        if (auto *S = dyn_cast<StoreInst>(&I))
