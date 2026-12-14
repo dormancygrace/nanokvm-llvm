@@ -25,10 +25,18 @@ index 0ef20f4..c6271c0 100644
  unsigned autoC906Width(const Function &F);
  bool c906UseShortTail(const Function &F);
 diff --git a/llvm/lib/Target/RISCV/RISCVXTheadVector071.h b/llvm/lib/Target/RISCV/RISCVXTheadVector071.h
-index 01164b9..b5b020f 100644
+index 01164b9..de68cb2 100644
 --- a/llvm/lib/Target/RISCV/RISCVXTheadVector071.h
 +++ b/llvm/lib/Target/RISCV/RISCVXTheadVector071.h
-@@ -84,6 +84,7 @@ unsigned getC906LMUL() {
+@@ -13,6 +13,7 @@
+ #define LLVM_LIB_TARGET_RISCV_XTHEADVECTOR071_H
+ #include "RISCVTargetTransformInfo.h"
+ #include "llvm/Analysis/AssumptionCache.h"
++#include "llvm/Analysis/CFG.h"
+ #include "llvm/Analysis/LoopInfo.h"
+ #include "llvm/Analysis/ScalarEvolution.h"
+ #include "llvm/Analysis/ScalarEvolutionExpressions.h"
+@@ -84,6 +85,7 @@ unsigned getC906LMUL() {
  static cl::opt<bool>
      C906Auto("riscv-c906-auto-lmul", cl::Hidden, cl::init(false),
               cl::desc("Estimate C906 fixed vector width from IR"));
@@ -36,19 +44,28 @@ index 01164b9..b5b020f 100644
  unsigned chooseC906LMUL(const Function &F) {
    if (F.hasFnAttribute("c906-clip-tail"))
      return 2;
-@@ -96,7 +97,72 @@ unsigned chooseC906LMUL(const Function &F) {
+@@ -95,8 +97,86 @@ unsigned chooseC906LMUL(const Function &F) {
+   unsigned Demand = 0, Chosen = 1;
    for (const BasicBlock &B : F) {
      unsigned Loads = 0, Stores = 0, ALU = 0, Rec = 0, Expand = 1;
-     bool Rotate = false, FP = false;
-+    // Approximate a single block in units of the narrowest input stream.
+-    bool Rotate = false, FP = false;
++    bool Rotate = false, FP = false, MayScalarize = false;
++    // Approximate a single block in units of the narrowest memory stream.
 +    // Include recurrence PHIs from entry and keep live-outs/backedge values
 +    // through exit. Ignore address inductions and pre-vectorized IR.
 +    DenseMap<const Instruction *, unsigned> Uses, Live;
 +    unsigned Narrow = 64, Pressure = 0, Peak = 0;
      for (const Instruction &I : B) {
-+      if (isa<LoadInst>(I) && I.getType()->isIntegerTy())
-+        Narrow =
-+            std::min(Narrow, std::max(8u, I.getType()->getIntegerBitWidth()));
++      // Select trees and calls (including integer abs) can fall back
++      // to per-lane code. Do not force a wider VF for these blocks.
++      MayScalarize |= isa<SelectInst, CallBase>(I) && !isa<DbgInfoIntrinsic>(I);
++      Type *MemTy = nullptr;
++      if (auto *S = dyn_cast<StoreInst>(&I))
++        MemTy = S->getValueOperand()->getType();
++      else if (isa<LoadInst>(I))
++        MemTy = I.getType();
++      if (MemTy && MemTy->isIntegerTy())
++        Narrow = std::min(Narrow, std::max(8u, MemTy->getIntegerBitWidth()));
 +      if (!isa<PHINode>(I))
 +        for (const Value *V : I.operands())
 +          if (auto *Def = dyn_cast<Instruction>(V))
@@ -85,7 +102,13 @@ index 01164b9..b5b020f 100644
 +        continue;
 +      auto *Next = dyn_cast<BinaryOperator>(P.getIncomingValue(Index));
 +      if (!Next || Next->getOpcode() != Instruction::Add ||
-+          Next->getOperand(0) != &P || !isa<ConstantInt>(Next->getOperand(1)))
++          Next->getOperand(0) != &P || !isa<ConstantInt>(Next->getOperand(1)) ||
++          llvm::any_of(P.users(), [&](const User *U) {
++            return U != Next && !isa<GetElementPtrInst, ICmpInst>(U);
++          }) ||
++          llvm::any_of(Next->users(), [&](const User *U) {
++            return U != &P && !isa<GetElementPtrInst, ICmpInst>(U);
++          }))
 +        track(P);
 +    }
 +    for (const Instruction &I : B) {
@@ -109,7 +132,7 @@ index 01164b9..b5b020f 100644
        if (const auto *L = dyn_cast<LoadInst>(&I)) {
          Loads += L->isSimple();
          FP |= L->getType()->isFloatingPointTy();
-@@ -104,8 +170,6 @@ unsigned chooseC906LMUL(const Function &F) {
+@@ -104,8 +184,6 @@ unsigned chooseC906LMUL(const Function &F) {
          Stores += S->isSimple();
        } else if (isa<BinaryOperator>(I)) {
          ++ALU;
@@ -118,7 +141,7 @@ index 01164b9..b5b020f 100644
        } else if (const auto *C = dyn_cast<IntrinsicInst>(&I)) {
          Rotate |= C->getIntrinsicID() == Intrinsic::fshl ||
                    C->getIntrinsicID() == Intrinsic::fshr;
-@@ -129,6 +193,12 @@ unsigned chooseC906LMUL(const Function &F) {
+@@ -129,6 +207,17 @@ unsigned chooseC906LMUL(const Function &F) {
        M = 2;
      else if (Expand == 2 || (!Stores && Loads == 2 && Rec <= 2))
        M = 8;
@@ -126,12 +149,17 @@ index 01164b9..b5b020f 100644
 +    // widening or copies.
 +    // The widest result is limited to m8, so a doubled element width
 +    // can have at most m4 worth of input lanes.
-+    while (M > 1 && (Peak + 2) * std::min(M, 8u / Expand) > 32)
++    // At m1 LV stops maximizing bandwidth and sizes by the widest type.
++    // Keep bandwidth selection for widening loops and let LV check the
++    // actual group sizes. The explicit cap below can still request m1.
++    unsigned Floor = Expand > 1 && !MayScalarize ? 2 : 1;
++    while (M > Floor &&
++           (Peak + 2) * std::min(M, std::max(1u, 8u / Expand)) > 32)
 +      M /= 2;
      if (Weight > Demand || (Weight == Demand && M < Chosen)) {
        Demand = Weight;
        Chosen = M;
-@@ -142,7 +212,10 @@ unsigned autoC906Width(const Function &F) {
+@@ -142,7 +231,10 @@ unsigned autoC906Width(const Function &F) {
  bool c906UseShortTail(const Function &F) {
    if (F.hasFnAttribute("c906-clip-tail"))
      return true;
@@ -143,7 +171,7 @@ index 01164b9..b5b020f 100644
      return false;
    // A resumed FindIV epilogue no longer starts at lane zero. The TTI
    // hook is per function, so suppress it before considering other loops.
-@@ -150,6 +223,28 @@ bool c906UseShortTail(const Function &F) {
+@@ -150,6 +242,32 @@ bool c906UseShortTail(const Function &F) {
      if (MDNode *ID = B.getTerminator()->getMetadata(LLVMContext::MD_loop))
        if (findOptionMDForLoopID(ID, "llvm.loop.c906.last"))
          return false;
@@ -151,10 +179,9 @@ index 01164b9..b5b020f 100644
 +  // Give the vectorizer a smaller group for the remaining binary work.
 +  // Word streams showed excessive code growth for this strategy.
 +  if (M >= 4) {
-+    unsigned Stores = 0, Loops = 0;
++    unsigned Stores = 0;
 +    bool Narrow = false;
 +    for (const auto &BB : F) {
-+      Loops += BB.getTerminator()->getMetadata(LLVMContext::MD_loop) != nullptr;
 +      for (const auto &I : BB)
 +        if (auto *S = dyn_cast<StoreInst>(&I)) {
 +          ++Stores;
@@ -166,8 +193,13 @@ index 01164b9..b5b020f 100644
 +                   isa<LoadInst>(Op->getOperand(1));
 +        }
 +    }
-+    if (Loops == 1 && Stores == 1 && Narrow)
-+      return true;
++    if (Stores == 1 && Narrow) {
++      // Loop metadata is optional. Count CFG backedges, including loops
++      // whose latch has no hints or progress annotation.
++      SmallVector<std::pair<const BasicBlock *, const BasicBlock *>, 2> Edges;
++      FindFunctionBackedges(F, Edges);
++      return Edges.size() == 1;
++    }
 +  }
    // The scalar cleanup cost dominates for byte copies and rotates. Avoid
    // cloning reductions whose small epilogues would legalize back to scalar.

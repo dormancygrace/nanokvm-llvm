@@ -71,10 +71,13 @@ Widening MAC needs a destination group of at least m2. The default
 `-mllvm -riscv-c906-lmul=2` or `-mllvm -riscv-c906-auto-lmul`. The loop
 vectorizer must still pick a wide enough group.
 
-Auto LMUL estimates local integer pressure in narrow input groups, includes
+Auto LMUL estimates local integer pressure in units of the narrowest load or store, includes
 single-block recurrences and live-outs, accounts for widening,
 counts physical vector groups and reserves space for masks and temporary
-values. It considers a smaller epilogue group for simple byte and halfword
+values. For simple widening arithmetic the pressure heuristic stops at m2
+so LLVM can still maximize bandwidth. A select or call can lead to per-lane
+code, so these blocks keep the lower limit of m1. The smaller epilogue
+group is considered in single-loop functions for simple byte and halfword
 binary streams. This favors long runs at a code size and short-run cost.
 An explicit LMUL cap still applies. Supply the option to the linker as
 well for ThinLTO.

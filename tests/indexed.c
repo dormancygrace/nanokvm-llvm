@@ -71,6 +71,10 @@ PROTO(masked, B, U) {
 #endif
 
 #ifndef ORACLE
+// Exact multiple of VF so optsize can vectorize without a scalar epilogue.
+void fixed(U *restrict d, const U *a, const B *x) {
+  for (unsigned long i = 0; i < 1024; ++i) d[i] = a[x[i]];
+}
 TABLE(reverse, U, U, B) {
   for (unsigned long i = n; i--;) d[i] = a[x[i]];
 }

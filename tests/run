@@ -108,7 +108,18 @@ for cap in auto 2; do
     test "$(groups words)" = 'e32,m4'
     test "$(groups widen)" = 'e16,m8'
     test "$(groups fold)" = $'e16,m4\ne32,m8'
-    grep -Fq th.vwmulu.vv auto-lmul.s
+    sed -n '/^fold:/,/^\.Lfunc_end/p' auto-lmul.s >fold.s
+    grep -Fq th.vwmulu.vv fold.s
+    # The 4x reduction keeps VF 32. The 2x sum really hits the pressure
+    # cap (m2/m4 instead of m4/m8), and two loops preclude byte cleanup.
+    test "$(groups dot8)" = 'e32,m8'
+    test "$(groups pressure)" = $'e16,m2\ne32,m4'
+    test "$(groups two)" = $'e8,m4\ne32,m4'
+    "$cc" "${isa[@]}" "${xt[@]}" -O3 "${flags[@]}" -S -emit-llvm "$d/auto-lmul.c" -o auto-lmul.ll
+    for pair in dot8:32 pressure:16 sad:4; do
+      sed -n "/^define .*@${pair%:*}(/,/^}/p" auto-lmul.ll >part.ll
+      grep -Fq "load <${pair#*:} x i" part.ll
+    done
   else
     test "$(groups bytes)" = 'e8,m2'
   fi
@@ -233,6 +244,26 @@ for level in 2 3; do
   done
   "$ld" -static start.o indexed-ref.o lut.o -o "lut-$level"
   "$emu" -cpu c906fdv "./lut-$level"
+done
+# A full m1 byte index makes even the reverse shuffle legal. Check the
+# exact same vectorized streams with and without the experimental policy.
+for policy in default explicit; do
+  flags=(-mllvm -force-vector-width=16 -mllvm -riscv-c906-lmul=4)
+  if [[ $policy == explicit ]]; then flags+=(-mllvm -riscv-c906-index-loads); fi
+  for opt in -O3 -Os; do
+    "$cc" "${isa[@]}" "${xt[@]}" "$opt" "${flags[@]}" -S -emit-llvm "$d/indexed.c" -o forced.ll
+    names=(fixed)
+    if [[ $opt == -O3 ]]; then names+=(reverse stepin stepout); fi
+    for name in "${names[@]}"; do
+      sed -n "/^define .*@$name(/,/^}/p" forced.ll >part.ll
+      grep -Eq 'load <(16|32) x i8>' part.ll
+      if [[ $policy == explicit || ($name == fixed && $opt == -O3) ]]; then
+        grep -Fq '@llvm.masked.gather.v16i32' part.ll
+      elif grep -Fq '@llvm.masked.gather' part.ll; then
+        exit 1
+      fi
+    done
+  done
 done
 for mode in off size; do
   flags=(-O3 -mllvm -riscv-c906-index-loads=false)
@@ -376,15 +407,17 @@ sed -n '/^join:/,/^\.Lfunc_end/p' segment-default.s >part.s
 grep -Fq 'th.vsseg3e.v' part.s
 segcc -emit-llvm -o segment-default.ll
 # Check the specific functions executed by the unforced runtime oracle.
-"$cc" "${isa[@]}" "${xt[@]}" -O3 -c "$d/auto-segments.c" -o weighted.o
-"$tool/bin/llvm-objdump" -d -M no-aliases weighted.o >weighted.dump
-for item in gray2:2 blend:2 gray:3 gray4:4; do
-  sed -n "/<${item%:*}>:/,/^$/p" weighted.dump >part.dump
-  grep -Fq "th.vlseg${item#*:}e.v" part.dump
-  grep -Fq 'th.vwmaccu.vx' part.dump
+for level in 2 3; do
+  "$cc" "${isa[@]}" "${xt[@]}" -O"$level" -c "$d/auto-segments.c" -o weighted.o
+  "$tool/bin/llvm-objdump" -d -M no-aliases weighted.o >weighted.dump
+  for item in gray2:2 blend:2 gray:3 gray4:4; do
+    sed -n "/<${item%:*}>:/,/^$/p" weighted.dump >part.dump
+    grep -Fq "th.vlseg${item#*:}e.v" part.dump
+    grep -Fq 'th.vwmaccu.vx' part.dump
+  done
+  "$ld" -static start.o auto-segments-ref.o weighted.o -o "weighted-$level"
+  "$emu" -cpu c906fdv "./weighted-$level"
 done
-"$ld" -static start.o auto-segments-ref.o weighted.o -o weighted
-"$emu" -cpu c906fdv ./weighted
 sed -n '/^define .*@biased(/,/^}/p' segment-default.ll >part.ll
 grep -Fq 'load <24 x i8>' part.ll
 # LV may choose VF 16 for a pair even without a hint. Inspect its input.
@@ -394,7 +427,7 @@ python3 - <<'PY'
 import re
 from pathlib import Path
 log = Path('weighted.log').read_text()
-for name in ['gray2', 'low', 'high']:
+for name in ['gray2', 'low', 'high', 'wrong_shift', 'signed_fields', 'gray5', 'offset']:
     dump = log.split('LoopVectorizePass on ' + name + ' ***')[1].split('*** IR Dump')[0]
     body = dump.split('@' + name + '(')[1].split('}')[0]
     loop = re.search(r'!llvm.loop (!\d+)', body)[1]
@@ -471,6 +504,13 @@ for level in 2 3; do
     "$cc" "${isa[@]}" "${xt[@]}" -O"$level" "${flags[@]}" -c "$d/product-tail.c" -o product.o
     "$ld" --lto-O"$level" -mllvm -mattr=+m,+a,+f,+d,+c,+xtheadvector \
       -mllvm -verify-machineinstrs -static start.o product-ref.o product.o -o "$out"
+    "$tool/bin/llvm-objdump" -d -M no-aliases "$out" >product.dump
+    for pair in q7:8 q15:16 q31:32; do
+      for suffix in '' x; do
+        sed -n "/<${pair%:*}$suffix>:/,/^$/p" product.dump >part.dump
+        grep -Eq "th\.vsetvli[[:space:]]+zero, [ast][0-9]+, e${pair#*:}, m1" part.dump
+      done
+    done
     "$emu" -cpu c906fdv "./$out"
   done
 done
