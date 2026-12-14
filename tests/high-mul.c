@@ -34,13 +34,50 @@ typedef unsigned long L;
 HIGH(sv, int, int, a[i])
 HIGH(uv, U, U, a[i])
 HIGH(mv, int, U, a[i])
+HIGH(vm, U, int, a[i])
 HIGH(sx, int, int, k)
 HIGH(ux, U, U, k)
 HIGH(ms, int, U, k)
 HIGH(mu, U, int, k)
+typedef unsigned char B;
+typedef unsigned short H;
+#ifdef ORACLE
+#define CASE(F, D, W, A, B, K)                                                 \
+  extern void F(D *, const A *, const B *, U);                                 \
+  static int check_##F(void) {                                                 \
+    A a[35];                                                                   \
+    B b[35];                                                                   \
+    D d[35];                                                                   \
+    for (U i = 0; i < 35; i++) {                                               \
+      a[i] = i * 0x9e3779b97f4a7c15UL;                                         \
+      b[i] = ~((L)i * 0x45a37a977c14b1UL);                                     \
+    }                                                                          \
+    F(d, a, b, 35);                                                            \
+    for (U i = 0; i < 35; i++)                                                 \
+      if (d[i] != (D)(((W)a[i] * b[i]) >> K))                                  \
+        return 1;                                                              \
+    return 0;                                                                  \
+  }
+#else
+#define CASE(F, D, W, A, B, K)                                                 \
+  void F(D *restrict d, const A *a, const B *b, U n) {                         \
+    for (U i = 0; i < n; i++)                                                  \
+      d[i] = (W)a[i] * b[i] >> K;                                              \
+  }
+#endif
+CASE(e8, B, unsigned short, B, B, 8)
+CASE(e16, H, int, short, short, 16)
+CASE(e64, L, unsigned __int128, L, L, 64)
+CASE(lo, U, L, U, U, 31)
+CASE(hi, U, L, U, U, 33)
+CASE(shorter, U, L, short, U, 32)
+CASE(truncated, H, L, U, U, 32)
 #ifdef ORACLE
 int main(void) {
+  if (check_e8() || check_e16() || check_e64() || check_lo() || check_hi() ||
+      check_shorter() || check_truncated())
+    return 2;
   return check_sv() || check_uv() || check_mv() || check_sx() || check_ux() ||
-         check_ms() || check_mu();
+         check_ms() || check_mu() || check_vm();
 }
 #endif

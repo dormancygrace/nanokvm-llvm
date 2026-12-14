@@ -1,5 +1,16 @@
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 typedef _Float16 H;
+#ifdef NEGATIVE
+void other(H *restrict d, const H *a, const H *b, unsigned n) {
+  for (unsigned i = 0; i < n; ++i) d[i] = a[i] < b[i] ? a[i] : b[i];
+}
+void chain(H *restrict d, const H *a, const H *b, unsigned n) {
+  for (unsigned i = 0; i < n; ++i) d[i] = a[i] * b[i] + a[i];
+}
+void convert(H *restrict d, const float *a, unsigned n) {
+  for (unsigned i = 0; i < n; ++i) d[i] = (H)a[i];
+}
+#else
 #ifdef ORACLE
 #define BINARY(name, op)                                                       \
   extern void name(H *, const H *, const H *, unsigned);                       \
@@ -36,4 +47,5 @@ BINARY(hdiv, /)
 int main(void) {
   return check_hadd() || check_hsub() || check_hmul() || check_hdiv();
 }
+#endif
 #endif
