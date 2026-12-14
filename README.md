@@ -63,6 +63,7 @@ authentication or nonce management.
 | xtv-mask-carry | C906 mask copies, vector configuration reuse and scan threshold |
 | xtv-scalar | Integer vector-scalar and immediate operands, SEW-aware multiply latency |
 | xtv-wide-mac | Widening multiply-add on loaded accumulators at destination LMUL ≥ 2 |
+| xtv-narrow | Narrowing shifts inside integer vector expressions |
 
 Widening MAC needs a destination group of at least m2. The default
 128-bit vector width (m1) is too small. Use

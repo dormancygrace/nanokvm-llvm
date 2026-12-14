@@ -1,0 +1,202 @@
+--- a/llvm/include/llvm/IR/IntrinsicsXTV.td
++++ b/llvm/include/llvm/IR/IntrinsicsXTV.td
+@@ -107,6 +107,18 @@
+   def int_xtheadvector_#op : Intrinsic<[llvm_anyvector_ty],
+       [LLVMMatchType<0>, llvm_i64_ty, llvm_anyvector_ty, llvm_i64_ty],
+       [IntrHasSideEffects, ImmArg<ArgIndex<3>>]>;
++foreach op = ["vnsrl_vi", "vnsra_vi"] in
++  def int_xtheadvector_#op : Intrinsic<[llvm_anyvector_ty],
++      [llvm_anyvector_ty, llvm_i64_ty, llvm_i64_ty],
++      [IntrHasSideEffects, ImmArg<ArgIndex<1>>, ImmArg<ArgIndex<2>>]>;
++foreach op = ["vnsrl_vx", "vnsra_vx"] in
++  def int_xtheadvector_#op : Intrinsic<[llvm_anyvector_ty],
++      [llvm_anyvector_ty, llvm_i64_ty, llvm_i64_ty],
++      [IntrHasSideEffects, ImmArg<ArgIndex<2>>]>;
++foreach op = ["vnsrl_vv", "vnsra_vv"] in
++  def int_xtheadvector_#op : Intrinsic<[llvm_anyvector_ty],
++      [llvm_anyvector_ty, LLVMMatchType<0>, llvm_i64_ty],
++      [IntrHasSideEffects, ImmArg<ArgIndex<2>>]>;
+ def int_xtheadvector_vslidedown_vx : Intrinsic<[llvm_anyvector_ty],
+     [LLVMMatchType<0>, llvm_i64_ty, llvm_i64_ty],
+     [IntrHasSideEffects, ImmArg<ArgIndex<2>>]>;
+--- a/llvm/lib/Target/RISCV/RISCVISelDAGToDAG.cpp
++++ b/llvm/lib/Target/RISCV/RISCVISelDAGToDAG.cpp
+@@ -1163,8 +1163,9 @@
+         report_fatal_error("invalid e8 FP operation");
+       bool WideMAC = Kind == 'F' || Kind == 'T';
+       bool Wide = WideMAC || Kind == 'W';
+-      if (Wide && (Group == 3 || Type >= 12))
+-        report_fatal_error("invalid widening group");
++      bool Narrow = Kind == 'N' || Kind == 'n' || Kind == 'r';
++      if ((Wide || Narrow) && (Group == 3 || Type >= 12))
++        report_fatal_error("invalid widening or narrowing group");
+       // A scalable i8 carrier denotes a complete group. Never select a
+       // register class based solely on an untrusted immediate in input IR.
+       static constexpr MVT Groups[] = {MVT::nxv8i8, MVT::nxv16i8,
+@@ -1180,14 +1181,14 @@
+         bool Mask = Kind == 'P' || Kind == 'J' || Kind == 'K' ||
+                     (Kind == 'D' && I == 3) ||
+                     (Kind == 'G' && I == 4) || (Kind == 'M' && I == 5);
+-        if (VT.isVector() && VT != (Mask ? MVT::nxv8i1 : Groups[Group + (WideMAC && I == 2)]))
++        if (VT.isVector() && VT != (Mask ? MVT::nxv8i1 : Groups[Group + ((WideMAC || Narrow) && I == 2)]))
+           report_fatal_error("invalid XTheadVector operand register group");
+         if (Kind=='I' && I==3 && !isInt<5>(int64_t(Node->getConstantOperandVal(I))))
+           report_fatal_error("invalid XTheadVector signed immediate");
+         SDValue Arg=Node->getOperand(I);
+-        if (Kind == 'Q' && I == 3 && !isUInt<5>(Node->getConstantOperandVal(I)))
++        if ((Kind == 'Q' || Kind == 'N') && I == 3 && !isUInt<5>(Node->getConstantOperandVal(I)))
+           report_fatal_error("invalid XTheadVector shift immediate");
+-        if ((Kind=='I' || Kind=='Q') && I==3) Arg=CurDAG->getTargetConstant(Node->getConstantOperandVal(I),DL,XLenVT);
++        if ((Kind=='I' || Kind=='Q' || Kind=='N') && I==3) Arg=CurDAG->getTargetConstant(Node->getConstantOperandVal(I),DL,XLenVT);
+         Ops.push_back(Arg);
+       }
+       Ops.push_back(CurDAG->getTargetConstant(Type,DL,XLenVT));
+--- a/llvm/lib/Target/RISCV/RISCVSchedC906.td
++++ b/llvm/lib/Target/RISCV/RISCVSchedC906.td
+@@ -98,9 +98,15 @@
+     TH_VSSUBU_VV, TH_VSSUBU_VX, TH_VSSUB_VV, TH_VSSUB_VX,
+     TH_VSUB_VV, TH_VSUB_VX, TH_VXOR_VI, TH_VXOR_VV,
+     TH_VXOR_VX)>;
++// The source occupies 2*LMUL and the measured issue interval is 4*LMUL.
++foreach m = [1, 2, 4] in
++  foreach op = ["WriteVNShiftV", "WriteVNShiftI", "WriteVNShiftX"] in
++    def : C906Pipe<!cast<SchedWrite>(op#"_M"#m), !mul(4,m), C906VL, !mul(4,m)>;
++def : InstRW<[WriteVNShiftV_M1], (instrs TH_VNSRA_VV, TH_VNSRL_VV)>;
++def : InstRW<[WriteVNShiftI_M1], (instrs TH_VNSRA_VI, TH_VNSRL_VI)>;
++def : InstRW<[WriteVNShiftX_M1], (instrs TH_VNSRA_VX, TH_VNSRL_VX)>;
+ def : InstRW<[WriteVShiftV_M1], (instrs
+-    TH_VNSRA_VI, TH_VNSRA_VV, TH_VNSRA_VX, TH_VNSRL_VI,
+-    TH_VNSRL_VV, TH_VNSRL_VX, TH_VSLL_VI, TH_VSLL_VV,
++    TH_VSLL_VI, TH_VSLL_VV,
+     TH_VSLL_VX, TH_VSRA_VI, TH_VSRA_VV, TH_VSRA_VX,
+     TH_VSRL_VI, TH_VSRL_VV, TH_VSRL_VX)>;
+ def : InstRW<[WriteVFALUV_M1_E32], (instrs
+--- a/llvm/lib/Target/RISCV/RISCVXTV.def
++++ b/llvm/lib/Target/RISCV/RISCVXTV.def
+@@ -132,3 +132,9 @@
+ XTV(VWMACCU_VX, vwmaccu_vx, T)
+ XTV(VWMACCSU_VX, vwmaccsu_vx, T)
+ XTV(VWMACCUS_VX, vwmaccus_vx, T)
++XTV(VNSRA_VI, vnsra_vi, N)
++XTV(VNSRL_VI, vnsrl_vi, N)
++XTV(VNSRA_VX, vnsra_vx, n)
++XTV(VNSRL_VX, vnsrl_vx, n)
++XTV(VNSRA_VV, vnsra_vv, r)
++XTV(VNSRL_VV, vnsrl_vv, r)
+--- a/llvm/lib/Target/RISCV/RISCVXTVPseudos.td
++++ b/llvm/lib/Target/RISCV/RISCVXTVPseudos.td
+@@ -1391,3 +1391,24 @@
+         (ins W:$old, GPR:$x, RC:$y, uimm5:$vtype), []>,
+         Sched<[!cast<SchedWrite>("WriteVIWMulAddX_M"#g)]>;
+ }
++
++// A narrowing source spans twice the destination group. The M8 entry
++// only fills the opcode table. ISel rejects it before selection.
++let hasSideEffects = 1, mayLoad = 0, mayStore = 0,
++    Constraints = "@earlyclobber $dst" in
++foreach m = [1, 2, 4, 8] in {
++  defvar RC = !cast<RegisterClass>(!if(!eq(m, 1), "VRNoV0", "VRM"#m#"NoV0"));
++  defvar W = !cast<RegisterClass>("VRM"#!if(!eq(m, 8), 8, !mul(m, 2))#"NoV0");
++  defvar g = !if(!eq(m, 8), 4, m);
++  foreach op = ["VNSRL", "VNSRA"] in {
++    def PseudoXTV_#op#_VI_M#m : Pseudo<(outs RC:$dst),
++        (ins W:$src, uimm5:$shift, uimm5:$vtype), []>,
++        Sched<[!cast<SchedWrite>("WriteVNShiftI_M"#g)]>;
++    def PseudoXTV_#op#_VX_M#m : Pseudo<(outs RC:$dst),
++        (ins W:$src, GPR:$shift, uimm5:$vtype), []>,
++        Sched<[!cast<SchedWrite>("WriteVNShiftX_M"#g)]>;
++    def PseudoXTV_#op#_VV_M#m : Pseudo<(outs RC:$dst),
++        (ins W:$src, RC:$shift, uimm5:$vtype), []>,
++        Sched<[!cast<SchedWrite>("WriteVNShiftV_M"#g)]>;
++  }
++}
+--- a/llvm/lib/Target/RISCV/RISCVXTheadVector071.h
++++ b/llvm/lib/Target/RISCV/RISCVXTheadVector071.h
+@@ -713,6 +713,57 @@
+     Width = SEW;
+     return D;
+   }
++  // Fold a shift followed by truncation inside a narrow expression.
++  // A final truncating store already has its own width in RVV 0.7.1.
++  unsigned narrow(TruncInst *Tr) {
++    if (M > 4 || SEW > 32 ||
++        Tr->getSrcTy()->getScalarSizeInBits() != 2 * SEW)
++      return 0;
++    auto *Shift = dyn_cast<BinaryOperator>(Tr->getOperand(0));
++    bool Arith = Shift && Shift->getOpcode() == Instruction::AShr;
++    if (Shift && !Arith && Shift->getOpcode() != Instruction::LShr)
++      return 0;
++    auto *Src = dyn_cast<LoadInst>(Shift ? Shift->getOperand(0)
++                                        : Tr->getOperand(0));
++    if (!Src || !canSink(Src))
++      return 0;
++    unsigned Ptr = input(Src->getPointerOperand());
++    if (!Ptr)
++      return 0;
++    using namespace Intrinsic;
++    ID Op = Arith ? xtheadvector_vnsra_vi : xtheadvector_vnsrl_vi;
++    unsigned Amount = 0;
++    if (Shift) {
++      Value *V = Shift->getOperand(1);
++      if (Value *X = getSplatValue(V)) {
++        if (isa<UndefValue>(X))
++          return 0;
++        auto *C = dyn_cast<ConstantInt>(X);
++        if (C && isUInt<5>(C->getZExtValue()))
++          Amount = C->getZExtValue();
++        else {
++          Op = Arith ? xtheadvector_vnsra_vx : xtheadvector_vnsrl_vx;
++          if (!(Amount = input(X)))
++            return 0;
++        }
++      } else {
++        auto *Ext = dyn_cast<ZExtInst>(V);
++        if (!Ext || Ext->getSrcTy() != Tr->getType())
++          return 0;
++        Op = Arith ? xtheadvector_vnsra_vv : xtheadvector_vnsrl_vv;
++        if (!(Amount = emit(Ext->getOperand(0))))
++          return 0;
++      }
++    }
++    unsigned Wide = alloc(), D = alloc();
++    Width = 2 * SEW;
++    Group = 2 * M;
++    scalarOp(7, 7, 1, Wide, Ptr);
++    Width = SEW;
++    Group = M;
++    record(Op, D, Wide, Amount);
++    return D;
++  }
+   unsigned build(Value *V) {
+     if (auto *LI = dyn_cast<LoadInst>(V))
+       return load(LI);
+@@ -753,6 +804,8 @@
+     bool Unary = false, FMA = false;
+     int Code = -1;
+     switch (I->getOpcode()) {
++    case Instruction::Trunc:
++      return narrow(cast<TruncInst>(I));
+     case Instruction::BitCast:
+       if (!I->getOperand(0)->hasOneUse())
+         return 0;
+@@ -1033,6 +1086,8 @@
+       if (Shape == 'W' || Shape == 'F' || Shape == 'T')
+         Types.push_back(ScalableVectorType::get(B.getInt8Ty(), O.M * 16));
+       Types.push_back(T);
++      if (Shape == 'N' || Shape == 'n' || Shape == 'r')
++        Types.push_back(ScalableVectorType::get(B.getInt8Ty(), O.M * 16));
+       SmallVector<Value *> Args;
+       switch (Shape) {
+       case 'L':
+@@ -1054,9 +1109,11 @@
+         break;
+       case 'Z':
+         break;
++      case 'n':
+       case 'H':
+         Args.append({Values[O.A], B.CreateZExtOrTrunc(Inputs[O.B - 1], B.getInt64Ty())});
+         break;
++      case 'N':
+       case 'Q':
+       case 'I':
+         Args.append({Values[O.A], B.getInt64(int64_t(int32_t(O.B)))});
