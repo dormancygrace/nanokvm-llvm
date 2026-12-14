@@ -25,7 +25,7 @@ index 0ef20f4..c6271c0 100644
  unsigned autoC906Width(const Function &F);
  bool c906UseShortTail(const Function &F);
 diff --git a/llvm/lib/Target/RISCV/RISCVXTheadVector071.h b/llvm/lib/Target/RISCV/RISCVXTheadVector071.h
-index 01164b9..7770ef6 100644
+index 01164b9..b5b020f 100644
 --- a/llvm/lib/Target/RISCV/RISCVXTheadVector071.h
 +++ b/llvm/lib/Target/RISCV/RISCVXTheadVector071.h
 @@ -84,6 +84,7 @@ unsigned getC906LMUL() {
@@ -36,75 +36,125 @@ index 01164b9..7770ef6 100644
  unsigned chooseC906LMUL(const Function &F) {
    if (F.hasFnAttribute("c906-clip-tail"))
      return 2;
-@@ -95,8 +96,34 @@ unsigned chooseC906LMUL(const Function &F) {
-   unsigned Demand = 0, Chosen = 1;
+@@ -96,7 +97,72 @@ unsigned chooseC906LMUL(const Function &F) {
    for (const BasicBlock &B : F) {
      unsigned Loads = 0, Stores = 0, ALU = 0, Rec = 0, Expand = 1;
--    bool Rotate = false, FP = false;
-+    bool Rotate = false, FP = false, Compact = false;
-+    // Track scalar data values that would become simultaneous vector
-+    // groups. Count the result before releasing last-use inputs, since
-+    // widening instructions may require a disjoint destination.
-+    SmallPtrSet<const Instruction *, 16> Live;
-+    unsigned Peak = 0;
-+    DenseMap<const Instruction *, unsigned> Uses;
-+    for (const Instruction &I : B)
-+      for (const Value *V : I.operands())
-+        if (auto *Def = dyn_cast<Instruction>(V))
-+          if (Def->getParent() == &B)
-+            ++Uses[Def];
+     bool Rotate = false, FP = false;
++    // Approximate a single block in units of the narrowest input stream.
++    // Include recurrence PHIs from entry and keep live-outs/backedge values
++    // through exit. Ignore address inductions and pre-vectorized IR.
++    DenseMap<const Instruction *, unsigned> Uses, Live;
++    unsigned Narrow = 64, Pressure = 0, Peak = 0;
      for (const Instruction &I : B) {
-+      if (isa<LoadInst>(I) || isa<CastInst>(I) || isa<BinaryOperator>(I) ||
-+          isa<SelectInst>(I)) {
-+        bool Data =
-+            isa<LoadInst>(I) || llvm::any_of(I.operands(), [&](const Use &U) {
-+              return Live.contains(dyn_cast<Instruction>(U.get()));
-+            });
-+        if (Data && I.getType()->isIntOrIntVectorTy()) {
-+          Live.insert(&I);
-+          Peak = std::max(Peak, unsigned(Live.size()));
-+        }
++      if (isa<LoadInst>(I) && I.getType()->isIntegerTy())
++        Narrow =
++            std::min(Narrow, std::max(8u, I.getType()->getIntegerBitWidth()));
++      if (!isa<PHINode>(I))
++        for (const Value *V : I.operands())
++          if (auto *Def = dyn_cast<Instruction>(V))
++            if (Def->getParent() == &B)
++              ++Uses[Def];
++    }
++    auto track = [&](const Instruction &I) {
++      unsigned Units = divideCeil(I.getType()->getIntegerBitWidth(), Narrow);
++      // A widening multiply reads the narrow inputs directly. Its
++      // single-use extensions do not occupy wide registers as well.
++      if (isa<ZExtInst, SExtInst>(I) && I.hasOneUse()) {
++        auto *Mul = dyn_cast<BinaryOperator>(*I.user_begin());
++        if (Mul && Mul->getOpcode() == Instruction::Mul &&
++            I.getType()->getIntegerBitWidth() == 2 * Narrow &&
++            llvm::all_of(Mul->operands(), [&](const Use &U) {
++              auto *Ext = dyn_cast<CastInst>(U.get());
++              return Ext && isa<ZExtInst, SExtInst>(Ext) &&
++                     Ext->getSrcTy()->isIntegerTy(Narrow) &&
++                     isa<LoadInst>(Ext->getOperand(0));
++            }))
++          Units = 1;
 +      }
++      Live[&I] = Units;
++      Pressure += Units;
++      Peak = std::max(Peak, Pressure);
++      if (llvm::any_of(I.users(), [&](const User *U) {
++            return isa<PHINode>(U) || cast<Instruction>(U)->getParent() != &B;
++          }))
++        ++Uses[&I];
++    };
++    for (const PHINode &P : B.phis()) {
++      int Index = P.getBasicBlockIndex(&B);
++      if (!P.getType()->isIntegerTy() || Index < 0)
++        continue;
++      auto *Next = dyn_cast<BinaryOperator>(P.getIncomingValue(Index));
++      if (!Next || Next->getOpcode() != Instruction::Add ||
++          Next->getOperand(0) != &P || !isa<ConstantInt>(Next->getOperand(1)))
++        track(P);
++    }
++    for (const Instruction &I : B) {
++      if (isa<PHINode>(I)) {
++        Rec += I.getType()->isIntegerTy();
++        continue;
++      }
++      // Charge the result before releasing inputs for disjoint widening.
++      if (I.getType()->isIntegerTy() &&
++          (isa<LoadInst>(I) || llvm::any_of(I.operands(), [&](const Use &U) {
++             return Live.contains(dyn_cast<Instruction>(U.get()));
++           })))
++        track(I);
 +      for (const Value *V : I.operands())
 +        if (auto *Def = dyn_cast<Instruction>(V))
 +          if (Def->getParent() == &B && !--Uses[Def])
-+            Live.erase(Def);
++            if (auto It = Live.find(Def); It != Live.end()) {
++              Pressure -= It->second;
++              Live.erase(It);
++            }
        if (const auto *L = dyn_cast<LoadInst>(&I)) {
          Loads += L->isSimple();
          FP |= L->getType()->isFloatingPointTy();
-@@ -107,6 +134,8 @@ unsigned chooseC906LMUL(const Function &F) {
-       } else if (const auto *P = dyn_cast<PHINode>(&I)) {
-         Rec += P->getType()->isIntegerTy();
+@@ -104,8 +170,6 @@ unsigned chooseC906LMUL(const Function &F) {
+         Stores += S->isSimple();
+       } else if (isa<BinaryOperator>(I)) {
+         ++ALU;
+-      } else if (const auto *P = dyn_cast<PHINode>(&I)) {
+-        Rec += P->getType()->isIntegerTy();
        } else if (const auto *C = dyn_cast<IntrinsicInst>(&I)) {
-+        Compact |=
-+            C->getIntrinsicID() == Intrinsic::experimental_vector_compress;
          Rotate |= C->getIntrinsicID() == Intrinsic::fshl ||
                    C->getIntrinsicID() == Intrinsic::fshr;
-       } else if (isa<SExtInst>(I) || isa<ZExtInst>(I)) {
-@@ -129,6 +158,12 @@ unsigned chooseC906LMUL(const Function &F) {
+@@ -129,6 +193,12 @@ unsigned chooseC906LMUL(const Function &F) {
        M = 2;
      else if (Expand == 2 || (!Stores && Loads == 2 && Rec <= 2))
        M = 8;
 +    // Keep one whole group free for v0 and another for shuffles,
-+    // widening or copies. Compression on PCIe costs 3/10/36/136 cycles.
-+    while (M > 1 && (Peak + 2) * M > 32)
++    // widening or copies.
++    // The widest result is limited to m8, so a doubled element width
++    // can have at most m4 worth of input lanes.
++    while (M > 1 && (Peak + 2) * std::min(M, 8u / Expand) > 32)
 +      M /= 2;
-+    if (Compact)
-+      M = 1;
      if (Weight > Demand || (Weight == Demand && M < Chosen)) {
        Demand = Weight;
        Chosen = M;
-@@ -150,6 +185,26 @@ bool c906UseShortTail(const Function &F) {
+@@ -142,7 +212,10 @@ unsigned autoC906Width(const Function &F) {
+ bool c906UseShortTail(const Function &F) {
+   if (F.hasFnAttribute("c906-clip-tail"))
+     return true;
+-  if (!C906Auto || F.hasOptSize() || chooseC906LMUL(F) == 1)
++  if (!C906Auto || F.hasOptSize())
++    return false;
++  unsigned M = chooseC906LMUL(F);
++  if (M == 1)
+     return false;
+   // A resumed FindIV epilogue no longer starts at lane zero. The TTI
+   // hook is per function, so suppress it before considering other loops.
+@@ -150,6 +223,28 @@ bool c906UseShortTail(const Function &F) {
      if (MDNode *ID = B.getTerminator()->getMetadata(LLVMContext::MD_loop))
        if (findOptionMDForLoopID(ID, "llvm.loop.c906.last"))
          return false;
 +  // Byte and halfword streams leave up to 63 or 31 elements after m4.
 +  // Give the vectorizer a smaller group for the remaining binary work.
 +  // Word streams showed excessive code growth for this strategy.
-+  if (chooseC906LMUL(F) >= 4) {
-+    unsigned Stores = 0;
++  if (M >= 4) {
++    unsigned Stores = 0, Loops = 0;
 +    bool Narrow = false;
-+    for (const auto &BB : F)
++    for (const auto &BB : F) {
++      Loops += BB.getTerminator()->getMetadata(LLVMContext::MD_loop) != nullptr;
 +      for (const auto &I : BB)
 +        if (auto *S = dyn_cast<StoreInst>(&I)) {
 +          ++Stores;
@@ -115,7 +165,8 @@ index 01164b9..7770ef6 100644
 +                   isa<LoadInst>(Op->getOperand(0)) &&
 +                   isa<LoadInst>(Op->getOperand(1));
 +        }
-+    if (Stores == 1 && Narrow)
++    }
++    if (Loops == 1 && Stores == 1 && Narrow)
 +      return true;
 +  }
    // The scalar cleanup cost dominates for byte copies and rotates. Avoid

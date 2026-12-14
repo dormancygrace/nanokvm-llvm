@@ -1,5 +1,5 @@
 diff --git a/llvm/lib/Target/RISCV/RISCVXTVExpand.h b/llvm/lib/Target/RISCV/RISCVXTVExpand.h
-index 6f23c10..a21323e 100644
+index 24bad63..e3bc3f7 100644
 --- a/llvm/lib/Target/RISCV/RISCVXTVExpand.h
 +++ b/llvm/lib/Target/RISCV/RISCVXTVExpand.h
 @@ -11,7 +11,7 @@ namespace llvm {
@@ -109,7 +109,26 @@ index 6f23c10..a21323e 100644
      SmallVector<MachineInstr *, 8> Erase;
      // Meet on full-length modes. -2 means not yet reached, -1 means
      // unknown/conflicting. A block with no local definition is transparent.
-@@ -691,8 +719,18 @@ public:
+@@ -583,12 +611,14 @@ public:
+         bool RTZ =
+             Real == RISCV::TH_VFCVT_X_F_V || Real == RISCV::TH_VFCVT_XU_F_V;
+         if (BeforeRA) {
++          // CSR saves precede the real instruction. Even a killed scalar
++          // input must survive both writes until the vector op reads it.
++          constexpr RegState Scratch = RegState::ImplicitDefine |
++                                       RegState::Dead | RegState::EarlyClobber;
+           if (RNU)
+-            MI.addOperand(MF, MachineOperand::CreateReg(RISCV::X6, true, true,
+-                                                        false, true));
++            MachineInstrBuilder(MF, &MI).addReg(RISCV::X6, Scratch);
+           if (Sat || RTZ) {
+-            MI.addOperand(MF, MachineOperand::CreateReg(RISCV::X5, true, true,
+-                                                        false, true));
++            MachineInstrBuilder(MF, &MI).addReg(RISCV::X5, Scratch);
+             Changed = true;
+           }
+           continue;
+@@ -692,8 +722,18 @@ public:
        }
      }
      if (!BeforeRA && Changed) {
