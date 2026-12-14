@@ -57,6 +57,20 @@ static int more(void) { SHAPES(TEST) return 0; }
     }                                                                          \
   }
 SHAPES(TEST)
+// Near misses for the width hint. Inspect the input to LoopVectorize.
+#define CONTROL(name, T, first, value)                                         \
+  void name(B *restrict d, const T *p, N n) {                                  \
+    for (N i = first; i < n; ++i)                                              \
+      d[i] = value;                                                            \
+  }
+CONTROL(wrong_shift, B, 0, (77 * p[2 * i] + 150 * p[2 * i + 1]) >> 7)
+CONTROL(signed_fields, signed char, 0,
+        (77 * p[2 * i] + 150 * p[2 * i + 1]) >> 8)
+CONTROL(gray5, B, 0,
+        (77 * p[5 * i] + 99 * p[5 * i + 1] + 29 * p[5 * i + 2] +
+         11 * p[5 * i + 3] + 3 * p[5 * i + 4]) >>
+            8)
+CONTROL(offset, B, 1, (77 * p[2 * i] + 150 * p[2 * i + 1]) >> 8)
 void gray(B *restrict dst, const B *p, N n) {
   for (N i = 0; i < n; ++i)
     dst[i] = (77 * p[3 * i] + 150 * p[3 * i + 1] + 29 * p[3 * i + 2]) >> 8;
