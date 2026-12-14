@@ -108,7 +108,18 @@ for cap in auto 2; do
     test "$(groups words)" = 'e32,m4'
     test "$(groups widen)" = 'e16,m8'
     test "$(groups fold)" = $'e16,m4\ne32,m8'
-    grep -Fq th.vwmulu.vv auto-lmul.s
+    sed -n '/^fold:/,/^\.Lfunc_end/p' auto-lmul.s >fold.s
+    grep -Fq th.vwmulu.vv fold.s
+    # The 4x reduction keeps VF 32. The 2x sum really hits the pressure
+    # cap (m2/m4 instead of m4/m8), and two loops preclude byte cleanup.
+    test "$(groups dot8)" = 'e32,m8'
+    test "$(groups pressure)" = $'e16,m2\ne32,m4'
+    test "$(groups two)" = $'e8,m4\ne32,m4'
+    "$cc" "${isa[@]}" "${xt[@]}" -O3 "${flags[@]}" -S -emit-llvm "$d/auto-lmul.c" -o auto-lmul.ll
+    for pair in dot8:32 pressure:16 sad:4; do
+      sed -n "/^define .*@${pair%:*}(/,/^}/p" auto-lmul.ll >part.ll
+      grep -Fq "load <${pair#*:} x i" part.ll
+    done
   else
     test "$(groups bytes)" = 'e8,m2'
   fi
