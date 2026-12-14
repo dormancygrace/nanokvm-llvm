@@ -240,3 +240,8 @@ existing path.
 integer equality masks and a poison or undef passthrough. Only the packed prefix is
 defined. An explicit fill value stays on the generic path. The measured
 cost grows from 3 to 136 cycles between m1 and m8.
+
+The explicit `vsmul` and `vnclip[u]` intrinsics use RNU (nearest, ties
+toward positive infinity). Expansion saves and restores both `vxrm` and
+`vxsat`. These forms are for an explicit rounding contract. Ordinary
+truncation still uses a non-rounding shift or a narrow store.

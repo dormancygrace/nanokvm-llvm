@@ -1,0 +1,167 @@
+--- a/llvm/include/llvm/IR/IntrinsicsXTV.td
++++ b/llvm/include/llvm/IR/IntrinsicsXTV.td
+@@ -152,6 +152,26 @@
+ def int_xtheadvector_vcompress_vm : Intrinsic<[llvm_anyvector_ty],
+     [LLVMMatchType<0>, llvm_nxv8i1_ty, llvm_i64_ty],
+     [IntrHasSideEffects, ImmArg<ArgIndex<2>>]>;
++foreach op = ["vnclipu_vi", "vnclip_vi"] in
++  def int_xtheadvector_#op : Intrinsic<[llvm_anyvector_ty],
++      [llvm_anyvector_ty, llvm_i64_ty, llvm_i64_ty],
++      [IntrHasSideEffects, ImmArg<ArgIndex<1>>, ImmArg<ArgIndex<2>>]>;
++foreach op = ["vnclipu_vx", "vnclip_vx"] in
++  def int_xtheadvector_#op : Intrinsic<[llvm_anyvector_ty],
++      [llvm_anyvector_ty, llvm_i64_ty, llvm_i64_ty],
++      [IntrHasSideEffects, ImmArg<ArgIndex<2>>]>;
++foreach op = ["vnclipu_vv", "vnclip_vv"] in
++  def int_xtheadvector_#op : Intrinsic<[llvm_anyvector_ty],
++      [llvm_anyvector_ty, LLVMMatchType<0>, llvm_i64_ty],
++      [IntrHasSideEffects, ImmArg<ArgIndex<2>>]>;
++foreach op = ["vsmul_vv"] in
++  def int_xtheadvector_#op : Intrinsic<[llvm_anyvector_ty],
++      [LLVMMatchType<0>, LLVMMatchType<0>, llvm_i64_ty],
++      [IntrHasSideEffects, ImmArg<ArgIndex<2>>]>;
++foreach op = ["vsmul_vx"] in
++  def int_xtheadvector_#op : Intrinsic<[llvm_anyvector_ty],
++      [LLVMMatchType<0>, llvm_i64_ty, llvm_i64_ty],
++      [IntrHasSideEffects, ImmArg<ArgIndex<2>>]>;
+ def int_xtheadvector_vslidedown_vx : Intrinsic<[llvm_anyvector_ty],
+     [LLVMMatchType<0>, llvm_i64_ty, llvm_i64_ty],
+     [IntrHasSideEffects, ImmArg<ArgIndex<2>>]>;
+--- a/llvm/lib/Target/RISCV/RISCVSchedC906.td
++++ b/llvm/lib/Target/RISCV/RISCVSchedC906.td
+@@ -174,6 +174,14 @@
+   }
+ // Measured full masks at all SEWs. 3, 10, 36, 136 cycles for m1..m8.
+ def : InstRW<[WriteVCompressV_M1_E32], (instrs TH_VCOMPRESS_VM)>;
++def : InstRW<[WriteVSMulV_M1], (instrs TH_VSMUL_VV)>;
++def : InstRW<[WriteVSMulX_M1], (instrs TH_VSMUL_VX)>;
++def : InstRW<[WriteVNClipV_M1], (instrs TH_VNCLIP_WV, TH_VNCLIPU_WV)>;
++def : InstRW<[WriteVNClipX_M1], (instrs TH_VNCLIP_WX, TH_VNCLIPU_WX)>;
++def : InstRW<[WriteVNClipI_M1], (instrs TH_VNCLIP_WI, TH_VNCLIPU_WI)>;
++foreach m = [1, 2, 4] in
++  foreach op = ["WriteVNClipV", "WriteVNClipI", "WriteVNClipX"] in
++    def : C906Pipe<!cast<SchedWrite>(op#"_M"#m), !mul(4,m), C906VL, !mul(4,m)>;
+ def : InstRW<[WriteVFDivV_M1_E32], (instrs TH_VFDIV_VV, TH_VFSQRT_V)>;
+ foreach m = [1,2,4,8] in {
+   defvar mx = "_M"#m;
+@@ -185,7 +193,7 @@
+     def : C906Pipe<!cast<SchedWrite>(op#mx), lat, C906VA, interval>;
+   foreach op = ["WriteVShiftV","WriteVShiftX","WriteVShiftI","WriteVRGatherVX","WriteVRGatherVI"] in
+     def : C906Pipe<!cast<SchedWrite>(op#mx), lat, C906VL, interval>;
+-  foreach op = ["WriteVIMulV","WriteVIMulX"] in
++  foreach op = ["WriteVIMulV","WriteVIMulX","WriteVSMulV","WriteVSMulX"] in
+     def : C906Pipe<!cast<SchedWrite>(op#mx), lat, C906VM, interval>;
+   foreach sew = [8,16,32,64] in {
+     defvar suffix = mx#"_E"#sew;
+--- a/llvm/lib/Target/RISCV/RISCVSubtarget.cpp
++++ b/llvm/lib/Target/RISCV/RISCVSubtarget.cpp
+@@ -321,7 +321,8 @@
+   if (Dep.getKind() == SDep::Data &&
+       (A.starts_with("PseudoXTV_VMUL_VX_M") ||
+        A.starts_with("PseudoXTV_VMUL_VV_M") ||
+-       A.starts_with("PseudoXTV_VMULH"))) {
++       A.starts_with("PseudoXTV_VMULH") ||
++       A.starts_with("PseudoXTV_VSMUL_"))) {
+     unsigned VType = P->getOperand(P->getNumExplicitOperands() - 1).getImm();
+     unsigned M = 1u << (VType & 3);
+     unsigned SEW = 8u << ((VType >> 2) & 3);
+--- a/llvm/lib/Target/RISCV/RISCVXTV.def
++++ b/llvm/lib/Target/RISCV/RISCVXTV.def
+@@ -150,3 +150,11 @@
+ XTV(VFREDMIN_VS, vfredmin_vs, R)
+ XTV(VFREDMAX_VS, vfredmax_vs, R)
+ XTV(VCOMPRESS_VM, vcompress_vm, D)
++XTV(VNCLIP_WI, vnclip_vi, N)
++XTV(VNCLIPU_WI, vnclipu_vi, N)
++XTV(VNCLIP_WX, vnclip_vx, n)
++XTV(VNCLIPU_WX, vnclipu_vx, n)
++XTV(VNCLIP_WV, vnclip_vv, r)
++XTV(VNCLIPU_WV, vnclipu_vv, r)
++XTV(VSMUL_VV, vsmul_vv, B)
++XTV(VSMUL_VX, vsmul_vx, H)
+--- a/llvm/lib/Target/RISCV/RISCVXTVExpand.h
++++ b/llvm/lib/Target/RISCV/RISCVXTVExpand.h
+@@ -491,11 +491,21 @@
+             Current = -1;
+           continue;
+         }
+-        bool Sat = Real == RISCV::TH_VSADDU_VV || Real == RISCV::TH_VSADD_VV ||
++        // Fixed-point intrinsics use round-to-nearest-up (vxrm=0).
++        // Preserve both the caller's rounding mode and sticky saturation.
++        bool RNU = Real == RISCV::TH_VSMUL_VV || Real == RISCV::TH_VSMUL_VX ||
++                   Real == RISCV::TH_VNCLIP_WV || Real == RISCV::TH_VNCLIP_WX ||
++                   Real == RISCV::TH_VNCLIP_WI || Real == RISCV::TH_VNCLIPU_WV ||
++                   Real == RISCV::TH_VNCLIPU_WX || Real == RISCV::TH_VNCLIPU_WI;
++        bool Sat = RNU ||
++                   Real == RISCV::TH_VSADDU_VV || Real == RISCV::TH_VSADD_VV ||
+                    Real == RISCV::TH_VSSUBU_VV || Real == RISCV::TH_VSSUB_VV;
+         bool RTZ =
+             Real == RISCV::TH_VFCVT_X_F_V || Real == RISCV::TH_VFCVT_XU_F_V;
+         if (BeforeRA) {
++          if (RNU)
++            MI.addOperand(MF, MachineOperand::CreateReg(RISCV::X6, true, true,
++                                                        false, true));
+           if (Sat || RTZ) {
+             MI.addOperand(MF, MachineOperand::CreateReg(RISCV::X5, true, true,
+                                                         false, true));
+@@ -521,6 +531,10 @@
+           BuildMI(BB, MI, DL, TII.get(RISCV::CSRRS), RISCV::X5)
+               .addImm(9)
+               .addReg(RISCV::X0);
++        if (RNU)
++          BuildMI(BB, MI, DL, TII.get(RISCV::CSRRWI), RISCV::X6)
++              .addImm(10)
++              .addImm(0);
+         if (RTZ)
+           BuildMI(BB, MI, DL, TII.get(RISCV::CSRRWI), RISCV::X5)
+               .addImm(2)
+@@ -556,6 +570,10 @@
+           MIB.add(Tuple);
+         }
+         MIB.cloneMemRefs(MI);
++        if (RNU)
++          BuildMI(BB, MI, DL, TII.get(RISCV::CSRRW), RISCV::X0)
++              .addImm(10)
++              .addReg(RISCV::X6, RegState::Kill);
+         if (Sat || RTZ)
+           BuildMI(BB, MI, DL, TII.get(RISCV::CSRRW), RISCV::X0)
+               .addImm(Sat ? 9 : 2)
+--- a/llvm/lib/Target/RISCV/RISCVXTVPseudos.td
++++ b/llvm/lib/Target/RISCV/RISCVXTVPseudos.td
+@@ -1472,3 +1472,36 @@
+       (ins RC:$src, VMV0:$mask, uimm5:$vtype), []>,
+       Sched<[!cast<SchedWrite>("WriteVCompressV_M"#m#"_E32")]>;
+ }
++
++// A narrowing source spans twice the destination group.
++let hasSideEffects = 1, mayLoad = 0, mayStore = 0,
++    Constraints = "@earlyclobber $dst" in
++foreach m = [1, 2, 4, 8] in {
++  defvar RC = !cast<RegisterClass>(!if(!eq(m, 1), "VRNoV0", "VRM"#m#"NoV0"));
++  defvar W = !cast<RegisterClass>("VRM"#!if(!eq(m, 8), 8, !mul(m, 2))#"NoV0");
++  defvar g = !if(!eq(m, 8), 4, m);
++  foreach op = ["VNCLIPU", "VNCLIP"] in {
++    def PseudoXTV_#op#_WI_M#m : Pseudo<(outs RC:$dst),
++        (ins W:$src, uimm5:$shift, uimm5:$vtype), []>,
++        Sched<[!cast<SchedWrite>("WriteVNClipI_M"#g)]>;
++    def PseudoXTV_#op#_WX_M#m : Pseudo<(outs RC:$dst),
++        (ins W:$src, GPR:$shift, uimm5:$vtype), []>,
++        Sched<[!cast<SchedWrite>("WriteVNClipX_M"#g)]>;
++    def PseudoXTV_#op#_WV_M#m : Pseudo<(outs RC:$dst),
++        (ins W:$src, RC:$shift, uimm5:$vtype), []>,
++        Sched<[!cast<SchedWrite>("WriteVNClipV_M"#g)]>;
++  }
++}
++
++let hasSideEffects = 1, mayLoad = 0, mayStore = 0 in
++foreach m = [1, 2, 4, 8] in {
++  defvar RC = !cast<RegisterClass>(!if(!eq(m, 1), "VRNoV0", "VRM"#m#"NoV0"));
++  foreach op = ["VSMUL"] in {
++    def PseudoXTV_#op#_VV_M#m : Pseudo<(outs RC:$dst),
++        (ins RC:$a, RC:$b, uimm5:$vtype), []>,
++        Sched<[!cast<SchedWrite>("WriteVSMulV_M"#m)]>;
++    def PseudoXTV_#op#_VX_M#m : Pseudo<(outs RC:$dst),
++        (ins RC:$a, GPR:$b, uimm5:$vtype), []>,
++        Sched<[!cast<SchedWrite>("WriteVSMulX_M"#m)]>;
++  }
++}
