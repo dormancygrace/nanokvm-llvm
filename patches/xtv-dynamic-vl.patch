@@ -1,13 +1,15 @@
 diff --git a/llvm/include/llvm/IR/IntrinsicsXTV.td b/llvm/include/llvm/IR/IntrinsicsXTV.td
-index 2181bd5..32490f7 100644
+index 2181bd5..5482a04 100644
 --- a/llvm/include/llvm/IR/IntrinsicsXTV.td
 +++ b/llvm/include/llvm/IR/IntrinsicsXTV.td
-@@ -187,3 +187,19 @@ foreach op = ["add", "sub", "mul", "and", "or", "xor", "sll", "srl", "sra"] in
+@@ -187,3 +187,21 @@ foreach op = ["add", "sub", "mul", "and", "or", "xor", "sll", "srl", "sra"] in
        [LLVMMatchType<0>, LLVMMatchType<0>, LLVMMatchType<0>,
         llvm_nxv8i1_ty, llvm_i64_ty], [IntrHasSideEffects, ImmArg<ArgIndex<4>>]>;
  }
 +
 +// Dynamic m1 operations use an explicit AVL. Inactive lanes are unspecified.
++// Callers must ensure AVL <= VLMAX (128 / SEW on C906). Larger requests
++// process at most VLMAX elements.
 +let TargetPrefix = "xtheadvector" in {
 +def int_xtheadvector_vle_avl : Intrinsic<[LLVMType<nxv8i8>],
 +    [llvm_ptr_ty, llvm_i64_ty, llvm_i64_ty],
@@ -80,10 +82,10 @@ index 59e30ab..a787beb 100644
        [this](FunctionPassManager &FPM, OptimizationLevel Level) {
          if (Level >= OptimizationLevel::O2) {
 diff --git a/llvm/lib/Target/RISCV/RISCVXTVExpand.h b/llvm/lib/Target/RISCV/RISCVXTVExpand.h
-index 2100de5..6f23c10 100644
+index 2100de5..24bad63 100644
 --- a/llvm/lib/Target/RISCV/RISCVXTVExpand.h
 +++ b/llvm/lib/Target/RISCV/RISCVXTVExpand.h
-@@ -443,6 +443,7 @@ public:
+@@ -443,24 +443,39 @@ public:
      bool Changed = BeforeRA && Strip && fuseMAC(MF, TII);
      for (auto &BB : MF) {
        int Current = -1;
@@ -91,7 +93,15 @@ index 2100de5..6f23c10 100644
        for (auto I = BB.begin(); I != BB.end();) {
          MachineInstr &MI = *I++;
          if (!BeforeRA && Strip && MI.getOpcode() == RISCV::TH_VMACC_VV) {
-@@ -456,11 +457,24 @@ public:
+-          if (Current != 8) {
++          if (Current != 8 || AVL != RISCV::X0) {
+             BuildMI(BB, MI, MI.getDebugLoc(), TII.get(RISCV::TH_VSETVLI),
+                     RISCV::X0)
+                 .addReg(RISCV::X0)
+                 .addImm(8);
+             Current = 8;
++            AVL = RISCV::X0;
+             Changed = true;
            }
            continue;
          }
@@ -116,7 +126,7 @@ index 2100de5..6f23c10 100644
  #define XTV(OP, NAME, K)                                                       \
    case RISCV::PseudoXTV_##OP##_M1:                                             \
    case RISCV::PseudoXTV_##OP##_M2:                                             \
-@@ -581,9 +595,14 @@ public:
+@@ -581,9 +596,14 @@ public:
          DebugLoc DL = MI.getDebugLoc();
          unsigned N = MI.getNumExplicitOperands() - (WholeType < 0);
          unsigned Type = WholeType < 0 ? MI.getOperand(N).getImm() : WholeType;
@@ -134,7 +144,7 @@ index 2100de5..6f23c10 100644
            // Enable local mask reuse and scan setup by default. Explicit
            // -riscv-c906-reuse-vl=false disables both optimizations.
 diff --git a/llvm/lib/Target/RISCV/RISCVXTVFixed.h b/llvm/lib/Target/RISCV/RISCVXTVFixed.h
-index 1196e72..c7956ba 100644
+index 1196e72..3315ea7 100644
 --- a/llvm/lib/Target/RISCV/RISCVXTVFixed.h
 +++ b/llvm/lib/Target/RISCV/RISCVXTVFixed.h
 @@ -129,9 +129,9 @@ struct XTVFixed {
@@ -149,7 +159,7 @@ index 1196e72..c7956ba 100644
            return std::nullopt;
          return XTVFixed{cast<LoadInst>(A), B, Shift, false};
        }
-@@ -158,6 +158,153 @@ struct XTVFixed {
+@@ -158,6 +158,155 @@ struct XTVFixed {
    }
  };
  
@@ -182,6 +192,7 @@ index 1196e72..c7956ba 100644
 +    return false;
 +  auto *End = Cmp->getOperand(1);
 +  const DataLayout &DL = S.getModule()->getDataLayout();
++  // useC906V071 fixes VLEN at 128 bits. The tail uses m1.
 +  unsigned VF = 128 / E;
 +  for (unsigned I = 0; I < Start->getNumIncomingValues(); ++I) {
 +    Value *V = Start->getIncomingValue(I);
@@ -285,7 +296,8 @@ index 1196e72..c7956ba 100644
 +        F.hasFnAttribute(Attribute::StrictFP))
 +      return PreservedAnalyses::all();
 +    for (Loop *L : AM.getResult<LoopAnalysis>(F).getLoopsInPreorder()) {
-+      if (L->getNumBlocks() != 1)
++      if (L->getNumBlocks() != 1 ||
++          !findOptionMDForLoop(L, "llvm.loop.isvectorized"))
 +        continue;
 +      for (auto &I : *L->getHeader()) {
 +        auto *S = dyn_cast<StoreInst>(&I);
