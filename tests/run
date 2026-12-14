@@ -137,3 +137,24 @@ IR
 grep -Fwq orc.b direct.s
 if grep -Ewq 'not|th\.tstnbz' direct.s; then exit 1; fi
 echo "Mixed Zbb and XTheadBb direct orc.b PASS"
+
+# Exercise the actual loop transform and compare every signedness combination
+# with a separately compiled scalar reference, including partial final groups.
+check_loop() {
+  local name=$1 level=$2 width=$3 op
+  shift 3
+  riscv64-linux-gnu-gcc -march=rv64gc -mabi=lp64d -O2 -ffreestanding -DORACLE \
+    -c "$d/$name.c" -o "$name-ref.o"
+  "$cc" "${isa[@]}" "${xt[@]}" -O"$level" -mllvm -riscv-c906-lmul=8 \
+    -mllvm -force-vector-width="$width" -c "$d/$name.c" -o "$name.o"
+  "$tool/bin/llvm-objdump" -d -M no-aliases "$name.o" >"$name.dump"
+  for op in "$@"; do grep -Fwq "th.$op" "$name.dump"; done
+  "$ld" -static start.o "$name-ref.o" "$name.o" -o "$name-$level-$width"
+  "$emu" -cpu c906fdv "./$name-$level-$width"
+  echo "$name O$level VF=$width PASS"
+}
+for level in 2 3; do
+  for width in 4 8 16; do
+    check_loop wide-mac "$level" "$width" vwmacc{,u,su}.vv vwmacc{,u,su,us}.vx
+  done
+done

@@ -62,6 +62,7 @@ authentication or nonce management.
 | xtv-last-cost | C906 loop width selection and signed last-index reductions |
 | xtv-mask-carry | C906 mask copies, vector configuration reuse and scan threshold |
 | xtv-scalar | Integer vector-scalar and immediate operands, SEW-aware multiply latency |
+| xtv-wide-mac | Widening multiply-add on loaded accumulators with signed, unsigned or mixed factors |
 
 The grouped pass is disabled by default. Set `-mllvm -riscv-c906-group-blocks=4`
 for a vector-only control. Use `-mllvm -riscv-c906-strip-io=0` to disable
