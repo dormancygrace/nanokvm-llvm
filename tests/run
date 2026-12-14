@@ -315,14 +315,33 @@ for pair in split:3 pair16:2 quad32:4 five8:5; do
   sed -n "/^${pair%:*}:/,/^\.Lfunc_end/p" segment-default.s >part.s
   grep -Fq "th.vlseg${pair#*:}e.v" part.s
 done
-for name in pair64 five32 eight8; do
+sed -n '/^join:/,/^\.Lfunc_end/p' segment-default.s >part.s
+grep -Fq 'th.vsseg3e.v' part.s
+segcc -emit-llvm -o segment-default.ll
+for item in 'pair64:4 x i64' 'five32:20 x i32' 'eight8:128 x i8'; do
+  name=${item%:*}
+  sed -n "/^define .*@$name(/,/^}/p" segment-default.ll >part.ll
+  grep -Fq "load <${item#*:}>" part.ll
   sed -n "/^$name:/,/^\.Lfunc_end/p" segment-default.s >part.s
   test -s part.s
   if grep -Eq 'th\.v[ls]seg' part.s; then exit 1; fi
 done
+# Two fields of 384 bits fit the tuple budget but would require illegal LMUL 3.
+"$tool/bin/llc" -mtriple=riscv64 -mattr=+xtheadvector,+m,+a,+f,+d,+c \
+  -mtune=thead-c906 -verify-machineinstrs -o nonpower.s <<'IR'
+define void @swap12(ptr %a, ptr %b) {
+  %x = load <24 x i32>, ptr %a, align 4
+  %y = shufflevector <24 x i32> %x, <24 x i32> poison, <24 x i32>
+    <i32 1, i32 0, i32 3, i32 2, i32 5, i32 4, i32 7, i32 6,
+     i32 9, i32 8, i32 11, i32 10, i32 13, i32 12, i32 15, i32 14,
+     i32 17, i32 16, i32 19, i32 18, i32 21, i32 20, i32 23, i32 22>
+  store <24 x i32> %y, ptr %b, align 4
+  ret void
+}
+IR
+if grep -Eq 'th\.v[ls]seg' nonpower.s; then exit 1; fi
 segcc -mllvm -riscv-c906-segments=false -o segment-off.s
 if grep -Eq 'th\.v[ls]seg' segment-off.s; then exit 1; fi
-segcc -emit-llvm -o segment-default.ll
 sed -n '/^define .*@gray(/,/^}/p' segment-default.ll >gray.ll
 grep -Fq 'load <24 x i8>' gray.ll
 for level in 2 3; do

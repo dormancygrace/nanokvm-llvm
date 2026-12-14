@@ -1,6 +1,6 @@
 --- a/llvm/lib/Target/RISCV/RISCVXTheadVector071.h
 +++ b/llvm/lib/Target/RISCV/RISCVXTheadVector071.h
-@@ -30,9 +30,29 @@
+@@ -30,9 +30,31 @@
 
  static cl::opt<bool> C906Rotate("riscv-c906-rotate", cl::Hidden, cl::init(false), cl::desc("Lower integer rotates to XTheadVector shifts"));
  static cl::opt<bool> C906Carry("riscv-c906-vector-carry", cl::Hidden, cl::init(false), cl::desc("Keep integer reductions in XTheadVector registers"));
@@ -20,7 +20,9 @@
 +  auto *Op = dyn_cast_or_null<BinaryOperator>(I);
 +  if (!Op || !Op->getType()->getScalarType()->isHalfTy() ||
 +      !Op->getParent() || !useC906Half(*Op->getFunction()) ||
-+      !isa<LoadInst>(Op->getOperand(0)) || !isa<LoadInst>(Op->getOperand(1)))
++      !isa<LoadInst>(Op->getOperand(0)) || !isa<LoadInst>(Op->getOperand(1)) ||
++      cast<LoadInst>(Op->getOperand(0))->getParent() != Op->getParent() ||
++      cast<LoadInst>(Op->getOperand(1))->getParent() != Op->getParent())
 +    return false;
 +  return Op->getOpcode() == Instruction::FAdd ||
 +         Op->getOpcode() == Instruction::FSub ||
@@ -30,7 +32,7 @@
  bool enableC906IndexedLoads() { return C906Indexed; }
  bool fitsC906Index(unsigned Bits, unsigned Shift, bool Zero, unsigned SEW) {
    return is_contained({8u, 16u, 32u, 64u}, Bits) && Bits <= SEW &&
-@@ -138,6 +158,7 @@
+@@ -138,6 +160,7 @@
    unsigned M = 0, Steps = 0, Next = 1;
    unsigned SEW = 0, Group = 0, Width = 0;
    Type *Ty = nullptr;
@@ -38,7 +40,7 @@
    DenseMap<Value *, unsigned> Reg;
    SmallVector<Value *, 8> Inputs;
    // Plan the whole DAG before touching IR. Numbers here are SSA handles,
-@@ -413,7 +434,8 @@
+@@ -413,7 +436,8 @@
          T->getScalarSizeInBits() != SEW)
        return false;
      Type *E = V->getElementType();
@@ -48,7 +50,7 @@
             (E->isFloatTy() && ST.hasStdExtF()) ||
             (E->isDoubleTy() && ST.hasStdExtD());
    }
-@@ -1474,6 +1496,10 @@
+@@ -1474,6 +1498,10 @@
    }
    bool lower(StoreInst &S) {
      Value *Old = S.getValueOperand(), *Root = Old;
@@ -129,12 +131,24 @@
        Alignment.value() * 8 >= Src->getScalarSizeInBits())
      return c906Cost(Src, CostKind, Opcode) +
             (CostKind == TTI::TCK_RecipThroughput &&
-@@ -2929,7 +2949,7 @@
+@@ -2929,7 +2949,19 @@
      unsigned Opcode, Type *Ty, TTI::TargetCostKind CostKind,
      TTI::OperandValueInfo Op1Info, TTI::OperandValueInfo Op2Info,
      ArrayRef<const Value *> Args, const Instruction *CxtI) const {
 -  if (c906Group(Ty) && useC906V071(*ST)) {
-+  if (c906Group(Ty, CxtI) && useC906V071(*ST)) {
++  unsigned Group = c906Group(Ty, CxtI);
++  // A half vector can be one legal part even when this operation needs
++  // two input extensions, scalar arithmetic and a result truncation per lane.
++  if (!Group && Ty->getScalarType()->isHalfTy() && isa<FixedVectorType>(Ty) &&
++      CostKind == TTI::TCK_RecipThroughput && useC906V071(*ST) &&
++      !ST->hasStdExtZfh() && useC906Half(*C906Fn) &&
++      is_contained({Instruction::FAdd, Instruction::FSub, Instruction::FMul,
++                    Instruction::FDiv}, Opcode)) {
++    auto Scalar = getArithmeticInstrCost(Opcode, Ty->getScalarType(), CostKind);
++    return (Scalar + 3 * TTI::TCC_Expensive) *
++           cast<FixedVectorType>(Ty)->getNumElements();
++  }
++  if (Group && useC906V071(*ST)) {
      switch (Opcode) {
      case Instruction::Add:
      case Instruction::Sub:

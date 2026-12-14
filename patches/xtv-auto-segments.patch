@@ -69,7 +69,7 @@
 +    if (!is_contained({8u, 16u, 32u, 64u}, E) || !allowC906Segments(E, NF))
 +      return std::nullopt;
 +    uint64_t Bits = VT->getPrimitiveSizeInBits().getFixedValue();
-+    if (Bits % 128 || Bits > 1024 || (Bits / 128) * NF > 8)
++    if (Bits < 128 || !isPowerOf2_64(Bits) || (Bits / 128) * NF > 8)
 +      return std::nullopt;
 +    return XTVSegment{NF, unsigned(Bits / 128), E};
 +  }
