@@ -1,0 +1,50 @@
+diff --git a/llvm/lib/Target/RISCV/RISCVXTVExpand.h b/llvm/lib/Target/RISCV/RISCVXTVExpand.h
+index a21323e..da95631 100644
+--- a/llvm/lib/Target/RISCV/RISCVXTVExpand.h
++++ b/llvm/lib/Target/RISCV/RISCVXTVExpand.h
+@@ -308,6 +308,35 @@ class XTVExpand : public MachineFunctionPass {
+         return false;
+     return true;
+   }
++  // Scaled VLX has consecutive load -> shift -> address dependencies.
++  // Distribute two adjacent GPR updates over both gaps. Crossing only
++  // the shift preserves memory order, the branch and the GPR schedule.
++  static void spaceIndex(MachineBasicBlock &BB, const TargetRegisterInfo &TRI) {
++    for (auto I = BB.begin(); I != BB.end(); ++I) {
++      if (I->getOpcode() != RISCV::TH_VSLL_VI || !plain(*I))
++        continue;
++      auto Gather = std::next(I);
++      if (Gather == BB.end() || !plain(*Gather) ||
++          (Gather->getOpcode() != RISCV::TH_VLXHU_V &&
++           Gather->getOpcode() != RISCV::TH_VLXWU_V) ||
++          !Gather->readsRegister(I->getOperand(0).getReg(), &TRI))
++        continue;
++      if (I == BB.begin())
++        continue;
++      auto Update = std::prev(I);
++      if (Update == BB.begin() || !integer(*Update) ||
++          !independent(*Update, *I, TRI))
++        continue;
++      auto First = std::prev(Update);
++      if (First == BB.begin() || !integer(*First))
++        continue;
++      auto Load = std::prev(First);
++      if (Load->getOpcode() != RISCV::TH_VLBU_V || !plain(*Load) ||
++          !I->readsRegister(Load->getOperand(0).getReg(), &TRI))
++        continue;
++      BB.splice(Gather->getIterator(), &BB, Update->getIterator());
++    }
++  }
+   static bool mix(MachineBasicBlock &BB, const TargetRegisterInfo &TRI) {
+     bool Changed = false;
+     for (auto It = BB.begin(); It != BB.end(); ++It) {
+@@ -733,6 +762,9 @@ public:
+         hoistSelfLoops(MF, TRI, Shared);
+       if (C906VL == cl::boolOrDefault::BOU_TRUE || !MaskConfigs.empty())
+         simplifyVL(MF, TRI, MaskConfigs);
++      if (!C906Mix.getNumOccurrences() || C906Mix)
++        for (auto &BB : MF)
++          spaceIndex(BB, TRI);
+       if (C906Mix)
+         for (auto &BB : MF) {
+           mix(BB, TRI);

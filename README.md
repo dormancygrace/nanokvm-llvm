@@ -104,6 +104,11 @@ With explicit selection on PCIe at VF 8 a byte table with 8-bit
 indices took 2.43 cycles per lookup versus 3.45 in the control. With
 16-bit indices spanning 64 KiB it took 28.04 versus 21.77 cycles.
 
+For scaled halfword and word lookups, the scheduler can place an
+independent pointer update between the index shift and the indexed load.
+Explicit `-mllvm -riscv-c906-mix=false` disables this rule. The wider
+experimental scalar/vector scheduling pass still requires explicit opt-in.
+
 ### Scalar zero-byte tests
 
 On RV64 with `XTheadBb`, the compiler can select `th.tstnbz` for a zero-byte

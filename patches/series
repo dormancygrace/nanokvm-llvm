@@ -26,3 +26,4 @@ xtv-segment-math.patch
 xtv-lmul-pressure.patch
 xtv-csr-groups.patch
 xtv-small-lut.patch
+xtv-mix-index.patch
