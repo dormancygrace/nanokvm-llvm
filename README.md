@@ -225,3 +225,8 @@ The native IR interface includes full-group unit-stride `vlseg2e.v` through
 signatures and legal groups (NF × LMUL ≤ 8). Selection requires an explicit
 intrinsic. The scheduler uses hot byte streams as its reference for each
 tuple. Five to eight fields were particularly expensive on SG2002.
+
+For a truncated product shifted right by exactly one input width, the C906
+pass selects `vmulh`, `vmulhu` or `vmulhsu` from the extensions of the factors.
+The mixed scalar form requires an unsigned scalar. The reverse case stays
+on the ordinary path.

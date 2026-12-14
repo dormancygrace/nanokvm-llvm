@@ -211,3 +211,23 @@ riscv64-linux-gnu-gcc -march=rv64gc -O2 -ffreestanding -c segments.c -o segref.o
 grep -Fwq th.vle.v segments.asm
 grep -Fwq th.vmv.v.v segments.asm
 echo "44 segment tuples, reversal, rotation and spills PASS"
+for level in 2 3; do
+  for width in 4 8 16; do
+    check_loop high-mul "$level" "$width" vmulh{,u,su}.{vv,vx}
+    if [[ $width == 16 ]]; then
+      for fn in e8 e16 e64; do
+        sed -n "/<$fn>:/,/^$/p" high-mul.dump >part.dump
+        grep -Fq th.vmulh part.dump
+      done
+      for fn in lo hi shorter truncated; do
+        sed -n "/<$fn>:/,/^$/p" high-mul.dump >part.dump
+        test -s part.dump
+        if grep -Fq th.vmulh part.dump; then exit 1; fi
+      done
+    fi
+    for fn in mv vm; do
+      sed -n "/<$fn>:/,/^$/p" high-mul.dump >part.dump
+      grep -Fwq th.vmulhsu.vv part.dump
+    done
+  done
+done
