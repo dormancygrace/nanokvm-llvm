@@ -56,6 +56,8 @@ authentication or nonce management.
 | sched | LMUL selection, VL reuse and scalar scheduling |
 | stride | Strided vector load and store intrinsics and pseudos |
 | five | Optional grouped loops, instruction balance and epilogue generation |
+| xtv-correctness | Nonzero XOR seeds, register overlap diagnostics and vendor CSR names |
+| xtv-masks | Mask-undisturbed integer operations and last-active-lane lowering |
 
 The grouped pass is disabled by default. Set `-mllvm -riscv-c906-group-blocks=4`
 for a vector-only control. Use `-mllvm -riscv-c906-strip-io=0` to disable
@@ -63,6 +65,53 @@ the I/O optimizations. See [build/check](build/check) for ThinLTO linker
 flags and general-purpose loop examples. Keep vector instructions out of
 unprotected kernel code. Kernel vector objects require separate LP64 builds
 and kernel-managed vector context.
+
+### Masked operations and the last active lane
+
+For a fixed-width integer select such as `d[i] = a[i] < b[i] ? a[i] + b[i] : a[i]`,
+the C906 pass can tie the old destination to the result of a masked
+operation. This preserves inactive lanes with RVV 0.7.1 semantics and avoids
+a separate merge. It handles add, subtract, multiply, bitwise AND/OR/XOR
+and shifts. A conditional operand can fold when its inactive value is
+neutral for that operation and operand order. Conditional memory accesses
+stay subject to the normal LLVM legality checks.
+
+For a vectorized loop such as the following, the pass can compute the last
+matching index per full group and carry the last successful result forward.
+
+```c
+long last(const unsigned *a, unsigned long n) {
+  long result = -1;
+  for (unsigned long i = 0; i < n; ++i)
+    if (a[i])
+      result = i;
+  return result;
+}
+```
+
+The loop matcher requires a closed, increasing 32- or 64-bit index recurrence
+and a separate mask recording whether any lane matched. The pass also handles
+`llvm.experimental.vector.extract.last.active` for fixed vectors. Both paths
+currently match equality or inequality against zero on a naturally aligned
+integer load. They preserve the caller's fallback on an empty mask.
+A match in lane zero is a valid result. The vectorizer handles scalar tails.
+Unsupported shapes keep generic lowering.
+
+| Clang option | Last-lane implementation |
+| --- | --- |
+| `-mllvm -riscv-c906-vlast=reduce` (default) | Zero the destination, issue masked `th.vid.v` and reduce with unsigned maximum |
+| `-mllvm -riscv-c906-vlast=prefix` | Find the first exclusive prefix equal to the population count, using VL when no such prefix exists |
+| `-mllvm -riscv-c906-vlast=off` | Keep generic last-lane lowering |
+
+These are instruction sequences. RVV 0.7.1 has no dedicated `vlast.m`.
+For a directly loaded integer data vector the pass slides the selected
+element to lane zero before extraction because
+[RVV 0.7.1 scalar extraction](https://github.com/riscvarchive/riscv-v-spec/blob/0.7.1/v-spec.adoc#L3433-L3452)
+ignores LMUL. The algorithms follow Think In Geek's
+[discussion of prefix counts](https://thinkingeek.com/2026/05/28/compute-vlast-part-1/),
+[proof](https://thinkingeek.com/2026/05/30/compute-vlast-part-2/) and
+[mask-undisturbed reduction](https://thinkingeek.com/2026/06/06/compute-vlast-part-3/).
+The default is an implementation choice pending comparison on hardware.
 
 ## Validation
 

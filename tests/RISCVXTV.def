@@ -81,3 +81,25 @@ XTV(VREDMIN_VS, vredmin_vs, R)
 XTV(VREDMAXU_VS, vredmaxu_vs, R)
 XTV(VREDMAX_VS, vredmax_vs, R)
 XTV(VFREDSUM_VS, vfredsum_vs, R)
+
+XTV(VMPOPC_M, vmpopc_m, P)
+XTV(VMFIRST_M, vmfirst_m, P)
+XTV(VIOTA_M, viota_m, J)
+XTV(VSLIDEDOWN_VX, vslidedown_vx, H)
+XTV(VMSEQ_VX, vmseq_vx, Y)
+
+// Mask-undisturbed operations have a tied passthrough on the pseudo.
+#ifndef XTV_MU
+#define XTV_MU(OP, NAME, K) XTV(OP##_MU, NAME, K)
+#endif
+XTV_MU(VID_V, vmu_id_v, D)
+XTV_MU(VADD_VV, vmu_add_vv, M)
+XTV_MU(VSUB_VV, vmu_sub_vv, M)
+XTV_MU(VMUL_VV, vmu_mul_vv, M)
+XTV_MU(VAND_VV, vmu_and_vv, M)
+XTV_MU(VOR_VV, vmu_or_vv, M)
+XTV_MU(VXOR_VV, vmu_xor_vv, M)
+XTV_MU(VSLL_VV, vmu_sll_vv, M)
+XTV_MU(VSRL_VV, vmu_srl_vv, M)
+XTV_MU(VSRA_VV, vmu_sra_vv, M)
+#undef XTV_MU
