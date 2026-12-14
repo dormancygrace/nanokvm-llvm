@@ -16,3 +16,36 @@ unsigned fold(const unsigned short *a, const unsigned short *b, unsigned n) {
     s += (unsigned)a[i] * b[i];
   return s;
 }
+typedef unsigned char B;
+typedef unsigned short H;
+typedef unsigned U;
+
+U dot8(const B *a, const B *b, U n) {
+  U s = 0;
+  for (U i = 0; i < n; ++i)
+    s += a[i] * b[i];
+  return s;
+}
+
+U pressure(const H *a, const H *b, U n) {
+  U s = 0;
+  for (U i = 0; i < n; ++i)
+    s += (a[i] + b[i]) >> 3;
+  return s;
+}
+
+U two(B *restrict d, const B *a, const B *b, const U *c, U n, U m) {
+  for (U i = 0; i < n; ++i)
+    d[i] = a[i] ^ b[i];
+  U s = 0;
+  for (U i = 0; i < m; ++i)
+    s += c[i];
+  return s;
+}
+
+U sad(const B *a, const B *b, U n) {
+  U s = 0;
+  for (U i = 0; i < n; ++i)
+    s += __builtin_abs((int)a[i] - b[i]);
+  return s;
+}
