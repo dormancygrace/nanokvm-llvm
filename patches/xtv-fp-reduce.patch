@@ -85,7 +85,7 @@
 +}
 --- a/llvm/lib/Target/RISCV/RISCVXTheadVector071.h
 +++ b/llvm/lib/Target/RISCV/RISCVXTheadVector071.h
-@@ -1254,8 +1254,18 @@
+@@ -1259,8 +1259,18 @@
    bool reduce(IntrinsicInst &Red) {
      unsigned F, Op = Instruction::Call;
      Intrinsic::ID MinMax = Intrinsic::not_intrinsic;
@@ -105,7 +105,7 @@
      case Intrinsic::vector_reduce_fadd:
        if (!Red.hasAllowReassoc() || !Red.hasNoSignedZeros() ||
            !PatternMatch::match(Red.getArgOperand(0),
-@@ -1299,10 +1309,10 @@
+@@ -1304,10 +1314,10 @@
      default:
        return false;
      }
@@ -118,7 +118,7 @@
          !Step->hasNUses(2) || Step->getOpcode() != Op ||
          (Op == Instruction::Call &&
           cast<CallInst>(Step)->getIntrinsicID() != MinMax))
-@@ -1319,7 +1329,7 @@
+@@ -1324,7 +1334,7 @@
        auto *Init =
            dyn_cast_or_null<Constant>(getSplatValue(P->getIncomingValue(1 - K)));
        if (!Init || isa<UndefValue>(Init) ||
@@ -127,7 +127,7 @@
          return false;
        C906Tree Seq(*Step, ST);
 
-@@ -1342,6 +1352,41 @@
+@@ -1347,6 +1357,43 @@
          return false;
        // Preserve a vector recurrence until the unique exit. Only a full chunk
        // enters this block. Leave LLVM's scalar remainder completely intact.
@@ -157,7 +157,9 @@
 +        Vec->addIncoming(Next, BB);
 +        auto *Result = Exit.CreateIntrinsic(
 +            F == 5 ? xtheadvector_vfredmin_vs : xtheadvector_vfredmax_vs, {VT},
-+            {Next, Seed, Mode});
++            // Each lane already includes the seed. Reusing lane zero is
++            // idempotent and avoids keeping the splat live across the loop.
++            {Next, Next, Mode});
 +        auto *Low = Exit.CreateIntrinsic(xtheadvector_vext_x_v, {VT}, {Result, Mode});
 +        auto *Raw = Exit.CreateTruncOrBitCast(Low, Exit.getIntNTy(Seq.SEW));
 +        Red.replaceAllUsesWith(Exit.CreateBitCast(Raw, Init->getType()));
@@ -169,7 +171,7 @@
        if (C906Carry && !FP && F <= 3 && Red.getParent() != BB &&
            BB->getSingleSuccessor() == nullptr &&
            Red.getParent()->getSinglePredecessor() == BB &&
-@@ -2028,6 +2073,8 @@
+@@ -2033,6 +2080,8 @@
        for (auto &I : BB)
          if (auto *II = dyn_cast<IntrinsicInst>(&I))
            if (II->getIntrinsicID() == Intrinsic::vector_reduce_fadd ||
