@@ -2,7 +2,7 @@
 import re, subprocess as sp, sys
 from pathlib import Path
 ops=re.findall(r'^XTV(?:_MU)?\((\w+), (\w+), (\w+)\)', Path(__file__).with_name('RISCVXTV.def').read_text(), re.M)
-assert len(ops)==99
+assert len(ops)==119
 mask='<vscale x 8 x i1>'
 def group(m):return f'<vscale x {8*m} x i8>'
 def suffix(m):return f'nxv{8*m}i8'
@@ -22,7 +22,7 @@ with open('matrix.ll','w') as out:
    b=ty+' %b'
    args={'L':['ptr %p'],'S':[a,'ptr %p'],'E':[a],'U':[a],'I':[a,'i64 7'],'Z':[],'X':['i64 7'],'G':[a,b,mask+' %mask'],'A':[a,b,a]}.get(k,[a,b])
    pred=mask+' %mask'
-   args={'P':[pred],'J':[pred],'K':[pred,pred],'D':[a,pred],'M':[a,a,b,pred],'Y':[a,'i64 1'],'H':[a,'i64 1']}.get(k,args)
+   args={'P':[pred],'J':[pred],'K':[pred,pred],'D':[a,pred],'M':[a,a,b,pred],'Y':[a,'i64 1'],'H':[a,'i64 1'],'Q':[a,'i64 3']}.get(k,args)
    suf='' if k in 'PK' else '.'+suf
    if op in ('vlse_v','vsse_v'):args.append('i64 64')
    call=f'call {ret} @llvm.xtheadvector.{op.replace("_",".")}{suf}('+', '.join(args+[f'i64 {cfg}'])+')'

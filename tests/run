@@ -136,4 +136,5 @@ define i64 @direct(i64 %v) {
 IR
 grep -Fwq orc.b direct.s
 if grep -Ewq 'not|th\.tstnbz' direct.s; then exit 1; fi
+python3 "$d/scalar.py" "$tool/bin/llc"
 echo "Mixed Zbb and XTheadBb direct orc.b PASS"
