@@ -245,6 +245,26 @@ for level in 2 3; do
   "$ld" -static start.o indexed-ref.o lut.o -o "lut-$level"
   "$emu" -cpu c906fdv "./lut-$level"
 done
+# A full m1 byte index makes even the reverse shuffle legal. Check the
+# exact same vectorized streams with and without the experimental policy.
+for policy in default explicit; do
+  flags=(-mllvm -force-vector-width=16 -mllvm -riscv-c906-lmul=4)
+  if [[ $policy == explicit ]]; then flags+=(-mllvm -riscv-c906-index-loads); fi
+  for opt in -O3 -Os; do
+    "$cc" "${isa[@]}" "${xt[@]}" "$opt" "${flags[@]}" -S -emit-llvm "$d/indexed.c" -o forced.ll
+    names=(fixed)
+    if [[ $opt == -O3 ]]; then names+=(reverse stepin stepout); fi
+    for name in "${names[@]}"; do
+      sed -n "/^define .*@$name(/,/^}/p" forced.ll >part.ll
+      grep -Eq 'load <(16|32) x i8>' part.ll
+      if [[ $policy == explicit || ($name == fixed && $opt == -O3) ]]; then
+        grep -Fq '@llvm.masked.gather.v16i32' part.ll
+      elif grep -Fq '@llvm.masked.gather' part.ll; then
+        exit 1
+      fi
+    done
+  done
+done
 for mode in off size; do
   flags=(-O3 -mllvm -riscv-c906-index-loads=false)
   if [[ $mode == size ]]; then flags=(-Os); fi
