@@ -186,3 +186,8 @@ riscv64-linux-gnu-gcc -march=rv64gc -O2 -ffreestanding -c segments.c -o segref.o
 "$ld" -static start.o segref.o segments.o -o segments
 "$emu" -cpu c906fdv ./segments
 echo "44 segment tuples PASS"
+for level in 2 3; do
+  for width in 4 8 16; do
+    check_loop high-mul "$level" "$width" vmulh{,u,su}.{vv,vx}
+  done
+done
