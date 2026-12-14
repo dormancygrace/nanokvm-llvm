@@ -112,9 +112,13 @@ ignores LMUL. The algorithms follow Think In Geek's
 [discussion of prefix counts](https://thinkingeek.com/2026/05/28/compute-vlast-part-1/),
 [proof](https://thinkingeek.com/2026/05/30/compute-vlast-part-2/) and
 [mask-undisturbed reduction](https://thinkingeek.com/2026/06/06/compute-vlast-part-3/).
-On NanoKVM PCIe the default width of two 64-bit lanes made both methods
-slower than generic lowering in the loop above. Both improved throughput
-at 16 lanes. For a hot loop, try `#pragma clang loop vectorize_width(16)`
+On NanoKVM PCIe both methods were slower than generic lowering with two
+64-bit lanes. With four 32-bit lanes and 4,096 inputs, `reduce` took
+5.37 ns/element versus 8.81 for `off` with one match per 127 elements,
+and 7.92 versus 9.76 with 50% matches. When every element matched, `reduce`
+took 8.03 versus 7.53 for `off`. This dependence on mask density is why
+the default remains `off`. Both methods improved throughput at 16 lanes
+in these tests. For a hot loop, try `#pragma clang loop vectorize_width(16)`
 immediately before the loop with each method and measure the result on
 representative inputs. The last-lane flag does not control masked arithmetic.
 

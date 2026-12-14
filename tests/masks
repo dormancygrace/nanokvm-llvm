@@ -20,6 +20,26 @@ for method in reduce prefix off; do
       "$bin/clang" "${flags[@]}" -O$level -mllvm -force-vector-width=$width \
         -mllvm -riscv-c906-vlast=$method -c "$d/masked.c" -o masked.o
       "$bin/llvm-objdump" -d -M no-aliases masked.o extract.o >masked.dump
+      if [[ $width == 4 ]]; then
+        # In sub, the independent old-destination broadcast fills the gap
+        # between the predicate's broadcast and its first use by vand.
+        "$bin/llvm-objdump" -d --no-show-raw-insn -M no-aliases \
+          --disassemble-symbols=sub masked.o >sub.dump
+        awk '
+          { gsub(/,/, "") }
+          $2 == "th.vmv.v.x" { splat[$3] = NR }
+          $2 == "th.vand.vv" {
+            pred = splat[$4] ? splat[$4] : splat[$5]
+            use = NR
+          }
+          $2 == "th.vmsltu.vv" && $3 == "v0" { cmp = NR }
+          $2 == "th.vsub.vv" && $6 == "v0.t" {
+            old = splat[$3]
+            if (pred && pred < old && old < use && use < cmp) ok = 1
+          }
+          END { exit !ok }
+        ' sub.dump || { cat sub.dump >&2; exit 1; }
+      fi
       for op in add mul sub and or xor sll srl sra; do
         grep -Eq "th\.v$op\.vv.*v0\.t" masked.dump
       done

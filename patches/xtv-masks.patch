@@ -605,10 +605,9 @@
      return true;
    }
  };
--} // namespace
-+} // namespace (C906Strip)
 +
 +#include "RISCVXTVLast.h"
+ } // namespace
 
  struct C906V071Pass final : FunctionPass {
    static char ID;
