@@ -84,6 +84,7 @@ XTV(VFREDSUM_VS, vfredsum_vs, R)
 
 XTV(VMPOPC_M, vmpopc_m, P)
 XTV(VMFIRST_M, vmfirst_m, P)
+XTV(VMAND_MM, vmand_mm, K)
 XTV(VIOTA_M, viota_m, J)
 XTV(VSLIDEDOWN_VX, vslidedown_vx, H)
 XTV(VMSEQ_VX, vmseq_vx, Y)

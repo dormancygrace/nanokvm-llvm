@@ -59,6 +59,7 @@ authentication or nonce management.
 | xtv-correctness | Repeated XOR and sum seeds, register overlap diagnostics and vendor CSR names |
 | xtv-masks | Mask-undisturbed integer operations and last-active-lane lowering |
 | xtv-last-cost | C906 loop width selection and signed last-index reductions |
+| xtv-mask-carry | C906 mask copies, vector configuration reuse and scan threshold |
 
 The grouped pass is disabled by default. Set `-mllvm -riscv-c906-group-blocks=4`
 for a vector-only control. Use `-mllvm -riscv-c906-strip-io=0` to disable
@@ -100,12 +101,19 @@ and generates the scalar remainder. Explicit width and interleave hints
 take precedence. Auto also handles eligible VF 4 and VF 8 reductions.
 
 For the canonical runtime scan the zero-trip guard remains in place.
-Lengths 1 through 3 use individual loads. For lengths 4 through 15 the
+Lengths 1 through 3 use individual loads. For lengths 4 through 31 the
 short path examines complete groups of four from the end, stopping on a
 match and checking any remaining leading elements separately. It never
-reads beyond the input. Full vector groups stream forward, retaining the
-mask, count and base of the last nonempty group. Only that mask needs
-the prefix calculation at loop exit.
+reads beyond the input. Starting at 32 elements, full vector groups stream
+forward, retaining the mask, count and base of the last nonempty group.
+A mask copy uses `th.vmand.mm` in the scan mode. The unmasked `th.viota.m`
+can read that register directly, with a disjoint destination group. Empty
+scans skip the prefix calculation entirely.
+
+When both loop paths preserve the same mode, the compiler can move
+`th.vsetvli` to the jump into the scan and reuse that mode for the copy
+and prefix. Use `-mllvm -riscv-c906-reuse-vl=false` to disable reuse or
+`-mllvm -riscv-c906-reuse-vl` to enable it beyond these mask operations.
 
 At VF 16 the native sequence uses `e32,m4` even with a 64-bit result.
 Only the local position is narrow. The lowering checks induction order

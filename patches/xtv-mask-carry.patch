@@ -1,0 +1,275 @@
+--- a/llvm/include/llvm/IR/IntrinsicsXTV.td
++++ b/llvm/include/llvm/IR/IntrinsicsXTV.td
+@@ -86,6 +86,9 @@
+ foreach op = ["vmpopc_m", "vmfirst_m"] in
+   def int_xtheadvector_#op : Intrinsic<[llvm_i64_ty], [llvm_nxv8i1_ty, llvm_i64_ty],
+       [IntrHasSideEffects, ImmArg<ArgIndex<1>>]>;
++def int_xtheadvector_vmand_mm : Intrinsic<[llvm_nxv8i1_ty],
++    [llvm_nxv8i1_ty, llvm_nxv8i1_ty, llvm_i64_ty],
++    [IntrHasSideEffects, ImmArg<ArgIndex<2>>]>;
+ def int_xtheadvector_viota_m : Intrinsic<[llvm_anyvector_ty],
+     [llvm_nxv8i1_ty, llvm_i64_ty], [IntrHasSideEffects, ImmArg<ArgIndex<1>>]>;
+ def int_xtheadvector_vslidedown_vx : Intrinsic<[llvm_anyvector_ty],
+--- a/llvm/lib/Target/RISCV/RISCVISelDAGToDAG.cpp
++++ b/llvm/lib/Target/RISCV/RISCVISelDAGToDAG.cpp
+@@ -1167,13 +1167,16 @@
+       // register class based solely on an untrusted immediate in input IR.
+       static constexpr MVT Groups[] = {MVT::nxv8i8, MVT::nxv16i8,
+                                        MVT::nxv32i8, MVT::nxv64i8};
++      bool MaskResult = Kind == 'C' || Kind == 'Y' || Kind == 'K';
+       if (Kind != 'S' && Kind != 'E' && Kind != 'P' &&
+-          Node->getValueType(0) != ((Kind == 'C' || Kind == 'Y') ? MVT::nxv8i1 : Groups[Group + (Kind == 'W')]))
++          Node->getValueType(0) !=
++              (MaskResult ? MVT::nxv8i1 : Groups[Group + (Kind == 'W')]))
+         report_fatal_error("invalid XTheadVector result register group");
+       SmallVector<SDValue> Ops;
+       for(unsigned I=2;I<Last;++I) {
+         EVT VT = Node->getOperand(I).getValueType();
+-        bool Mask = Kind == 'P' || Kind == 'J' || (Kind == 'D' && I == 3) ||
++        bool Mask = Kind == 'P' || Kind == 'J' || Kind == 'K' ||
++                    (Kind == 'D' && I == 3) ||
+                     (Kind == 'G' && I == 4) || (Kind == 'M' && I == 5);
+         if (VT.isVector() && VT != (Mask ? MVT::nxv8i1 : Groups[Group]))
+           report_fatal_error("invalid XTheadVector operand register group");
+--- a/llvm/lib/Target/RISCV/RISCVXTV.def
++++ b/llvm/lib/Target/RISCV/RISCVXTV.def
+@@ -84,6 +84,7 @@
+
+ XTV(VMPOPC_M, vmpopc_m, P)
+ XTV(VMFIRST_M, vmfirst_m, P)
++XTV(VMAND_MM, vmand_mm, K)
+ XTV(VIOTA_M, viota_m, J)
+ XTV(VSLIDEDOWN_VX, vslidedown_vx, H)
+ XTV(VMSEQ_VX, vmseq_vx, Y)
+--- a/llvm/lib/Target/RISCV/RISCVXTVExpand.h
++++ b/llvm/lib/Target/RISCV/RISCVXTVExpand.h
+@@ -4,13 +4,14 @@
+ #ifndef LLVM_LIB_TARGET_RISCV_XTVEXPAND_H
+ #define LLVM_LIB_TARGET_RISCV_XTVEXPAND_H
+ #include "RISCVInstrInfo.h"
++#include "llvm/ADT/SmallPtrSet.h"
+ #include "llvm/CodeGen/MachineFunctionPass.h"
+ #include "llvm/CodeGen/MachineInstrBuilder.h"
+ namespace llvm {
+ namespace {
+-static cl::opt<bool>
+-    C906VL("riscv-c906-reuse-vl", cl::Hidden, cl::init(false),
+-           cl::desc("Reuse full-length XTheadVector configurations"));
++static cl::opt<cl::boolOrDefault> C906VL(
++    "riscv-c906-reuse-vl", cl::Hidden, cl::init(cl::boolOrDefault::BOU_UNSET),
++    cl::desc("Reuse full-length XTheadVector configurations (default: scans only)"));
+ static cl::opt<bool>
+     C906Mix("riscv-c906-mix", cl::Hidden, cl::init(false),
+             cl::desc("Fill XTheadVector dependency gaps with GPR operations"));
+@@ -33,9 +34,8 @@
+            I.getOpcode() == RISCV::CSRRS || I.getOpcode() == RISCV::CSRRSI ||
+            I.getOpcode() == RISCV::CSRRC || I.getOpcode() == RISCV::CSRRCI;
+   }
+-  static bool simplifyVL(MachineFunction &MF, const TargetRegisterInfo &TRI) {
++  static bool hoistSelfLoops(MachineFunction &MF, const TargetRegisterInfo &TRI) {
+     bool Changed = false;
+-    SmallVector<MachineInstr *, 8> Erase;
+     for (auto &BB : MF) {
+       if (BB.isEHPad() || BB.hasAddressTaken() || BB.pred_empty() ||
+           &BB == &MF.front() || BB.empty())
+@@ -68,6 +68,46 @@
+         Changed = true;
+       }
+     }
++    return Changed;
++  }
++
++  // A scan has a separate latch and a conditional mask update. Move the
++  // first configuration to the incoming jump only when the other edge
++  // already provides exactly that mode, including on a miss.
++  static bool setupScan(MachineBasicBlock &BB,
++                        const DenseMap<MachineBasicBlock *, int> &Out) {
++    if (BB.pred_size() != 2 || BB.hasAddressTaken() || BB.isEHPad() ||
++        BB.isInlineAsmBrIndirectTarget() || &BB == &BB.getParent()->front())
++      return false;
++    auto It = BB.getFirstNonDebugInstr(false);
++    if (It == BB.end() || mode(*It) < 0 ||
++        !llvm::any_of(BB, [](const MachineInstr &I) {
++          return I.getOpcode() == RISCV::TH_VMPOPC_M;
++        }))
++      return false;
++    int Required = mode(*It);
++    auto *Pre = *BB.pred_begin();
++    auto *Back = *std::next(BB.pred_begin());
++    if (Out.lookup(Pre) == Required)
++      std::swap(Pre, Back);
++    if (Out.lookup(Back) != Required || Out.lookup(Pre) == Required ||
++        Pre == &BB || Pre->succ_size() != 1)
++      return false;
++    auto Jump = Pre->getFirstTerminator();
++    if (Jump == Pre->end() || Jump->isBundled() ||
++        Jump != Pre->getLastNonDebugInstr(false) ||
++        Jump->getOpcode() != RISCV::PseudoBR || !Jump->getOperand(0).isMBB() ||
++        Jump->getOperand(0).getMBB() != &BB)
++      return false;
++    Pre->splice(Jump, &BB, It);
++    return true;
++  }
++
++  static bool simplifyVL(MachineFunction &MF, const TargetRegisterInfo &TRI,
++                         const SmallPtrSetImpl<MachineInstr *> &MaskConfigs) {
++    bool General = C906VL == cl::boolOrDefault::BOU_TRUE;
++    bool Changed = General && hoistSelfLoops(MF, TRI);
++    SmallVector<MachineInstr *, 8> Erase;
+     // Meet on full-length modes. -2 means not yet reached, -1 means
+     // unknown/conflicting. A block with no local definition is transparent.
+     DenseMap<MachineBasicBlock *, int> In, Out, Last;
+@@ -105,7 +145,7 @@
+       for (auto &I : BB) {
+         int Config = mode(I);
+         if (Config >= 0) {
+-          if (State == Config)
++          if (State == Config && (General || MaskConfigs.contains(&I)))
+             Erase.push_back(&I);
+           State = Config;
+         } else if (barrier(I, TRI))
+@@ -114,6 +154,11 @@
+     }
+     for (auto *I : Erase)
+       I->eraseFromParent();
++    // MaskConfigs restricts erasure. Setup considers every block with
++    // vmpopc in this function, independently proving each incoming mode.
++    if (!MaskConfigs.empty())
++      for (auto &BB : MF)
++        Changed |= setupScan(BB, Out);
+     return Changed || !Erase.empty();
+   }
+   // Only move pure GPR operations. Keep vector memory order intact.
+@@ -321,7 +366,7 @@
+
+ public:
+   static char ID;
+-  explicit XTVExpand(bool Before) : MachineFunctionPass(ID), BeforeRA(Before) {}
++  explicit XTVExpand(bool Before = false) : MachineFunctionPass(ID), BeforeRA(Before) {}
+   StringRef getPassName() const override {
+     return BeforeRA ? "XTheadVector scratch lifetimes"
+                     : "XTheadVector VL and instruction expansion";
+@@ -333,6 +378,7 @@
+     const auto &TII = *ST.getInstrInfo();
+     const auto &TRI = *ST.getRegisterInfo();
+     bool Strip = MF.getFunction().hasFnAttribute("c906-strip-e32");
++    SmallPtrSet<MachineInstr *, 8> MaskConfigs;
+     bool Changed = BeforeRA && Strip && fuseMAC(MF, TII);
+     for (auto &BB : MF) {
+       int Current = -1;
+@@ -445,9 +491,14 @@
+         unsigned N = MI.getNumExplicitOperands() - (WholeType < 0);
+         unsigned Type = WholeType < 0 ? MI.getOperand(N).getImm() : WholeType;
+         if (Current != int(Type)) {
+-          BuildMI(BB, MI, DL, TII.get(RISCV::TH_VSETVLI), RISCV::X0)
+-              .addReg(RISCV::X0)
+-              .addImm(Type);
++          auto Set = BuildMI(BB, MI, DL, TII.get(RISCV::TH_VSETVLI), RISCV::X0)
++                         .addReg(RISCV::X0)
++                         .addImm(Type);
++          // Enable local mask reuse and scan setup by default. Explicit
++          // -riscv-c906-reuse-vl=false disables both optimizations.
++          if (C906VL != cl::boolOrDefault::BOU_FALSE &&
++              (Real == RISCV::TH_VMAND_MM || Real == RISCV::TH_VIOTA_M))
++            MaskConfigs.insert(Set.getInstr());
+           Current = Type;
+         }
+         if (Sat)
+@@ -487,8 +538,8 @@
+       }
+     }
+     if (!BeforeRA && Changed) {
+-      if (C906VL)
+-        simplifyVL(MF, TRI);
++      if (C906VL == cl::boolOrDefault::BOU_TRUE || !MaskConfigs.empty())
++        simplifyVL(MF, TRI, MaskConfigs);
+       if (C906Mix)
+         for (auto &BB : MF) {
+           mix(BB, TRI);
+@@ -500,6 +551,9 @@
+   }
+ };
+ char XTVExpand::ID = 0;
++static RegisterPass<XTVExpand> XTVExpandPass(
++    "riscv-xtv-expand", "Expand XTheadVector groups after allocation", false,
++    false);
+ } // namespace
+ } // namespace llvm
+ #endif
+--- a/llvm/lib/Target/RISCV/RISCVXTVLast.h
++++ b/llvm/lib/Target/RISCV/RISCVXTVLast.h
+@@ -98,7 +98,8 @@
+     Guard->setCondition(B.CreateICmpULT(End, B.getInt64(4)));
+     Wide->replacePhiUsesWith(From, Entry);
+     B.SetInsertPoint(Entry);
+-    B.CreateCondBr(Below, Check, Wide);
++    // A single VF 16 group cannot amortize the mask carry and prefix.
++    B.CreateCondBr(B.CreateICmpULT(End, B.getInt64(32)), Check, Wide);
+
+     // Read only complete groups, from the end. Freeze the values before
+     // branching, since poison in a lane can be overwritten by a later match
+@@ -658,13 +659,44 @@
+       return Kept;
+     };
+     Value *Start = Keep(Base, ConstantInt::get(Ty, 0));
++    // Copy only the predicate bits in the current mode. A generic whole
++    // register copy would switch to e8,m1 and back on every nonempty group.
++    B.SetInsertPoint(Hit);
++    Group.Mask = B.CreateIntrinsic(Intrinsic::xtheadvector_vmand_mm, {},
++                                   {Group.Mask, Group.Mask, Group.Mode});
+     Group.Mask = Keep(Group.Mask, PoisonValue::get(Group.Mask->getType()));
+     Group.Count = Keep(Group.Count, B.getInt64(0));
+     B.SetInsertPoint(&*Exit->getFirstInsertionPt());
+     Any = B.CreateIsNotNull(Group.Count);
++    // The carried mask is poison until the first hit. Bypass the
++    // entire prefix calculation for an empty scan.
++    auto *Join = &*B.GetInsertPoint();
++    auto *Found = SplitBlockAndInsertIfThen(B.CreateFreeze(Any),
++                                            Join->getIterator(), false);
++    B.SetInsertPoint(Found);
+     Value *Index = lastPrefix(B, Group, N);
+-    Last = B.CreateSelect(
+-        Any, B.CreateAdd(Start, B.CreateZExtOrTrunc(Index, Ty)), Seed);
++    Value *Pos = B.CreateAdd(Start, B.CreateZExtOrTrunc(Index, Ty));
++    auto *Result = PHINode::Create(Ty, 2, "", Join->getIterator());
++    Result->addIncoming(Pos, Found->getParent());
++    // UMax encodes an empty scan with a separate select. Fold that
++    // select into the empty edge when its fallback is available there.
++    Value *Empty = Seed;
++    if (!Signed && Red.hasOneUse() && Test->hasOneUse()) {
++      auto *Sel = dyn_cast<SelectInst>(*Red.user_begin());
++      bool IfEmpty = Test->getPredicate() == ICmpInst::ICMP_EQ;
++      if (Sel && Sel->getCondition() == Test &&
++          (IfEmpty ? Sel->getFalseValue() : Sel->getTrueValue()) == &Red) {
++        Value *Fallback = IfEmpty ? Sel->getTrueValue() : Sel->getFalseValue();
++        if (isa<Constant>(Fallback) || isa<Argument>(Fallback)) {
++          Empty = Fallback;
++          Sel->replaceAllUsesWith(Result);
++          Sel->eraseFromParent();
++        }
++      }
++    }
++    Result->addIncoming(Empty, Exit);
++    Last = Result;
++    B.SetInsertPoint(Exit->getTerminator());
+   } else {
+     auto *Prev = Carry(Seed);
+     Value *Candidate = B.CreateAdd(Base, B.CreateZExtOrTrunc(L.Index, Ty));
+--- a/llvm/lib/Target/RISCV/RISCVXTVPseudos.td
++++ b/llvm/lib/Target/RISCV/RISCVXTVPseudos.td
+@@ -1323,8 +1323,14 @@
+       (ins VMV0:$src, uimm5:$vtype), []>, Sched<[!cast<SchedWrite>("WriteVMPopV_M"#m)]>;
+   def PseudoXTV_VMFIRST_M_M#m : Pseudo<(outs GPR:$dst),
+       (ins VMV0:$src, uimm5:$vtype), []>, Sched<[!cast<SchedWrite>("WriteVMFFSV_M"#m)]>;
++  def PseudoXTV_VMAND_MM_M#m : Pseudo<(outs VR:$dst),
++      (ins VR:$lhs, VR:$rhs, uimm5:$vtype), []>,
++      Sched<[!cast<SchedWrite>("WriteVMALUV_M"#m)]>;
++  // The unmasked source is ordinary mask data. RVV 0.7.1 forbids
++  // overlap with any register of the prefix destination group.
++  let Constraints = "@earlyclobber $dst" in
+   def PseudoXTV_VIOTA_M_M#m : Pseudo<(outs RC:$dst),
+-      (ins VMV0:$src, uimm5:$vtype), []>, Sched<[!cast<SchedWrite>("WriteVIotaV_M"#m)]>;
++      (ins VR:$src, uimm5:$vtype), []>, Sched<[!cast<SchedWrite>("WriteVIotaV_M"#m)]>;
+   def PseudoXTV_VSLIDEDOWN_VX_M#m : Pseudo<(outs RC:$dst),
+       (ins RC:$src, GPR:$offset, uimm5:$vtype), []>,
+       Sched<[!cast<SchedWrite>("WriteVSlideDownX_M"#m)]>;
