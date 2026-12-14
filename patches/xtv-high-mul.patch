@@ -18,13 +18,13 @@
 --- a/llvm/lib/Target/RISCV/RISCVSubtarget.cpp
 +++ b/llvm/lib/Target/RISCV/RISCVSubtarget.cpp
 @@ -320,7 +320,8 @@
-   // immediate on the pseudo still carries SEW and LMUL before expansion.
+   // which has additional passthrough and mask operands.
    if (Dep.getKind() == SDep::Data &&
        (A.starts_with("PseudoXTV_VMUL_VX_M") ||
--       A.starts_with("PseudoXTV_VMUL_VV_M")) && P->getOperand(3).isImm()) {
+-       A.starts_with("PseudoXTV_VMUL_VV_M"))) {
 +       A.starts_with("PseudoXTV_VMUL_VV_M") ||
-+       A.starts_with("PseudoXTV_VMULH")) && P->getOperand(3).isImm()) {
-     unsigned VType = P->getOperand(3).getImm();
++       A.starts_with("PseudoXTV_VMULH"))) {
+     unsigned VType = P->getOperand(P->getNumExplicitOperands() - 1).getImm();
      unsigned M = 1u << (VType & 3);
      unsigned SEW = 8u << ((VType >> 2) & 3);
 --- a/llvm/lib/Target/RISCV/RISCVXTV.def
@@ -60,12 +60,13 @@
 +}
 --- a/llvm/lib/Target/RISCV/RISCVXTheadVector071.h
 +++ b/llvm/lib/Target/RISCV/RISCVXTheadVector071.h
-@@ -659,6 +659,50 @@
-   }
-   // Match a single-use 2*SEW product. The first multiplier is vs1/rs1,
-   // which determines the signed operand for the mixed forms in RVV 0.7.1.
+@@ -660,6 +660,50 @@
+       return 0;
+     record(VX, D, L, S);
+     return D;
++  }
 +  // The top half is identical for lshr and ashr after truncation.
-+  // vx mixed products require the signed operand in the vector register.
++  // For vmulhsu, the signed factor must be vs2 (A), even in the vx form.
 +  static Intrinsic::ID highProduct(TruncInst *Tr, Value *&A, Value *&B) {
 +    using namespace Intrinsic;
 +    unsigned E = Tr->getType()->getScalarSizeInBits();
@@ -107,11 +108,10 @@
 +                 : SB ? xtheadvector_vmulh_vv : xtheadvector_vmulhsu_vv;
 +    return !SA ? xtheadvector_vmulhu_vx
 +               : SB ? xtheadvector_vmulh_vx : xtheadvector_vmulhsu_vx;
-+  }
-   unsigned wideMAC(BinaryOperator *Mul, Value *Acc) {
-     if (!Mul || Mul->getOpcode() != Instruction::Mul || !Mul->hasOneUse() ||
-         SEW < 16 || M < 2)
-@@ -1360,13 +1404,30 @@
+   }
+   // Match a single-use 2*SEW product. The first multiplier is vs1/rs1,
+   // which determines the signed operand for the mixed forms in RVV 0.7.1.
+@@ -1365,13 +1409,30 @@
    bool lower(StoreInst &S) {
      Value *Old = S.getValueOperand(), *Root = Old;
      unsigned E = Old->getType()->getScalarSizeInBits();

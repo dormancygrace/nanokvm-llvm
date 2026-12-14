@@ -85,12 +85,13 @@
 +XTV(VNSRL_VV, vnsrl_vv, r)
 --- a/llvm/lib/Target/RISCV/RISCVXTVPseudos.td
 +++ b/llvm/lib/Target/RISCV/RISCVXTVPseudos.td
-@@ -1391,3 +1391,23 @@
+@@ -1391,3 +1391,24 @@
          (ins W:$old, GPR:$x, RC:$y, uimm5:$vtype), []>,
          Sched<[!cast<SchedWrite>("WriteVIWMulAddX_M"#g)]>;
  }
 +
-+// A narrowing source spans twice the destination group.
++// A narrowing source spans twice the destination group. The M8 entry
++// only fills the opcode table. ISel rejects it before selection.
 +let hasSideEffects = 1, mayLoad = 0, mayStore = 0,
 +    Constraints = "@earlyclobber $dst" in
 +foreach m = [1, 2, 4, 8] in {
@@ -111,7 +112,7 @@
 +}
 --- a/llvm/lib/Target/RISCV/RISCVXTheadVector071.h
 +++ b/llvm/lib/Target/RISCV/RISCVXTheadVector071.h
-@@ -713,6 +713,55 @@
+@@ -713,6 +713,57 @@
      Width = SEW;
      return D;
    }
@@ -138,6 +139,8 @@
 +    if (Shift) {
 +      Value *V = Shift->getOperand(1);
 +      if (Value *X = getSplatValue(V)) {
++        if (isa<UndefValue>(X))
++          return 0;
 +        auto *C = dyn_cast<ConstantInt>(X);
 +        if (C && isUInt<5>(C->getZExtValue()))
 +          Amount = C->getZExtValue();
@@ -167,7 +170,7 @@
    unsigned build(Value *V) {
      if (auto *LI = dyn_cast<LoadInst>(V))
        return load(LI);
-@@ -753,6 +802,8 @@
+@@ -753,6 +804,8 @@
      bool Unary = false, FMA = false;
      int Code = -1;
      switch (I->getOpcode()) {
@@ -176,7 +179,7 @@
      case Instruction::BitCast:
        if (!I->getOperand(0)->hasOneUse())
          return 0;
-@@ -1033,6 +1084,8 @@
+@@ -1033,6 +1086,8 @@
        if (Shape == 'W' || Shape == 'F' || Shape == 'T')
          Types.push_back(ScalableVectorType::get(B.getInt8Ty(), O.M * 16));
        Types.push_back(T);
@@ -185,7 +188,7 @@
        SmallVector<Value *> Args;
        switch (Shape) {
        case 'L':
-@@ -1054,9 +1107,11 @@
+@@ -1054,9 +1109,11 @@
          break;
        case 'Z':
          break;

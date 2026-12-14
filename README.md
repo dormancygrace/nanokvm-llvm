@@ -62,9 +62,14 @@ authentication or nonce management.
 | xtv-last-cost | C906 loop width selection and signed last-index reductions |
 | xtv-mask-carry | C906 mask copies, vector configuration reuse and scan threshold |
 | xtv-scalar | Integer vector-scalar and immediate operands, SEW-aware multiply latency |
-| xtv-wide-mac | Widening multiply-add on loaded accumulators with signed, unsigned or mixed factors |
-| xtv-index-load | Opt-in indexed loads for cache-resident tables |
+| xtv-wide-mac | Widening multiply-add on loaded accumulators at destination LMUL ≥ 2 |
 | xtv-narrow | Narrowing shifts inside integer vector expressions |
+| xtv-index-load | Opt-in indexed loads for cache-resident tables |
+
+Widening MAC needs a destination group of at least m2. The default
+128-bit vector width (m1) is too small. Use
+`-mllvm -riscv-c906-lmul=2` or `-mllvm -riscv-c906-auto-lmul`. The loop
+vectorizer must still pick a wide enough group.
 
 The grouped pass is disabled by default. Set `-mllvm -riscv-c906-group-blocks=4`
 for a vector-only control. Use `-mllvm -riscv-c906-strip-io=0` to disable
@@ -78,7 +83,9 @@ and kernel-managed vector context.
 Use `-mllvm -riscv-c906-index-loads` for small resident tables. A full
 gather from a scalar base and a loaded vector of offsets can use
 `th.vlxbu.v`, `th.vlxhu.v` or `th.vlxwu.v`. The SG2002 sign-extends
-byte offsets. The unsigned suffix describes the loaded element. An
+byte offsets. The gather must feed a single store directly or through
+one zero extension. Arithmetic consumers, reductions and dynamic masks
+keep generic pricing and lowering. The unsigned suffix describes the loaded element. An
 unconstrained unsigned 32-bit index needs more than 32 signed bits.
 Partial masks and unsupported address expressions go through the LLVM
 scalarizer. The pinned emulator differs on negative sub-XLEN indices.
@@ -242,7 +249,7 @@ min/max values and reduce once at the exit. Strict FP code stays on the
 existing path.
 
 `llvm.experimental.vector.compress` can use `th.vcompress.vm` for same-width
-integer equality masks and a poison passthrough. Only the packed prefix is
+integer equality masks and a poison or undef passthrough. Only the packed prefix is
 defined. An explicit fill value stays on the generic path. The measured
 cost grows from 3 to 136 cycles between m1 and m8.
 
@@ -283,6 +290,11 @@ for direct load / binary operation / store loops. Add
 half-precision operations in C. This opt-in covers addition, subtraction,
 multiplication and division. It leaves the scalar ISA, comparisons, min/max,
 conversions and strict FP functions alone. It does not advertise Zfh.
+For LTO and ThinLTO also pass `-Wl,-mllvm,-riscv-c906-vector-half` at
+link time. With LLVM 23.1.7 avoid combining `-ffp-model=strict` and
+`-Xclang -ffloat16-excess-precision=none` on scalar targets without Zfh.
+Upstream RISC-V legalization rejects constrained half arithmetic in this
+configuration even with the vector option disabled.
 
 A scalar remainder may still call `__extendhfsf2` and `__truncsfhf2`. Use
 libraries built for the board. Some cross libgcc builds require standard V.
