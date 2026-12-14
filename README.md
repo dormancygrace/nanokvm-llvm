@@ -112,6 +112,7 @@ Only the local position is narrow. The lowering checks induction order
 for both unsigned maximum with a separate match mask and signed maximum
 with a minimum-value sentinel. It preserves the fallback on empty scans
 and distinguishes a match at index zero. Use
+`-Rpass=riscv-c906-vlast` to confirm short-path specialization and
 `-Rpass-missed=riscv-c906-vlast` to diagnose missed selected reductions.
 
 The automatic width policy keeps recognized scans scalar for comparisons

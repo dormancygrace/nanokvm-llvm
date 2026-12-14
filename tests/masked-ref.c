@@ -51,6 +51,12 @@ int main(void) {
       return 15;
     if (check(16))
       return 2;
+#ifdef TEST_AUTO
+    // At each shorter length, visit every low-n-bit mask exactly once.
+    for (U n = 15; n && bits < (1u << n); --n)
+      if (check(n))
+        return 17;
+#endif
   }
   a[0] = a[1] = a[2] = a[3] = 0;
   if (before_store(a, b, -77) != -77 || a[0] != 1)

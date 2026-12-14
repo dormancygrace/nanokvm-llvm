@@ -35,7 +35,7 @@
      if (Level != OptimizationLevel::O0)
 --- a/llvm/lib/Target/RISCV/RISCVXTVLast.h
 +++ b/llvm/lib/Target/RISCV/RISCVXTVLast.h
-@@ -1,15 +1,330 @@
+@@ -1,15 +1,335 @@
  // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
  // Included in the C906 lowering pass's anonymous namespace.
 
@@ -183,6 +183,8 @@
 +    B.SetInsertPoint(Small);
 +    B.CreateCondBr(B.CreateIsNull(Cursor), Done, First);
 +    Answer->addIncoming(Fallback, Small);
++    // The rotated loop's zero-trip guard excludes End == 0 on the edge
++    // from From. The edge from Small explicitly excludes Cursor == 0.
 +    B.SetInsertPoint(First);
 +    auto *Count = B.CreatePHI(B.getInt64Ty(), 2);
 +    Count->addIncoming(End, From);
@@ -200,6 +202,9 @@
 +        B.CreateCondBr(B.CreateICmpEQ(Count, B.getInt64(I + 1)), Done, First);
 +      }
 +    }
++    Update.getContext().diagnose(
++        OptimizationRemark("riscv-c906-vlast", "ShortScan", &Update)
++        << "specialized C906 short scan in " << BB->getParent()->getName());
 +    return true;
 +  }
 +
@@ -375,7 +380,7 @@
 
  // Keep the empty predicate separate. Lane zero is a valid result, and an
  // extract must never see an out-of-bounds index on the empty path.
-@@ -18,8 +333,29 @@
+@@ -18,8 +338,29 @@
    Value *Any;
  };
 
@@ -406,7 +411,7 @@
    using namespace Intrinsic;
    if (!Cmp || !Cmp->isEquality() || Cmp->getParent() != At.getParent() ||
        !PatternMatch::match(Cmp->getOperand(1), PatternMatch::m_Zero()))
-@@ -51,22 +387,20 @@
+@@ -51,22 +392,20 @@
              : W == 16 ? xtheadvector_vlhu_v
                        : xtheadvector_vlwu_v;
    Value *Data = B.CreateIntrinsic(ID, {T}, {Load->getPointerOperand(), Mode});
@@ -439,7 +444,7 @@
    } else {
      // RVV 0.7.1 keeps masked-off elements of the old destination.
      Value *Zero =
-@@ -133,15 +467,38 @@
+@@ -133,15 +472,38 @@
        : DT(F), LI(DT), AC(F), SE(F, TLI, AC, DT, LI) {}
  };
 
@@ -483,7 +488,7 @@
    auto *VT = dyn_cast<FixedVectorType>(Select->getType());
    if (!Phi || !VT || Phi->getParent() != Select->getParent() ||
        Phi->getNumIncomingValues() != 2)
-@@ -152,6 +509,12 @@
+@@ -152,6 +514,12 @@
    if (K < 0 || !is_contained({32u, 64u}, E) || N > 1024 / E ||
        !isPowerOf2_32(N))
      return false;
@@ -496,7 +501,7 @@
    auto *Start = dyn_cast<Constant>(IV.getIncomingValue(1 - K));
    auto *Next = dyn_cast<BinaryOperator>(IV.getIncomingValue(K));
    if (!Start || !Next || !IV.hasNUses(2) || !Next->hasOneUse() ||
-@@ -165,7 +528,7 @@
+@@ -165,7 +533,7 @@
      if (!A || !B || !A->equalsInt(J) || !B->equalsInt(N))
        return false;
    }
@@ -505,7 +510,7 @@
      return true;
 
    // A narrow vector induction can lack nuw despite a bounded scalar count.
-@@ -177,22 +540,26 @@
+@@ -177,22 +545,26 @@
    auto *Backedges =
        dyn_cast<SCEVConstant>(Analyses->SE.getConstantMaxBackedgeTakenCount(L));
    return Backedges && Backedges->getAPInt().getActiveBits() + Log2_32(N) <=
@@ -538,7 +543,7 @@
        IV->getNumIncomingValues() != 2 || !Old->hasOneUse() || Exit == BB ||
        Exit->getSinglePredecessor() != BB)
      return false;
-@@ -200,68 +567,142 @@
+@@ -200,68 +572,142 @@
    if (K < 0)
      return false;
    BasicBlock *Pre = IV->getIncomingBlock(1 - K);
@@ -662,7 +667,7 @@
 +      return Kept;
 +    };
 +    Value *Start = Keep(Base, ConstantInt::get(Ty, 0));
-+    Group.Mask = Keep(Group.Mask, UndefValue::get(Group.Mask->getType()));
++    Group.Mask = Keep(Group.Mask, PoisonValue::get(Group.Mask->getType()));
 +    Group.Count = Keep(Group.Count, B.getInt64(0));
 +    B.SetInsertPoint(&*Exit->getFirstInsertionPt());
 +    Any = B.CreateIsNotNull(Group.Count);
@@ -722,7 +727,7 @@
  }
 
  static bool lowerC906Last(Function &F, const RISCVSubtarget &ST,
-@@ -270,12 +711,20 @@
+@@ -270,12 +716,20 @@
    std::optional<LastAnalyses> Analyses;
    for (auto &BB : F)
      for (auto &I : BB)
@@ -748,7 +753,7 @@
    Analyses.reset();
    bool Changed = false;
    for (auto &Handle : Work)
-@@ -283,8 +732,46 @@
+@@ -283,8 +737,46 @@
        if (I->getIntrinsicID() ==
            Intrinsic::experimental_vector_extract_last_active)
          Changed |= lowerLastExtract(*I, ST);

@@ -69,8 +69,12 @@ body:
   %inc = add nuw <16 x i32> %idx, splat (i32 16)
   %next = add i64 %i, 1
   %stop = icmp eq i64 %next, %count
-  br i1 %stop, label %exit, label %body
+  br i1 %stop, label %exit, label %body, !llvm.loop !0
 exit:
   %max = call i32 @llvm.vector.reduce.smax.v16i32(<16 x i32> %update)
   ret i32 %max
 }
+
+; Even a selected scan must pass the induction proof and report a miss here.
+!0 = distinct !{!0, !1}
+!1 = !{!"llvm.loop.c906.last", i32 1}

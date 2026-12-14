@@ -85,24 +85,52 @@ test "$(grep -c 'th.vredmaxu.vs' auto.dump)" = 4
 riscv64-linux-gnu-gcc -march=rv64gc -mabi=lp64d -O2 -ffreestanding \
   -fno-tree-vectorize -DTEST_AUTO -c "$d/masked-ref.c" -o auto-ref.o
 "$bin/llc" -mtriple=riscv64-linux-gnu -mattr=+xtheadvector,+m,+a,+f,+d,+c \
-  -mtune=thead-c906 -verify-machineinstrs -filetype=obj "$d/extract.ll" -o generic.o
+  -mtune=thead-c906 -verify-machineinstrs -pass-remarks-missed=riscv-c906-vlast \
+  -filetype=obj "$d/extract.ll" -o generic.o 2>miss.log || { cat miss.log >&2; exit 1; }
+grep -Fq 'could not prove or lower the selected C906 last-index recurrence' miss.log
 "$bin/llvm-objdump" -d -M no-aliases generic.o >generic.dump
 if grep -Eq 'th\.(vmpopc|viota|vid|vmfirst)\.' generic.dump; then exit 1; fi
 
 check_prefix() {
-  for fn in last last32 lastSigned lastZero; do
-    "$bin/llvm-objdump" -d -M no-aliases --disassemble-symbols="$fn" "$1" >scan.dump
-    grep -Eq 'th\.vsetvli.*e32, m4' scan.dump
+  local obj=$1 lmul=$2 fn op
+  shift 2
+  for fn in "$@"; do
+    "$bin/llvm-objdump" -d -M no-aliases --disassemble-symbols="$fn" "$obj" >scan.dump
+    grep -Eq "th\.vsetvli.*e32, m$lmul" scan.dump
     for op in vmpopc.m viota.m vmfirst.m; do
       test "$(grep -Fc "th.$op" scan.dump)" = 1
     done
   done
 }
 
+# Enable unrolling so a fixed-trip scan must preserve its own reduction loop.
+policy=("${flags[@]}" -O3 -funroll-loops -DTEST_POLICY -mllvm -riscv-c906-auto-lmul)
+"$bin/clang" "${policy[@]}" -ffunction-sections -c "$d/masked.c" -o policy.o
+check_prefix policy.o 4 scanSpan fixed64 fixed4096 scanCopy scanRotate
+check_prefix policy.o 1 scan4
+check_prefix policy.o 2 scan8
+# Check for unrolling and extra vector epilogues before backend scalarization.
+"$bin/clang" "${policy[@]}" -S -emit-llvm "$d/masked.c" -o policy.ll
+for fn in fixed64 fixed4096; do
+  sed -n "/^define .*@$fn(/,/^}/p" policy.ll >scan.ll
+  test "$(grep -Fc 'load <16 x i32>' scan.ll)" = 1
+done
+for fn in scanCopy scanRotate; do
+  sed -n "/^define .*@$fn(/,/^}/p" policy.ll >scan.ll
+  # One vector load for the neighbor and one for the scan.
+  test "$(grep -Fc 'load <' scan.ll)" = 2
+  test "$(grep -Ec 'call .*@llvm\.vector\.reduce\.[su]max\.' scan.ll)" = 1
+done
+
+scans=(last last32 lastSigned lastZero)
 for level in 2 3; do
   "$bin/clang" "${flags[@]}" -O$level -ffunction-sections -DTEST_AUTO \
-    -c "$d/masked.c" -o auto.o
-  check_prefix auto.o
+    -Rpass=riscv-c906-vlast -c "$d/masked.c" -o auto.o 2>short.log ||
+    { cat short.log >&2; exit 1; }
+  for fn in "${scans[@]}"; do
+    grep -Fq "specialized C906 short scan in $fn " short.log
+  done
+  check_prefix auto.o 4 "${scans[@]}"
   "$bin/ld.lld" -static start.o auto-ref.o auto.o generic.o -o "scan$level"
   "$emu" -cpu c906fdv "./scan$level"
   echo "C906 auto last-index O$level PASS"
@@ -111,7 +139,7 @@ for mode in thin full; do
   "$bin/clang" "${flags[@]}" -O3 -DTEST_AUTO -flto=$mode -c "$d/masked.c" -o scan.bc
   "$bin/ld.lld" -r --lto-O3 -mllvm=-mattr=+f,+d -mllvm=-verify-machineinstrs \
     scan.bc -o "scan-$mode.o"
-  check_prefix "scan-$mode.o"
+  check_prefix "scan-$mode.o" 4 "${scans[@]}"
   "$bin/ld.lld" -static start.o auto-ref.o "scan-$mode.o" generic.o -o "scan-$mode"
   "$emu" -cpu c906fdv "./scan-$mode"
   echo "C906 $mode LTO last-index PASS"
@@ -128,9 +156,10 @@ for kind in control off limited novec; do
   "$bin/clang" "${flags[@]}" "${options[@]}" -O3 -ffunction-sections -DTEST_AUTO \
     -c "$d/masked.c" -o "$kind.o"
 done
-for fn in last last32 lastSigned lastZero last8 last16 disabled computedBound; do
+scalar=(last8 last16 disabled computedBound findKey aboveKey matchBits)
+for fn in "${scans[@]}" "${scalar[@]}"; do
   kinds=(control off limited novec)
-  case $fn in last8|last16|disabled|computedBound) kinds+=(auto) ;; esac
+  case $fn in last|last32|lastSigned|lastZero) ;; *) kinds+=(auto) ;; esac
   for kind in "${kinds[@]}"; do
     riscv64-linux-gnu-objcopy -O binary -j ".text.$fn" "$kind.o" "$kind.bin"
     test -s "$kind.bin"
