@@ -1,0 +1,22 @@
+#!/usr/bin/env bash
+set -euo pipefail
+bin=$(realpath "$1")/bin
+emu=$(realpath "$2")
+d=$(cd "$(dirname "$0")" && pwd)
+mkdir -p "$3"
+cd "$3"
+gcc=(riscv64-linux-gnu-gcc -march=rv64gc -mabi=lp64d -O2 -ffreestanding -fno-tree-vectorize)
+"${gcc[@]}" -DNAME=scalar -c "$d/../examples/chacha.c" -o scalar.o
+"${gcc[@]}" -c "$d/chacha.c" -o oracle.o
+"${gcc[@]}" -c "$d/start.S" -o start.o
+for n in 4 5; do
+  name=four
+  if [[ $n == 5 ]]; then name=mixed; fi
+  "$bin/clang" --target=riscv64-linux-gnu -march=rv64gc_xtheadbb_xtheadvector -mtune=thead-c906 -mabi=lp64d \
+    -O3 -ffreestanding -fno-builtin -fno-vectorize -fno-slp-vectorize -fno-unroll-loops \
+    -mllvm -verify-machineinstrs -mllvm -riscv-c906-mix -mllvm -riscv-c906-reuse-vl \
+    -mllvm -riscv-c906-group-blocks=$n -DNAME="$name" -c "$d/../examples/chacha.c" -o "$name.o"
+done
+"$bin/ld.lld" -static start.o oracle.o scalar.o four.o mixed.o -o groups
+"$emu" -cpu c906fdv ./groups
+echo 'Four-lane and mixed loops match scalar GCC for 0 through 130 blocks'

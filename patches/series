@@ -1,0 +1,6 @@
+llvm-c906.patch
+llvm-xtheadvector.patch
+carry.patch
+sched.patch
+stride.patch
+five.patch

@@ -1,0 +1,1 @@
+{"xhalf":["vfadd.vv"],"xhalfprod":["vfmul.vv"],"xwide":["vwmulu.vv"],"xwides":["vwmul.vv"],"xwidemix":["vwmulsu.vv"],"xwsub":["vwsub.vv"],"xfdot":["vfmul.vv","vfredsum.vs"],"xrev":["vid.v","vrgather.vv"]}

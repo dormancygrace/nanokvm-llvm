@@ -1,0 +1,15 @@
+#!/usr/bin/env bash
+set -euo pipefail
+mkdir -p "${1:?provide a download directory}"
+cd "$1"
+get() {
+  if [[ ! -f $1 ]]; then
+    curl -fL --retry 3 "https://github.com/llvm/llvm-project/releases/download/llvmorg-23.1.7/$1" -o "$1.part"
+    echo "$2  $1.part" | sha256sum -c -
+    mv "$1.part" "$1"
+  fi
+  echo "$2  $1" | sha256sum -c -
+}
+get llvm-project-23.1.7.src.tar.xz dad1251bcc0b96000c6dc68097b571b7de9794cb77c30c0adbd35d297de6923c
+get LLVM-23.1.7-Linux-X64.tar.xz 18d3b71c62d87d2593e10fb8043b2c7484f3467fd2628c0055ff4629bfe48d78
+tar xf LLVM-23.1.7-Linux-X64.tar.xz

@@ -1,0 +1,27 @@
+#!/bin/bash
+# Needs: Meson, Ninja, GLib headers, Python, C compiler, curl and tar.
+set -euo pipefail
+mkdir -p "$1"
+cd "$1"
+test -z "$(ls -A)"
+fetch() {
+ curl --fail --location --retry 2 "$1" -o "$2"
+ echo "$3  $2" |sha256sum -c -
+}
+fetch https://codeload.github.com/XUANTIE-RV/qemu/tar.gz/0258f62b9436e72a8d6710f924ff09b6e54d4abf qemu.tar.gz e2dfd2e186c25d566a951c981a7c6032c3e1d79084ac2d3c241aacaf56bf3940
+mkdir qemu;tar xf qemu.tar.gz -C qemu --strip-components=1
+cd qemu
+for a in keycodemapdb berkeley-softfloat-3 berkeley-testfloat-3;do
+ case $a in
+  keycodemapdb) hash=d014b53382dbb17b8196ad12f50de7f20d0ef1b9f7d54b0be51a6cbb14209195;;
+  berkeley-softfloat-3) hash=faae889814ea6a292f7ca03d9b36e6c7e95bab2a64777804883cc822b8d48757;;
+  berkeley-testfloat-3) hash=e7a09d51dc7e96cb8422c919c85fc3833d4f788567638c9162ef5cd7db59b1df;;
+ esac
+ ver=$(awk '/^revision =/{print $3}' subprojects/$a.wrap)
+ fetch "https://codeload.github.com/qemu/$a/tar.gz/$ver" "../$a.tgz" "$hash"
+ mkdir -p subprojects/$a; tar xf ../$a.tgz -C subprojects/$a --strip-components=1
+ if test -d subprojects/packagefiles/$a; then cp -r subprojects/packagefiles/$a/. subprojects/$a/;fi
+done
+mkdir out;cd out
+../configure --target-list=riscv64-linux-user --disable-werror --disable-docs --disable-tools --disable-system --disable-guest-agent --disable-plugins --disable-slirp --disable-capstone --disable-download
+ninja -j10 qemu-riscv64

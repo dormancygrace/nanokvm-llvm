@@ -1,0 +1,16 @@
+import os,re,subprocess as sp,concurrent.futures as cf,sys
+from pathlib import Path
+L=Path(os.environ['L']);S=Path(os.environ['S']);B=Path(os.environ['B'])
+s=(L/'CMakeLists.txt').read_text()
+rules=re.findall(r'tablegen\(LLVM (\w+.inc)\s+([^)]+)\)',s)
+rules.append(('llvm/TargetParser/RISCVTargetParserDef.inc','-gen-riscv-target-def'))
+def work(pair):
+ n,f=pair
+ if len(sys.argv)>1 and not any(k in n for k in sys.argv[1:]):return 0
+ src='RISCVGISel.td' if 'global-isel' in f else 'RISCV.td'
+ args=['llvm-tblgen','-I','.', '-I',str(S/'llvm/include'),src,*f.replace('"','').split(),'-o',str(B/'inc'/n)]
+ p=sp.run(args,cwd=L,text=True,capture_output=True)
+ (B/('log-'+Path(n).stem)).write_text(p.stderr)
+ print(n,p.returncode,p.stderr[:275],flush=True)
+ return p.returncode
+with cf.ThreadPoolExecutor(5) as pool:sys.exit(max(pool.map(work,rules)))

@@ -1,0 +1,91 @@
+--- a/llvm/include/llvm/IR/IntrinsicsXTV.td
++++ b/llvm/include/llvm/IR/IntrinsicsXTV.td
+@@ -1,6 +1,7 @@
+ // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+ let TargetPrefix = "xtheadvector" in {
+ def int_xtheadvector_vle_v : Intrinsic<[llvm_anyvector_ty], [llvm_ptr_ty, llvm_i64_ty], [IntrHasSideEffects, ImmArg<ArgIndex<1>>, IntrArgMemOnly, IntrReadMem]>;
++def int_xtheadvector_vlse_v : Intrinsic<[llvm_anyvector_ty], [llvm_ptr_ty, llvm_i64_ty, llvm_i64_ty], [IntrHasSideEffects, ImmArg<ArgIndex<2>>, IntrArgMemOnly, IntrReadMem]>;
+ def int_xtheadvector_vlb_v : Intrinsic<[llvm_anyvector_ty], [llvm_ptr_ty, llvm_i64_ty], [IntrHasSideEffects, ImmArg<ArgIndex<1>>, IntrArgMemOnly, IntrReadMem]>;
+ def int_xtheadvector_vlbu_v : Intrinsic<[llvm_anyvector_ty], [llvm_ptr_ty, llvm_i64_ty], [IntrHasSideEffects, ImmArg<ArgIndex<1>>, IntrArgMemOnly, IntrReadMem]>;
+ def int_xtheadvector_vlh_v : Intrinsic<[llvm_anyvector_ty], [llvm_ptr_ty, llvm_i64_ty], [IntrHasSideEffects, ImmArg<ArgIndex<1>>, IntrArgMemOnly, IntrReadMem]>;
+@@ -8,6 +9,7 @@
+ def int_xtheadvector_vlw_v : Intrinsic<[llvm_anyvector_ty], [llvm_ptr_ty, llvm_i64_ty], [IntrHasSideEffects, ImmArg<ArgIndex<1>>, IntrArgMemOnly, IntrReadMem]>;
+ def int_xtheadvector_vlwu_v : Intrinsic<[llvm_anyvector_ty], [llvm_ptr_ty, llvm_i64_ty], [IntrHasSideEffects, ImmArg<ArgIndex<1>>, IntrArgMemOnly, IntrReadMem]>;
+ def int_xtheadvector_vse_v : Intrinsic<[], [llvm_anyvector_ty, llvm_ptr_ty, llvm_i64_ty], [IntrHasSideEffects, ImmArg<ArgIndex<2>>, IntrArgMemOnly, IntrWriteMem]>;
++def int_xtheadvector_vsse_v : Intrinsic<[], [llvm_anyvector_ty, llvm_ptr_ty, llvm_i64_ty, llvm_i64_ty], [IntrHasSideEffects, ImmArg<ArgIndex<3>>, IntrArgMemOnly, IntrWriteMem]>;
+ def int_xtheadvector_vsb_v : Intrinsic<[], [llvm_anyvector_ty, llvm_ptr_ty, llvm_i64_ty], [IntrHasSideEffects, ImmArg<ArgIndex<2>>, IntrArgMemOnly, IntrWriteMem]>;
+ def int_xtheadvector_vsh_v : Intrinsic<[], [llvm_anyvector_ty, llvm_ptr_ty, llvm_i64_ty], [IntrHasSideEffects, ImmArg<ArgIndex<2>>, IntrArgMemOnly, IntrWriteMem]>;
+ def int_xtheadvector_vsw_v : Intrinsic<[], [llvm_anyvector_ty, llvm_ptr_ty, llvm_i64_ty], [IntrHasSideEffects, ImmArg<ArgIndex<2>>, IntrArgMemOnly, IntrWriteMem]>;
+--- a/llvm/lib/Target/RISCV/RISCVXTVPseudos.td
++++ b/llvm/lib/Target/RISCV/RISCVXTVPseudos.td
+@@ -1,13 +1,25 @@
+ // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
++def PseudoXTV_VLSE_V_M1 : Pseudo<(outs VRNoV0:$dst), (ins GPR:$s0, GPR:$stride, uimm5:$vtype), []>, Sched<[WriteVLD1R]> {
++  let hasSideEffects = 1; let mayLoad = 1; let mayStore = 0;
++}
+ def PseudoXTV_VLE_V_M1 : Pseudo<(outs VRNoV0:$dst), (ins GPR:$s0, uimm5:$vtype), []>, Sched<[WriteVLD1R]> {
+   let hasSideEffects = 1; let mayLoad = 1; let mayStore = 0;
+ }
++def PseudoXTV_VLSE_V_M2 : Pseudo<(outs VRM2NoV0:$dst), (ins GPR:$s0, GPR:$stride, uimm5:$vtype), []>, Sched<[WriteVLD2R]> {
++  let hasSideEffects = 1; let mayLoad = 1; let mayStore = 0;
++}
+ def PseudoXTV_VLE_V_M2 : Pseudo<(outs VRM2NoV0:$dst), (ins GPR:$s0, uimm5:$vtype), []>, Sched<[WriteVLD2R]> {
+   let hasSideEffects = 1; let mayLoad = 1; let mayStore = 0;
+ }
++def PseudoXTV_VLSE_V_M4 : Pseudo<(outs VRM4NoV0:$dst), (ins GPR:$s0, GPR:$stride, uimm5:$vtype), []>, Sched<[WriteVLD4R]> {
++  let hasSideEffects = 1; let mayLoad = 1; let mayStore = 0;
++}
+ def PseudoXTV_VLE_V_M4 : Pseudo<(outs VRM4NoV0:$dst), (ins GPR:$s0, uimm5:$vtype), []>, Sched<[WriteVLD4R]> {
+   let hasSideEffects = 1; let mayLoad = 1; let mayStore = 0;
+ }
++def PseudoXTV_VLSE_V_M8 : Pseudo<(outs VRM8NoV0:$dst), (ins GPR:$s0, GPR:$stride, uimm5:$vtype), []>, Sched<[WriteVLD8R]> {
++  let hasSideEffects = 1; let mayLoad = 1; let mayStore = 0;
++}
+ def PseudoXTV_VLE_V_M8 : Pseudo<(outs VRM8NoV0:$dst), (ins GPR:$s0, uimm5:$vtype), []>, Sched<[WriteVLD8R]> {
+   let hasSideEffects = 1; let mayLoad = 1; let mayStore = 0;
+ }
+@@ -83,15 +95,27 @@
+ def PseudoXTV_VLWU_V_M8 : Pseudo<(outs VRM8NoV0:$dst), (ins GPR:$s0, uimm5:$vtype), []>, Sched<[WriteVLD8R]> {
+   let hasSideEffects = 1; let mayLoad = 1; let mayStore = 0;
+ }
++def PseudoXTV_VSSE_V_M1 : Pseudo<(outs ), (ins VRNoV0:$s0, GPR:$s1, GPR:$stride, uimm5:$vtype), []>, Sched<[WriteVST1R]> {
++  let hasSideEffects = 1; let mayLoad = 0; let mayStore = 1;
++}
+ def PseudoXTV_VSE_V_M1 : Pseudo<(outs ), (ins VRNoV0:$s0, GPR:$s1, uimm5:$vtype), []>, Sched<[WriteVST1R]> {
+   let hasSideEffects = 1; let mayLoad = 0; let mayStore = 1;
+ }
++def PseudoXTV_VSSE_V_M2 : Pseudo<(outs ), (ins VRM2NoV0:$s0, GPR:$s1, GPR:$stride, uimm5:$vtype), []>, Sched<[WriteVST2R]> {
++  let hasSideEffects = 1; let mayLoad = 0; let mayStore = 1;
++}
+ def PseudoXTV_VSE_V_M2 : Pseudo<(outs ), (ins VRM2NoV0:$s0, GPR:$s1, uimm5:$vtype), []>, Sched<[WriteVST2R]> {
+   let hasSideEffects = 1; let mayLoad = 0; let mayStore = 1;
+ }
++def PseudoXTV_VSSE_V_M4 : Pseudo<(outs ), (ins VRM4NoV0:$s0, GPR:$s1, GPR:$stride, uimm5:$vtype), []>, Sched<[WriteVST4R]> {
++  let hasSideEffects = 1; let mayLoad = 0; let mayStore = 1;
++}
+ def PseudoXTV_VSE_V_M4 : Pseudo<(outs ), (ins VRM4NoV0:$s0, GPR:$s1, uimm5:$vtype), []>, Sched<[WriteVST4R]> {
+   let hasSideEffects = 1; let mayLoad = 0; let mayStore = 1;
+ }
++def PseudoXTV_VSSE_V_M8 : Pseudo<(outs ), (ins VRM8NoV0:$s0, GPR:$s1, GPR:$stride, uimm5:$vtype), []>, Sched<[WriteVST8R]> {
++  let hasSideEffects = 1; let mayLoad = 0; let mayStore = 1;
++}
+ def PseudoXTV_VSE_V_M8 : Pseudo<(outs ), (ins VRM8NoV0:$s0, GPR:$s1, uimm5:$vtype), []>, Sched<[WriteVST8R]> {
+   let hasSideEffects = 1; let mayLoad = 0; let mayStore = 1;
+ }
+--- a/llvm/lib/Target/RISCV/RISCVXTV.def
++++ b/llvm/lib/Target/RISCV/RISCVXTV.def
+@@ -1,5 +1,6 @@
+ // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+ XTV(VLE_V, vle_v, L)
++XTV(VLSE_V, vlse_v, L)
+ XTV(VLB_V, vlb_v, L)
+ XTV(VLBU_V, vlbu_v, L)
+ XTV(VLH_V, vlh_v, L)
+@@ -7,6 +8,7 @@
+ XTV(VLW_V, vlw_v, L)
+ XTV(VLWU_V, vlwu_v, L)
+ XTV(VSE_V, vse_v, S)
++XTV(VSSE_V, vsse_v, S)
+ XTV(VSB_V, vsb_v, S)
+ XTV(VSH_V, vsh_v, S)
+ XTV(VSW_V, vsw_v, S)

@@ -1,0 +1,418 @@
+--- a/llvm/lib/Target/RISCV/RISCVTargetTransformInfo.cpp
++++ b/llvm/lib/Target/RISCV/RISCVTargetTransformInfo.cpp
+@@ -441,7 +441,7 @@
+ TypeSize
+ RISCVTTIImpl::getRegisterBitWidth(TargetTransformInfo::RegisterKind K) const {
+   if (K == TargetTransformInfo::RGK_FixedWidthVector && useC906V071(*ST))
+-    return TypeSize::getFixed(128 * getC906LMUL());
++    return TypeSize::getFixed(128 * chooseC906LMUL(*C906Fn));
+   unsigned LMUL =
+       llvm::bit_floor(std::clamp<unsigned>(RVVRegisterWidthLMUL, 1, 8));
+   switch (K) {
+@@ -2454,6 +2454,10 @@
+   if (c906Group(Src) && useC906V071(*ST) && !AddressSpace &&
+       Alignment.value() * 8 >= Src->getScalarSizeInBits())
+     return c906Cost(Src, CostKind, Opcode) +
++           (CostKind == TTI::TCK_RecipThroughput &&
++                    Opcode == Instruction::Load && autoC906Width(*C906Fn) > 128
++                ? 2
++                : 0) +                     // address update and issue overhead
+            (Opcode == Instruction::Store); // vsetvli
+   if (ST->getTuneCPU() == "thead-c906" && Src->isSingleValueType() &&
+       !Src->isVectorTy() && CostKind == TTI::TCK_RecipThroughput)
+--- a/llvm/lib/Target/RISCV/RISCVTargetTransformInfo.h
++++ b/llvm/lib/Target/RISCV/RISCVTargetTransformInfo.h
+@@ -26,6 +26,9 @@
+ namespace llvm {
+ 
+ unsigned getC906LMUL();
++unsigned chooseC906LMUL(const Function &F);
++unsigned autoC906Width(const Function &F);
++bool c906UseShortTail(const Function &F);
+ bool useC906V071(const RISCVSubtarget &ST);
+ 
+ class RISCVTTIImpl final : public BasicTTIImplBase<RISCVTTIImpl> {
+@@ -35,6 +38,7 @@
+   friend BaseT;
+ 
+   const RISCVSubtarget *ST;
++  const Function *C906Fn;
+   const RISCVTargetLowering *TLI;
+ 
+   const RISCVSubtarget *getST() const { return ST; }
+@@ -77,7 +81,7 @@
+ 
+ public:
+   explicit RISCVTTIImpl(const RISCVTargetMachine *TM, const Function &F)
+-      : BaseT(TM, F.getDataLayout()), ST(TM->getSubtargetImpl(F)),
++      : BaseT(TM, F.getDataLayout()), ST(TM->getSubtargetImpl(F)), C906Fn(&F),
+         TLI(ST->getTargetLowering()) {}
+ 
+   /// Return the cost of materializing an immediate for a value operand of
+@@ -144,6 +148,8 @@
+   bool preferAlternateOpcodeVectorization() const override;
+ 
+   bool preferEpilogueVectorization(ElementCount Iters) const override {
++    if (useC906V071(*ST) && !Iters.isScalable() && c906UseShortTail(*C906Fn))
++      return true;
+     // Epilogue vectorization is usually unprofitable - tail folding or
+     // a smaller VF would have been better.  This a blunt hammer - we
+     // should re-examine this once vectorization is better tuned.
+@@ -175,9 +181,20 @@
+                           MemIntrinsicInfo &Info) const override;
+ 
+   unsigned getNumberOfParts(Type *Ty) const override;
++  unsigned getEpilogueVectorizationMinVF() const override {
++    if (useC906V071(*ST) && autoC906Width(*C906Fn) > 128)
++      return 4;
++    return BaseT::getEpilogueVectorizationMinVF();
++  }
++  bool shouldMaximizeVectorBandwidth(TTI::RegisterKind K) const override {
++    if (K == TTI::RGK_FixedWidthVector && useC906V071(*ST) &&
++        autoC906Width(*C906Fn) > 128)
++      return true;
++    return BaseT::shouldMaximizeVectorBandwidth(K);
++  }
+   unsigned getMinVectorRegisterBitWidth() const override {
+     if (useC906V071(*ST))
+-      return 128;
++      return autoC906Width(*C906Fn);
+     return ST->useRVVForFixedLengthVectors() ? 16 : 0;
+   }
+ 
+--- a/llvm/lib/Target/RISCV/RISCVXTVExpand.h
++++ b/llvm/lib/Target/RISCV/RISCVXTVExpand.h
+@@ -8,8 +8,236 @@
+ #include "llvm/CodeGen/MachineInstrBuilder.h"
+ namespace llvm {
+ namespace {
++static cl::opt<bool>
++    C906VL("riscv-c906-reuse-vl", cl::Hidden, cl::init(false),
++           cl::desc("Reuse full-length XTheadVector configurations"));
++static cl::opt<bool>
++    C906Mix("riscv-c906-mix", cl::Hidden, cl::init(false),
++            cl::desc("Fill XTheadVector dependency gaps with GPR operations"));
+ class XTVExpand : public MachineFunctionPass {
+   bool BeforeRA;
++  // VLMAX with an immediate vtype is canonical for this pass.  Never
++  // propagate a noncanonical AVL, or speculate across exceptional entries.
++  static int mode(const MachineInstr &I) {
++    if (I.getOpcode() != RISCV::TH_VSETVLI || I.isBundled() ||
++        I.getOperand(0).getReg() != RISCV::X0 ||
++        I.getOperand(1).getReg() != RISCV::X0 || !I.getOperand(2).isImm())
++      return -1;
++    return I.getOperand(2).getImm();
++  }
++  static bool barrier(const MachineInstr &I, const TargetRegisterInfo &TRI) {
++    return I.isCall() || I.isInlineAsm() || I.isBundled() ||
++           I.modifiesRegister(RISCV::VL, &TRI) ||
++           I.modifiesRegister(RISCV::VTYPE, &TRI) ||
++           I.getOpcode() == RISCV::CSRRW || I.getOpcode() == RISCV::CSRRWI ||
++           I.getOpcode() == RISCV::CSRRS || I.getOpcode() == RISCV::CSRRSI ||
++           I.getOpcode() == RISCV::CSRRC || I.getOpcode() == RISCV::CSRRCI;
++  }
++  static bool simplifyVL(MachineFunction &MF, const TargetRegisterInfo &TRI) {
++    bool Changed = false;
++    SmallVector<MachineInstr *, 8> Erase;
++    for (auto &BB : MF) {
++      if (BB.isEHPad() || BB.hasAddressTaken() || BB.pred_empty() ||
++          &BB == &MF.front() || BB.empty())
++        continue;
++      auto It = BB.begin();
++      while (It != BB.end() && It->isDebugInstr())
++        ++It;
++      while (It != BB.end() && integer(*It))
++        ++It;
++      if (It == BB.end() || mode(*It) < 0)
++        continue;
++      // A self-loop with a unique, unconditional fall-through entrance
++      // can set VL once, provided the entire backedge preserves it.
++      if (BB.pred_size() != 2 || !BB.isSuccessor(&BB))
++        continue;
++      auto *Pre = *BB.pred_begin();
++      if (Pre == &BB)
++        Pre = *std::next(BB.pred_begin());
++      if (Pre == &BB || Pre->succ_size() != 1 || !Pre->isLayoutSuccessor(&BB) ||
++          Pre->getFirstTerminator() != Pre->end())
++        continue;
++      bool Stable = true;
++      for (auto J = std::next(It); J != BB.end(); ++J)
++        if (barrier(*J, TRI)) {
++          Stable = false;
++          break;
++        }
++      if (Stable) {
++        Pre->splice(Pre->end(), &BB, It->getIterator());
++        Changed = true;
++      }
++    }
++    // Meet on full-length modes. -2 means not yet reached, -1 means
++    // unknown/conflicting. A block with no local definition is transparent.
++    DenseMap<MachineBasicBlock *, int> In, Out, Last;
++    SmallVector<MachineBasicBlock *, 32> Work;
++    for (auto &BB : MF) {
++      Last[&BB] = -2;
++      In[&BB] = Out[&BB] = -2;
++      for (auto &I : BB)
++        if (mode(I) >= 0)
++          Last[&BB] = mode(I);
++        else if (barrier(I, TRI))
++          Last[&BB] = -1;
++      if (&BB == &MF.front() || BB.pred_empty() || BB.hasAddressTaken() ||
++          BB.isEHPad() || BB.isInlineAsmBrIndirectTarget()) {
++        In[&BB] = -1;
++        Work.push_back(&BB);
++      }
++    }
++    while (!Work.empty()) {
++      auto *BB = Work.pop_back_val();
++      int State = Last[BB] == -2 ? In[BB] : Last[BB];
++      if (Out[BB] == State)
++        continue;
++      Out[BB] = State;
++      for (auto *Next : BB->successors()) {
++        int &Entry = In[Next];
++        if (Entry == -1 || Entry == State)
++          continue;
++        Entry = Entry == -2 ? State : -1;
++        Work.push_back(Next);
++      }
++    }
++    for (auto &BB : MF) {
++      int State = In[&BB];
++      for (auto &I : BB) {
++        int Config = mode(I);
++        if (Config >= 0) {
++          if (State == Config)
++            Erase.push_back(&I);
++          State = Config;
++        } else if (barrier(I, TRI))
++          State = -1;
++      }
++    }
++    for (auto *I : Erase)
++      I->eraseFromParent();
++    return Changed || !Erase.empty();
++  }
++  // Only move pure GPR operations. Keep vector memory order intact.
++  static bool plain(const MachineInstr &I) {
++    return !I.isBundled() && !I.getFlag(MachineInstr::FrameSetup) &&
++           !I.getFlag(MachineInstr::FrameDestroy) &&
++           !I.getFlag(MachineInstr::NoMerge);
++  }
++  static bool integer(const MachineInstr &I) {
++    if (!plain(I) || I.getNumOperands() != 3 || !I.getOperand(0).isReg() ||
++        I.getOperand(0).getReg() == RISCV::X2 ||
++        (!I.getOperand(2).isImm() && !I.getOperand(2).isReg()))
++      return false;
++    switch (I.getOpcode()) {
++    case RISCV::ADD:
++    case RISCV::ADDI:
++    case RISCV::ADDW:
++    case RISCV::ADDIW:
++    case RISCV::XOR:
++    case RISCV::AND:
++    case RISCV::OR:
++    case RISCV::SLLI:
++    case RISCV::SRLI:
++    case RISCV::SUB:
++    case RISCV::SUBW:
++      return true;
++    default:
++      return false;
++    }
++  }
++  static bool vectorOp(const MachineInstr &I) {
++    if (!plain(I))
++      return false;
++    switch (I.getOpcode()) {
++    case RISCV::TH_VLE_V:
++    case RISCV::TH_VLHU_V:
++    case RISCV::TH_VLBU_V:
++    case RISCV::TH_VSE_V:
++    case RISCV::TH_VXOR_VV:
++    case RISCV::TH_VOR_VV:
++    case RISCV::TH_VADD_VV:
++    case RISCV::TH_VAND_VV:
++    case RISCV::TH_VSUB_VV:
++    case RISCV::TH_VSLL_VV:
++    case RISCV::TH_VSRL_VV:
++    case RISCV::TH_VMV_V_X:
++    case RISCV::TH_VMUL_VV:
++      return true;
++    default:
++      return false;
++    }
++  }
++  static bool independent(const MachineInstr &S, const MachineInstr &I,
++                          const TargetRegisterInfo &TRI) {
++    for (const auto &O : S.operands())
++      if (O.isReg() && O.getReg() && O.getReg() != RISCV::X0 &&
++          (I.modifiesRegister(O.getReg(), &TRI) ||
++           I.readsRegister(O.getReg(), &TRI)))
++        return false;
++    return true;
++  }
++  static bool mix(MachineBasicBlock &BB, const TargetRegisterInfo &TRI) {
++    bool Changed = false;
++    for (auto It = BB.begin(); It != BB.end(); ++It) {
++      if (!vectorOp(*It) || !It->getOperand(0).isDef())
++        continue;
++      auto Use = std::next(It);
++      if (Use == BB.end() || !vectorOp(*Use) ||
++          !Use->readsRegister(It->getOperand(0).getReg(), &TRI))
++        continue;
++      // Fill a producer-consumer gap with a nearby independent scalar op.
++      // A pointer update before another independent load has slack.
++      // Sink it only if it does not already separate a dependent pair.
++      auto K = It;
++      bool Moved = false;
++      for (unsigned D = 0; D != 7 && K != BB.begin(); ++D) {
++        --K;
++        if (!integer(*K)) {
++          if (vectorOp(*K))
++            continue;
++          break;
++        }
++        auto After = std::next(K);
++        if (K != BB.begin()) {
++          auto Prev = std::prev(K);
++          if (vectorOp(*Prev) && Prev->getOperand(0).isDef() &&
++              After->readsRegister(Prev->getOperand(0).getReg(), &TRI))
++            continue;
++        }
++        bool OK = true;
++        for (auto A = After; A != Use; ++A)
++          if (!independent(*K, *A, TRI)) {
++            OK = false;
++            break;
++          }
++        if (OK) {
++          BB.splice(Use->getIterator(), &BB, K->getIterator());
++          Changed = Moved = true;
++          break;
++        }
++      }
++      if (Moved)
++        continue;
++      auto J = Use;
++      unsigned Distance = 0;
++      while (J != BB.end() && Distance < 6 && vectorOp(*J)) {
++        ++J;
++        ++Distance;
++      }
++      if (J == BB.end() || !integer(*J))
++        continue;
++      bool Safe = true;
++      for (auto K = Use; K != J; ++K)
++        if (!independent(*J, *K, TRI)) {
++          Safe = false;
++          break;
++        }
++      if (Safe) {
++        BB.splice(Use->getIterator(), &BB, J->getIterator());
++        Changed = true;
++      }
++    }
++    return Changed;
++  }
+ 
+ public:
+   static char ID;
+@@ -154,6 +382,13 @@
+         Changed = true;
+       }
+     }
++    if (!BeforeRA && Changed) {
++      if (C906VL)
++        simplifyVL(MF, TRI);
++      if (C906Mix)
++        for (auto &BB : MF)
++          mix(BB, TRI);
++    }
+     return Changed;
+   }
+ };
+--- a/llvm/lib/Target/RISCV/RISCVXTheadVector071.h
++++ b/llvm/lib/Target/RISCV/RISCVXTheadVector071.h
+@@ -31,6 +31,80 @@
+   if (!is_contained({1u, 2u, 4u, 8u}, unsigned(C906LMUL)))
+     report_fatal_error("C906 LMUL must be 1,2,4,8");
+   return C906LMUL;
++}
++static cl::opt<bool>
++    C906Auto("riscv-c906-auto-lmul", cl::Hidden, cl::init(false),
++             cl::desc("Estimate C906 fixed vector width from IR"));
++unsigned chooseC906LMUL(const Function &F) {
++  if (!C906Auto)
++    return getC906LMUL();
++  // TTI's register width is queried per function. Estimate the busiest block,
++  // never use the function name, and keep explicit limits authoritative.
++  unsigned Cap = C906LMUL.getNumOccurrences() ? getC906LMUL() : 8;
++  unsigned Demand = 0, Chosen = 1;
++  for (const BasicBlock &B : F) {
++    unsigned Loads = 0, Stores = 0, ALU = 0, Rec = 0, Expand = 1;
++    bool Rotate = false, FP = false;
++    for (const Instruction &I : B) {
++      if (const auto *L = dyn_cast<LoadInst>(&I)) {
++        Loads += L->isSimple();
++        FP |= L->getType()->isFloatingPointTy();
++      } else if (const auto *S = dyn_cast<StoreInst>(&I)) {
++        Stores += S->isSimple();
++      } else if (isa<BinaryOperator>(I)) {
++        ++ALU;
++      } else if (const auto *P = dyn_cast<PHINode>(&I)) {
++        Rec += P->getType()->isIntegerTy();
++      } else if (const auto *C = dyn_cast<IntrinsicInst>(&I)) {
++        Rotate |= C->getIntrinsicID() == Intrinsic::fshl ||
++                  C->getIntrinsicID() == Intrinsic::fshr;
++      } else if (isa<SExtInst>(I) || isa<ZExtInst>(I)) {
++        Type *Src = I.getOperand(0)->getType();
++        if (Src->isIntegerTy() && Src->getIntegerBitWidth() >= 8 &&
++            isa<LoadInst>(I.getOperand(0)))
++          Expand = std::max(Expand, I.getType()->getIntegerBitWidth() /
++                                        Src->getIntegerBitWidth());
++      }
++    }
++    if (!Loads && !Stores)
++      continue;
++    unsigned Weight = 2 * Loads + 2 * Stores + ALU;
++    unsigned M = 4;
++    if (FP || Loads + Stores > 6 || Rec > 4 || ALU > 12)
++      M = 1;
++    else if (Rotate)
++      M = 4;
++    else if (Loads + Stores >= 4 || Rec > 3 || ALU > 7)
++      M = 2;
++    else if (Expand == 2 || (!Stores && Loads == 2 && Rec <= 2))
++      M = 8;
++    if (Weight > Demand || (Weight == Demand && M < Chosen)) {
++      Demand = Weight;
++      Chosen = M;
++    }
++  }
++  return std::min(Chosen, Cap);
++}
++unsigned autoC906Width(const Function &F) {
++  return C906Auto ? 128 * chooseC906LMUL(F) : 128;
++}
++bool c906UseShortTail(const Function &F) {
++  if (!C906Auto || F.hasOptSize() || chooseC906LMUL(F) == 1)
++    return false;
++  // The scalar cleanup cost dominates for byte copies and rotates. Avoid
++  // cloning reductions whose small epilogues would legalize back to scalar.
++  for (const BasicBlock &B : F)
++    for (const Instruction &I : B) {
++      if (const auto *S = dyn_cast<StoreInst>(&I))
++        if (S->isSimple() && S->getValueOperand()->getType()->isIntegerTy(8) &&
++            isa<LoadInst>(S->getValueOperand()))
++          return true;
++      if (const auto *C = dyn_cast<IntrinsicInst>(&I))
++        if (C->getIntrinsicID() == Intrinsic::fshl ||
++            C->getIntrinsicID() == Intrinsic::fshr)
++          return true;
++    }
++  return false;
+ }
+ bool useC906V071(const RISCVSubtarget &ST) {
+   return ST.is64Bit() && !ST.hasVInstructions() && ST.hasVendorXTHeadVector() &&

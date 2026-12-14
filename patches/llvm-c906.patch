@@ -1,0 +1,264 @@
+--- a/llvm/lib/Target/RISCV/RISCV.td
++++ b/llvm/lib/Target/RISCV/RISCV.td
+@@ -55,6 +55,7 @@
+ include "RISCVSchedGenericOOO.td"
+ include "RISCVSchedMIPSP8700.td"
+ include "RISCVSchedRocket.td"
++include "RISCVSchedC906.td"
+ include "RISCVSchedSiFive7.td"
+ include "RISCVSchedSiFiveP400.td"
+ include "RISCVSchedSiFiveP500.td"
+--- a/llvm/lib/Target/RISCV/RISCVInstrInfo.td
++++ b/llvm/lib/Target/RISCV/RISCVInstrInfo.td
+@@ -2046,6 +2046,10 @@
+ // fence release -> fence rw, w
+ def : Pat<(atomic_fence (XLenVT 5), (timm)), (FENCE 0b11, 0b1)>;
+ // fence acq_rel -> fence.tso
++// SG2002 has no fence.tso. A full fence preserves acq_rel semantics.
++let Predicates = [Predicate<[{Subtarget->getTuneCPU() == "thead-c906"}]>] in
++def : Pat<(atomic_fence (XLenVT 6), (timm)), (FENCE 0b11, 0b11)>;
++let Predicates = [Predicate<[{Subtarget->getTuneCPU() != "thead-c906"}]>] in
+ def : Pat<(atomic_fence (XLenVT 6), (timm)), (FENCE_TSO)>;
+ // fence seq_cst -> fence rw, rw
+ def : Pat<(atomic_fence (XLenVT 7), (timm)), (FENCE 0b11, 0b11)>;
+--- a/llvm/lib/Target/RISCV/RISCVProcessors.td
++++ b/llvm/lib/Target/RISCV/RISCVProcessors.td
+@@ -1138,3 +1138,15 @@
+                                          [TuneVXRMPipelineFlush,
+                                           TunePostRAScheduler]>;
+ // clang-format on
++
++// Do not imply V 1.0: SG2002 uses draft vector encodings.
++def THEAD_C906 : RISCVProcessorModel<"thead-c906", C906Model,
++    [Feature64Bit, FeatureStdExtI, FeatureStdExtM, FeatureStdExtA,
++     FeatureStdExtF, FeatureStdExtD, FeatureStdExtC, FeatureStdExtZicsr,
++     FeatureStdExtZifencei, FeatureVendorXTHeadBa, FeatureVendorXTHeadBb,
++     FeatureVendorXTHeadBs, FeatureVendorXTHeadCmo, FeatureVendorXTHeadCondMov,
++     FeatureVendorXTHeadMac, FeatureVendorXTHeadMemIdx,
++     FeatureVendorXTHeadMemPair, FeatureVendorXTHeadSync],
++    [TunePostRAScheduler, FeatureUnalignedScalarMem]>, RISCVTuneInfo {
++  let CacheLineSize = 64;
++}
+--- a/llvm/lib/Target/RISCV/RISCVSubtarget.h
++++ b/llvm/lib/Target/RISCV/RISCVSubtarget.h
+@@ -144,6 +144,8 @@
+   const RISCVFrameLowering *getFrameLowering() const override {
+     return &FrameLowering;
+   }
++  void adjustSchedDependency(SUnit *, int, SUnit *, int, SDep &,
++                             const TargetSchedModel *) const override;
+   const RISCVInstrInfo *getInstrInfo() const override { return &InstrInfo; }
+   const RISCVRegisterInfo *getRegisterInfo() const override {
+     return &InstrInfo.getRegisterInfo();
+--- a/llvm/lib/Target/RISCV/RISCVSubtarget.cpp
++++ b/llvm/lib/Target/RISCV/RISCVSubtarget.cpp
+@@ -295,3 +295,44 @@
+ bool RISCVSubtarget::useMIPSCCMovInsn() const {
+   return UseMIPSCCMovInsn && HasVendorXMIPSCMov;
+ }
++
++// The measured penalties refer to physical destinations after allocation.
++void RISCVSubtarget::adjustSchedDependency(SUnit *Def, int DefIdx, SUnit *Use,
++                                          int UseIdx, SDep &Dep,
++                                          const TargetSchedModel *SM) const {
++  if (getTuneCPU() != "thead-c906" || !Def->isInstr() || !Use->isInstr() ||
++      (Dep.getKind() != SDep::Data && Dep.getKind() != SDep::Output))
++    return;
++  const auto *P = Def->getInstr();
++  const auto *C = Use->getInstr();
++  if (DefIdx != 0 || !P->getNumExplicitDefs() || !P->getOperand(0).isReg())
++    return;
++  Register D = P->getOperand(0).getReg();
++  bool Same = D.isPhysical() && C->getNumExplicitDefs() &&
++              C->getOperand(0).isReg() && C->getOperand(0).getReg() == D;
++  StringRef A = InstrInfo.getName(P->getOpcode());
++  StringRef B = InstrInfo.getName(C->getOpcode());
++  auto ALU = [](StringRef N) {
++    return N.starts_with("ADD") || N.starts_with("SUB") ||
++           N.starts_with("AND") || N.starts_with("XOR") || N.starts_with("OR") ||
++           N.starts_with("SLL") || N.starts_with("SRL") || N.starts_with("SRA") ||
++           N.starts_with("SLT") || N.starts_with("TH_EXT") ||
++           N.starts_with("TH_ADD") || N.starts_with("TH_MV") ||
++           N == "LUI" || N == "AUIPC" || N == "COPY";
++  };
++  if (Dep.getKind() == SDep::Data && C->mayLoad() && !C->mayStore() &&
++      ALU(A) && Dep.getLatency() == 1)
++    Dep.setLatency(2);
++  if (Same && P->mayLoad() && !P->mayStore() && ALU(B) &&
++      Dep.getKind() == SDep::Data && Dep.getLatency() == 2)
++    Dep.setLatency(3);
++  auto FP = [](StringRef N) {
++    if (N.starts_with("FADD_") || N.starts_with("FSUB_")) return 1;
++    if (N.starts_with("FMUL_")) return 2;
++    if (N.starts_with("FMADD_") || N.starts_with("FMSUB_") ||
++        N.starts_with("FNMADD_") || N.starts_with("FNMSUB_")) return 3;
++    return 0;
++  };
++  if (Same && FP(A) && FP(A) == FP(B) && A.take_back(2) == B.take_back(2))
++    Dep.setLatency(SM->computeInstrLatency(P) + 1);
++}
+--- a/llvm/lib/Target/RISCV/RISCVTargetTransformInfo.cpp
++++ b/llvm/lib/Target/RISCV/RISCVTargetTransformInfo.cpp
+@@ -2326,6 +2326,9 @@
+                                               TTI::TargetCostKind CostKind,
+                                               TTI::OperandValueInfo OpInfo,
+                                               const Instruction *I) const {
++  if (ST->getTuneCPU() == "thead-c906" && Src->isSingleValueType() &&
++      !Src->isVectorTy() && CostKind == TTI::TCK_RecipThroughput)
++    return 5 * getTypeLegalizationCost(Src).first;
+   EVT VT = TLI->getValueType(DL, Src, true);
+   // Type legalization can't handle structs, and load latency isn't handled here
+   if (VT == MVT::Other ||
+@@ -2530,6 +2533,9 @@
+ InstructionCost RISCVTTIImpl::getCFInstrCost(unsigned Opcode,
+                                              TTI::TargetCostKind CostKind,
+                                              const Instruction *I) const {
++  if (ST->getTuneCPU() == "thead-c906" && Opcode == Instruction::CondBr &&
++      CostKind == TTI::TCK_RecipThroughput)
++    return 3;
+   if (CostKind != TTI::TCK_RecipThroughput)
+     return Opcode == Instruction::PHI ? 0 : 1;
+   // Branches are assumed to be predicted.
+@@ -2735,6 +2741,23 @@
+     unsigned Opcode, Type *Ty, TTI::TargetCostKind CostKind,
+     TTI::OperandValueInfo Op1Info, TTI::OperandValueInfo Op2Info,
+     ArrayRef<const Value *> Args, const Instruction *CxtI) const {
++  if (ST->getTuneCPU() == "thead-c906" && !Ty->isVectorTy() &&
++      Ty->getScalarSizeInBits() <= 64 &&
++      (CostKind == TTI::TCK_RecipThroughput || CostKind == TTI::TCK_Latency)) {
++    bool Wide = Ty->getScalarSizeInBits() > 32;
++    switch (Opcode) {
++    case Instruction::Mul:
++      if (!Op2Info.isConstant()) return Wide ? 5 : 4;
++      break;
++    case Instruction::SDiv: case Instruction::UDiv:
++    case Instruction::SRem: case Instruction::URem:
++      if (!Op2Info.isConstant()) return Wide ? 21 : 13;
++      break;
++    case Instruction::FAdd: case Instruction::FSub: case Instruction::FMul:
++      return Wide ? 5 : 4;
++    case Instruction::FDiv: return Wide ? 34 : 19;
++    }
++  }
+ 
+   // TODO: Handle more cost kinds.
+   if (CostKind != TTI::TCK_RecipThroughput)
+--- /dev/null
++++ b/llvm/lib/Target/RISCV/RISCVSchedC906.td
+@@ -0,0 +1,116 @@
++// SG2002 at 1 GHz. Based on NanoKVM's GCC 16.2 thead-c906.md measurements.
++def C906Model : SchedMachineModel {
++  let MicroOpBufferSize = 0;
++  let IssueWidth = 1;
++  let LoadLatency = 2;
++  let MispredictPenalty = 3;
++  let CompleteModel = false;
++}
++let BufferSize = 0 in {
++  def C906Issue : ProcResource<1>;
++  def C906Mem : ProcResource<1>;
++  def C906Div : ProcResource<1>;
++  def C906FDiv : ProcResource<1>;
++  def C906VA : ProcResource<1>;
++  def C906VL : ProcResource<1>;
++  def C906VM : ProcResource<1>;
++}
++
++let SchedModel = C906Model in {
++class C906Pipe<SchedWrite w, int lat, ProcResourceKind res, int interval>
++    : WriteRes<w, [C906Issue, res]> {
++  let Latency = lat;
++  let ReleaseAtCycles = [1, interval];
++}
++defvar ALU = [WriteIALU, WriteIALU32, WriteShiftImm, WriteShiftReg,
++              WriteShiftImm32, WriteShiftReg32, WriteSHXADD, WriteSingleBitImm];
++foreach w = !listconcat(ALU, [WriteJmp, WriteJal, WriteJalr, WriteCSR, WriteNop]) in
++  def : WriteRes<w, [C906Issue]>;
++def : InstRW<[WriteIALU], (instrs COPY, TH_SRRI, TH_SRRIW, TH_EXT, TH_EXTU,
++    TH_FF0, TH_FF1, TH_REV, TH_REVW, TH_TSTNBZ, TH_MVEQZ, TH_MVNEZ)>;
++def : WriteRes<WriteSFB, [C906Issue]> { let Latency = 2; }
++def : WriteRes<WriteIMul32, [C906Issue]> { let Latency = 4; }
++def : WriteRes<WriteIMul, [C906Issue]> { let Latency = 5; }
++def : InstRW<[WriteIMul], (instrs TH_MULA, TH_MULS)>;
++def : InstRW<[WriteIMul32], (instrs TH_MULAW, TH_MULSW, TH_MULAH, TH_MULSH)>;
++foreach w = [WriteIDiv32, WriteIRem32] in def : C906Pipe<w, 13, C906Div, 13>;
++foreach w = [WriteIDiv, WriteIRem] in def : C906Pipe<w, 21, C906Div, 21>;
++foreach w = [WriteAtomicB, WriteAtomicH, WriteAtomicW, WriteAtomicD,
++             WriteAtomicLDW, WriteAtomicLDD, WriteAtomicSTW, WriteAtomicSTD] in
++  def : C906Pipe<w, 7, C906Mem, 4>;
++defvar ILD = [WriteLDB, WriteLDH, WriteLDW, WriteLDD];
++defvar FLD = [WriteFLD16, WriteFLD32, WriteFLD64];
++foreach w = ILD in def : C906Pipe<w, 2, C906Mem, 1>;
++foreach w = FLD in def : C906Pipe<w, 3, C906Mem, 1>;
++foreach w = [WriteSTB, WriteSTH, WriteSTW, WriteSTD, WriteFST16, WriteFST32, WriteFST64] in
++  def : C906Pipe<w, 1, C906Mem, 1>;
++foreach n = [16, 32, 64] in {
++  defvar fp = !if(!eq(n,64),4,3);
++  defvar div = !if(!eq(n,64),34,19);
++  foreach op = ["WriteFAdd", "WriteFMul", "WriteFMA", "WriteFSGNJ", "WriteFMinMax",
++                "WriteFCmp", "WriteFClass"] in
++    def : WriteRes<!cast<SchedWrite>(op # n), [C906Issue]> {
++      let Latency = !cond(!eq(op,"WriteFMA"): !add(fp,1),
++                          !eq(op,"WriteFSGNJ"): 4,
++                          !or(!eq(op,"WriteFCmp"),!eq(op,"WriteFClass")): 2,
++                          true: fp);
++    }
++  foreach op = ["WriteFDiv", "WriteFSqrt"] in
++    def : C906Pipe<!cast<SchedWrite>(op # n), div, C906FDiv, div>;
++  foreach i = [32,64] in {
++    def : WriteRes<!cast<SchedWrite>("WriteFCvtI"#i#"ToF"#n), [C906Issue]> { let Latency = 5; }
++    def : WriteRes<!cast<SchedWrite>("WriteFCvtF"#n#"ToI"#i), [C906Issue]> { let Latency = 2; }
++  }
++  foreach f = [16,32,64] in if !ne(n,f) then
++    def : WriteRes<!cast<SchedWrite>("WriteFCvtF"#n#"ToF"#f), [C906Issue]> { let Latency = 4; }
++  def : WriteRes<!cast<SchedWrite>("WriteFMovI"#n#"ToF"#n), [C906Issue]> { let Latency = 5; }
++  def : WriteRes<!cast<SchedWrite>("WriteFMovF"#n#"ToI"#n), [C906Issue]> { let Latency = 2; }
++  def : ReadAdvance<!cast<SchedRead>("ReadFAdd"#n), 1, FLD>;
++}
++def C906ReadFrm : SchedWriteRes<[C906Issue]> { let Latency = 4; let ReleaseAtCycles = [3]; }
++def C906WriteFrm : SchedWriteRes<[C906Issue]> { let Latency = 6; let ReleaseAtCycles = [6]; }
++def : InstRW<[C906ReadFrm], (instrs ReadFRM)>;
++def : InstRW<[C906WriteFrm], (instrs WriteFRM, WriteFRMImm, SwapFRMImm)>;
++foreach r = [ReadIMul, ReadIMul32] in
++  def : ReadAdvance<r, 1, [WriteIMul, WriteIMul32]>;
++def : ReadAdvance<ReadStoreData, 1, ILD>;
++def : ReadAdvance<ReadFStoreData, 1, FLD>;
++// Loads and stores share ReadMemBase. Only the load address is delayed,
++// so RISCVSubtarget::adjustSchedDependency handles it.
++
++// Timings for integer LMUL groups, independent of the encoding. The kernel
++// uses hand-written draft-vector assembly, never automatic V instructions.
++foreach m = [1,2,4,8] in {
++  defvar mx = "_M"#m;
++  defvar interval = !mul(m,2);
++  defvar lat = !if(!eq(m,1),3,interval);
++  foreach op = ["WriteVIALUV","WriteVIALUX","WriteVIALUI"] in
++    def : C906Pipe<!cast<SchedWrite>(op#mx), lat, C906VA, interval>;
++  foreach op = ["WriteVShiftV","WriteVShiftX","WriteVShiftI","WriteVRGatherVX","WriteVRGatherVI"] in
++    def : C906Pipe<!cast<SchedWrite>(op#mx), lat, C906VL, interval>;
++  foreach op = ["WriteVIMulV","WriteVIMulX"] in
++    def : C906Pipe<!cast<SchedWrite>(op#mx), lat, C906VM, interval>;
++  foreach sew = [8,16,32,64] in {
++    defvar suffix = mx#"_E"#sew;
++    defvar g = !mul(4,m,m);
++    defvar c = !mul(m,!add(interval,1));
++    def : C906Pipe<!cast<SchedWrite>("WriteVRGatherVV"#suffix), !if(!eq(m,1),5,g), C906VL, g>;
++    def : C906Pipe<!cast<SchedWrite>("WriteVCompressV"#suffix), !if(!eq(m,1),4,c), C906VL, c>;
++    if !ne(sew,8) then {
++      defvar f = !if(!and(!eq(m,1),!eq(sew,64)),4,lat);
++      foreach op = ["WriteVFALUV","WriteVFALUF"] in
++        def : C906Pipe<!cast<SchedWrite>(op#suffix), f, C906VA, interval>;
++      foreach op = ["WriteVFMulV","WriteVFMulF"] in
++        def : C906Pipe<!cast<SchedWrite>(op#suffix), f, C906VM, interval>;
++    }
++  }
++}
++foreach r = !listremove(!instances<SchedRead>("^Read"),
++    [ReadIMul, ReadIMul32, ReadStoreData, ReadFStoreData,
++     ReadFAdd16, ReadFAdd32, ReadFAdd64]) in
++  def : ReadAdvance<r, 0>;
++defvar C906Writes = !foreach(x,
++    !filter(y, !instances<WriteRes>(), !eq(y.SchedModel,C906Model)), x.WriteType);
++foreach w = !listremove(!instances<SchedWrite>("^Write"),C906Writes) in
++  def : WriteRes<w, [C906Issue]> { let Latency = 4; }
++}

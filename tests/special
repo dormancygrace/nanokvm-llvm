@@ -1,0 +1,5 @@
+set -eu
+tool=$1
+"$tool/bin/clang" --target=riscv64-linux-gnu -march=rv64gc_zfh_xtheadvector -mtune=thead-c906 -mllvm -verify-machineinstrs -mllvm -riscv-c906-lmul=2 -ffreestanding -ffast-math -O3 -c special.c -o special.o
+riscv64-linux-gnu-gcc -march=rv64gc -mabi=lp64d -O2 -ffreestanding -fno-tree-vectorize -fno-tree-slp-vectorize -c specialref.c -o specialref.o
+"$tool/bin/ld.lld" -static start.o special.o specialref.o -o plus

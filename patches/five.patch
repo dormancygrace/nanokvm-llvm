@@ -1,0 +1,670 @@
+--- a/llvm/lib/Target/RISCV/RISCVXTheadVector071.h
++++ b/llvm/lib/Target/RISCV/RISCVXTheadVector071.h
+@@ -988,6 +988,528 @@
+   }
+ };
+ 
++// Experimental C906 strip mining of independent fixed-round integer states.
++// No assumption about cipher constants, permutation, buffer argument order,
++// round count or function names. Only accept a closed two-loop shape.
++static cl::opt<unsigned>
++    C906GroupBlocks("riscv-c906-group-blocks", cl::Hidden, cl::init(0),
++                    cl::desc("C906 ARX strip width: 0 off, 4 vector, 5 mixed"));
++static cl::opt<unsigned>
++    C906IO("riscv-c906-strip-io", cl::Hidden, cl::init(63),
++           cl::desc("Strip optimizations: 1 four-block tail, 2 reload seeds, 4 "
++                    "feed-forward, 8 strided output, 16 scalar reloads, 32 "
++                    "invariant rotates"));
++namespace {
++class C906Strip {
++  using Map = DenseMap<Value *, Value *>;
++  using ID = Intrinsic::ID;
++  static bool constant(Value *V, uint64_t X) {
++    auto *C = dyn_cast<ConstantInt>(V);
++    return C && C->equalsInt(X);
++  }
++  static Value *lookup(Map &M, Value *V) {
++    if (auto *X = M.lookup(V))
++      return X;
++    return V;
++  }
++  static Value *duplicate(IRBuilder<> &B, Instruction &I, Map &M) {
++    auto *J = I.clone();
++    for (unsigned i = 0; i < J->getNumOperands(); i++)
++      J->setOperand(i, lookup(M, I.getOperand(i)));
++    B.Insert(J);
++    M[&I] = J;
++    return J;
++  }
++  static bool loopLocal(Value *V, BasicBlock *H, BasicBlock *L, BasicBlock *E) {
++    auto *I = dyn_cast<Instruction>(V);
++    return I &&
++           (I->getParent() == H || I->getParent() == L || I->getParent() == E);
++  }
++  static PHINode *induction(BasicBlock *B, BasicBlock *Pre, BasicBlock *Latch,
++                            Value *&Bound) {
++    auto *Br = dyn_cast<BranchInst>(Latch->getTerminator());
++    if (!Br || !Br->isConditional() || Br->getSuccessor(1) != B)
++      return nullptr;
++    auto *Cmp = dyn_cast<ICmpInst>(Br->getCondition());
++    if (!Cmp || Cmp->getPredicate() != ICmpInst::ICMP_EQ ||
++        Cmp->getParent() != Latch)
++      return nullptr;
++    auto *Inc = dyn_cast<BinaryOperator>(Cmp->getOperand(0));
++    if (!Inc || Inc->getOpcode() != Instruction::Add ||
++        Inc->getParent() != Latch || !isa<ConstantInt>(Inc->getOperand(1)))
++      return nullptr;
++    auto *P = dyn_cast<PHINode>(Inc->getOperand(0));
++    if (!P || P->getParent() != B || P->getNumIncomingValues() != 2 ||
++        P->getBasicBlockIndex(Pre) < 0 || P->getBasicBlockIndex(Latch) < 0 ||
++
++        P->getIncomingValueForBlock(Latch) != Inc)
++      return nullptr;
++    if (constant(Inc->getOperand(1), 1) &&
++        constant(P->getIncomingValueForBlock(Pre), 0))
++      Bound = Cmp->getOperand(1);
++    else if (B == Latch &&
++             cast<ConstantInt>(Inc->getOperand(1))->isMinusOne() &&
++             constant(Cmp->getOperand(1), 0))
++      Bound = P->getIncomingValueForBlock(Pre);
++    else
++      return nullptr;
++    return P;
++  }
++
++public:
++  static bool run(Function &F, BasicBlock *Loop) {
++    const unsigned Group = C906GroupBlocks;
++    if ((Group != 4 && Group != 5) || Loop->hasAddressTaken() ||
++        !Loop->getTerminator() || pred_size(Loop) != 2)
++      return false;
++    auto *Br = dyn_cast<BranchInst>(Loop->getTerminator());
++    if (!Br || !Br->isConditional() || Br->getSuccessor(1) != Loop)
++      return false;
++    auto *E = Br->getSuccessor(0);
++    auto *H = *pred_begin(Loop);
++    if (H == Loop)
++      H = *std::next(pred_begin(Loop));
++    if (H == Loop || H == E || E == Loop || pred_size(H) != 2 ||
++        !isa<BranchInst>(H->getTerminator()) ||
++        H->getSingleSuccessor() != Loop || E->getSinglePredecessor() != Loop ||
++        H->hasAddressTaken() || E->hasAddressTaken() || H->isEHPad() ||
++        E->isEHPad() || Loop->isEHPad())
++      return false;
++    auto *Pre = *pred_begin(H);
++    if (Pre == E)
++      Pre = *std::next(pred_begin(H));
++    if (Pre == E || Pre == H || Pre == Loop || Pre->getSingleSuccessor() != H ||
++        !isa<BranchInst>(Pre->getTerminator()))
++      return false;
++    Value *N = nullptr, *Rounds = nullptr;
++    auto *Index = induction(H, Pre, E, N);
++    auto *R = induction(Loop, H, Loop, Rounds);
++    if (!Index || !R || !Index->getType()->isIntegerTy(64) ||
++        !R->getType()->isIntegerTy(32) || loopLocal(N, H, Loop, E) ||
++        !isa<ConstantInt>(Rounds) ||
++        cast<ConstantInt>(Rounds)->getZExtValue() < 2 ||
++        cast<ConstantInt>(Rounds)->getZExtValue() > 128)
++      return false;
++    auto *Exit = cast<BranchInst>(E->getTerminator())->getSuccessor(0);
++    if (Exit == E || Exit == Loop || Exit == Pre || Exit == H ||
++        !Exit->phis().empty())
++      return false;
++    for (auto *Block : {H, Loop, E})
++      for (auto &I : *Block)
++        for (auto *U : I.users())
++          if (!loopLocal(U, H, Loop, E))
++            return false;
++    // One outer IV, optionally truncated and added to invariant words.
++    for (auto &I : *H) {
++      if (&I == Index || I.isTerminator())
++        continue;
++      if (!I.getType()->isIntegerTy(32))
++        return false;
++      if (isa<TruncInst>(I) && I.getOperand(0) == Index)
++        continue;
++      if (I.getOpcode() == Instruction::Add && !I.hasPoisonGeneratingFlags())
++        continue;
++      return false;
++    }
++    SmallVector<PHINode *, 16> State;
++    SmallVector<Instruction *, 128> Body;
++    auto *Inc = R->getIncomingValueForBlock(Loop);
++    if (!Index->getIncomingValueForBlock(E)->hasNUses(2) ||
++        !cast<BranchInst>(E->getTerminator())->getCondition()->hasOneUse() ||
++        !R->hasOneUse() || !Inc->hasNUses(2))
++      return false;
++    for (auto &I : *Loop) {
++      if (&I == R || &I == Inc || &I == Br->getCondition() || I.isTerminator())
++        continue;
++      if (!I.getType()->isIntegerTy(32))
++        return false;
++      if (auto *P = dyn_cast<PHINode>(&I)) {
++        if (P->getNumIncomingValues() != 2)
++          return false;
++        State.push_back(P);
++        continue;
++      }
++      if (auto *C = dyn_cast<IntrinsicInst>(&I)) {
++        if (C->getIntrinsicID() != Intrinsic::fshl ||
++            C->getArgOperand(0) != C->getArgOperand(1) ||
++            !isa<ConstantInt>(C->getArgOperand(2)) ||
++            cast<ConstantInt>(C->getArgOperand(2))->getZExtValue() >= 32 ||
++            constant(C->getArgOperand(2), 0) || C->hasOperandBundles())
++          return false;
++      } else if ((I.getOpcode() != Instruction::Add &&
++                  I.getOpcode() != Instruction::Xor &&
++                  I.getOpcode() != Instruction::Or &&
++                  I.getOpcode() != Instruction::And) ||
++                 I.hasPoisonGeneratingFlags())
++        return false;
++      Body.push_back(&I);
++    }
++    if (State.empty() || State.size() > 16 || Body.empty() || Body.size() > 160)
++      return false;
++    SmallPtrSet<Value *, 32> Defined;
++    for (auto *P : State)
++      Defined.insert(P);
++    for (auto *I : Body) {
++      for (unsigned J = 0; J < (isa<IntrinsicInst>(I) ? 1u : 2u); J++)
++        if (!Defined.count(I->getOperand(J)))
++          return false;
++      Defined.insert(I);
++    }
++    SmallPtrSet<Value *, 16> Results;
++    for (auto *P : State) {
++      auto *V = P->getIncomingValueForBlock(Loop);
++      if (!Defined.count(V))
++        return false;
++      Results.insert(V);
++    }
++    // The serial epilogue keeps source order, including memory dependencies.
++    for (auto &I : *E) {
++      if (I.isTerminator())
++        continue;
++      if (auto *L = dyn_cast<LoadInst>(&I)) {
++        if (!L->isSimple())
++          return false;
++      } else if (auto *S = dyn_cast<StoreInst>(&I)) {
++        if (!S->isSimple())
++          return false;
++      } else if (!isa<BinaryOperator, GetElementPtrInst, CastInst, ICmpInst>(I))
++        return false;
++      for (auto &O : I.operands())
++        if (auto *D = dyn_cast<Instruction>(O.get()))
++          if (D->getParent() == Loop && !Results.count(D))
++            return false;
++    }
++    const unsigned Min = (C906IO & 1) ? 4 : Group;
++    // A final group of four uses the same round body. Its companion is
++    // speculative integer arithmetic only. Never execute its memory path.
++    auto &Ctx = F.getContext();
++    auto create = [&](StringRef S) {
++      return BasicBlock::Create(Ctx, S, &F, H);
++    };
++    auto *Start = create("xtv.start"), *Round = create("xtv.round"),
++         *Finish = create("xtv.finish"), *Done = create("xtv.tail");
++    IRBuilder<> A(&*F.getEntryBlock().getFirstInsertionPt());
++    auto *VT = ScalableVectorType::get(A.getInt8Ty(), 8);
++    auto *Mode = A.getInt64(8); // SEW 32, LMUL 1, VLEN 128
++    auto *W = A.getInt32Ty();
++    auto *Tmp = A.CreateAlloca(W, A.getInt32(4 * Results.size()), "xtv.words");
++    Tmp->setAlignment(Align(16));
++    IRBuilder<> P(Pre->getTerminator());
++    auto *Prepare = (C906IO & 32) ? create("xtv.constants") : nullptr;
++    P.CreateCondBr(P.CreateICmpUGE(N, P.getInt64(Min)),
++                   Prepare ? Prepare : Start, H);
++    Pre->getTerminator()->eraseFromParent();
++    IRBuilder<> S(Start), B(Round), O(Finish), T(Done);
++    auto *Base = S.CreatePHI(S.getInt64Ty(), 2, "base");
++    Base->addIncoming(S.getInt64(0), Prepare ? Prepare : Pre);
++    Map Scalars[5], V;
++    IRBuilder<> Setup(Prepare ? Prepare : Start);
++    // Rematerialize simple loads from a private read-only seed argument.
++    // No memory reads are moved out of the original nonempty domain.
++    const bool StablePre = llvm::none_of(*Pre, [](Instruction &I) {
++      return I.mayWriteToMemory() || isa<CallBase>(I);
++    });
++    auto reload = [&](Value *X, IRBuilder<> &Where) -> Value * {
++      auto *L = dyn_cast<LoadInst>(X);
++      if (!StablePre || !(C906IO & 2) || !L || L->getParent() != Pre ||
++          !L->isSimple())
++        return X;
++      Value *Addr = L->getPointerOperand();
++      auto *Arg = dyn_cast<Argument>(Addr->stripInBoundsConstantOffsets());
++      if (!Arg || !Arg->hasNoAliasAttr() || !Arg->onlyReadsMemory())
++        return X;
++      return Where.CreateAlignedLoad(L->getType(), Addr, L->getAlign());
++    };
++    auto init = [&](unsigned K, IRBuilder<> &Builder) {
++      Scalars[K][Index] = Builder.CreateAdd(Base, Builder.getInt64(K));
++      for (auto &I : *H)
++        if (&I != Index && !I.isTerminator())
++          duplicate(Builder, I, Scalars[K]);
++    };
++    init(0, S);
++    if (Group == 5)
++      init(4, S);
++    auto splat = [&](Value *X) -> Value * {
++      if (auto *Q = V.lookup(X))
++        return Q;
++      auto &Where = Prepare && isa<ConstantInt>(X) ? Setup : S;
++      return V[X] = Where.CreateIntrinsic(
++                 Intrinsic::xtheadvector_vmv_v_x, {VT},
++                 {Where.CreateZExt(X, S.getInt64Ty()), Mode});
++    };
++    auto op = [&](IRBuilder<> &Builder, ID Op, Value *X, Value *Y) -> Value * {
++      return Builder.CreateIntrinsic(Op, {VT}, {X, Y, Mode});
++    };
++    for (auto &I : *H) {
++      if (&I == Index || I.isTerminator())
++        continue;
++      if (isa<TruncInst>(I)) {
++        auto *Idx =
++            S.CreateIntrinsic(Intrinsic::xtheadvector_vid_v, {VT}, {Mode});
++        auto *Seed = splat(Scalars[0][&I]);
++        V[&I] = op(S, Intrinsic::xtheadvector_vadd_vv, Seed, Idx);
++      } else {
++        auto *X = splat(I.getOperand(0)), *Y = splat(I.getOperand(1));
++        V[&I] = op(S, Intrinsic::xtheadvector_vadd_vv, X, Y);
++      }
++    }
++    Map Seeds;
++    auto *Count = B.CreatePHI(W, 2, "round");
++    Count->addIncoming(B.getInt32(0), Start);
++    for (auto *I : State) {
++      auto *Seed = I->getIncomingValueForBlock(H);
++      auto *PV = B.CreatePHI(VT, 2, "parallel");
++      auto *Word = reload(Seed, S);
++      Seeds[Seed] = Word;
++      PV->addIncoming(splat(Word), Start);
++      V[I] = PV;
++      if (Group == 5) {
++        auto *PS = B.CreatePHI(W, 2, "companion");
++        PS->addIncoming(lookup(Scalars[4], Word), Start);
++        Scalars[4][I] = PS;
++      }
++    }
++    // Expose independent chains at each depth, including both halves of
++    // rotates.
++    DenseMap<Value *, unsigned> Depth;
++    for (auto *I : Body) {
++      unsigned D = Depth.lookup(I->getOperand(0));
++      if (!isa<IntrinsicInst>(I))
++        D = std::max(D, Depth.lookup(I->getOperand(1)));
++      Depth[I] = D + 1;
++    }
++    llvm::stable_sort(Body, [&](Instruction *X, Instruction *Y) {
++      return Depth.lookup(X) < Depth.lookup(Y);
++    });
++    ArrayRef<Instruction *> Pending(Body);
++    while (!Pending.empty()) {
++      auto Level = Pending.take_while([&](Instruction *I) {
++        return Depth.lookup(I) == Depth.lookup(Pending.front());
++      });
++      Pending = Pending.drop_front(Level.size());
++      Map High;
++      for (auto *I : Level) {
++        auto *X = V.lookup(I->getOperand(0));
++        if (isa<IntrinsicInst>(I)) {
++          unsigned K = cast<ConstantInt>(I->getOperand(2))->getZExtValue();
++          V[I] = op(B, Intrinsic::xtheadvector_vsrl_vv, X,
++                    splat(S.getInt32(32 - K)));
++        } else {
++          ID Kind = I->getOpcode() == Instruction::Add
++                        ? Intrinsic::xtheadvector_vadd_vv
++                    : I->getOpcode() == Instruction::Xor
++                        ? Intrinsic::xtheadvector_vxor_vv
++                    : I->getOpcode() == Instruction::And
++                        ? Intrinsic::xtheadvector_vand_vv
++                        : Intrinsic::xtheadvector_vor_vv;
++          V[I] = op(B, Kind, X, V.lookup(I->getOperand(1)));
++        }
++        if (Group == 5)
++          duplicate(B, *I, Scalars[4]);
++      }
++      for (auto *I : Level)
++        if (isa<IntrinsicInst>(I)) {
++          unsigned K = cast<ConstantInt>(I->getOperand(2))->getZExtValue();
++          High[I] = op(B, Intrinsic::xtheadvector_vmul_vv,
++                       V.lookup(I->getOperand(0)), splat(S.getInt32(1u << K)));
++        }
++      for (auto *I : Level)
++        if (isa<IntrinsicInst>(I))
++          V[I] = op(B, Intrinsic::xtheadvector_vadd_vv, V.lookup(I),
++                    High.lookup(I));
++    }
++    if (Prepare)
++      Setup.CreateBr(Start);
++    S.CreateBr(Round);
++    for (auto *I : State) {
++      auto *Back = I->getIncomingValueForBlock(Loop);
++      cast<PHINode>(V.lookup(I))->addIncoming(V.lookup(Back), Round);
++      if (Group == 5)
++        cast<PHINode>(Scalars[4].lookup(I))
++            ->addIncoming(Scalars[4].lookup(Back), Round);
++    }
++    auto *NextR = B.CreateAdd(Count, B.getInt32(1));
++    Count->addIncoming(NextR, Round);
++    B.CreateCondBr(B.CreateICmpEQ(NextR, Rounds), Finish, Round);
++    // Fold a unique epilogue add with the original word into the vector
++    // before extracting lanes. All memory stays in original program order.
++    Map Feed, VectorResult;
++    // Match disjoint 16-word records. Each store must be exactly
++    // out[i*16+j] = in[i*16+j] ^ (back + seed), j unique in [0,16).
++    // Require independent argument bases and a full-width index.
++    struct Pair {
++      LoadInst *Load;
++      StoreInst *Store;
++      Value *Back;
++      unsigned Offset;
++    };
++    SmallVector<Pair, 16> Pairs;
++    auto direct = [&]() {
++      if (!(C906IO & 8) || !(C906IO & 4) || Results.size() != 16)
++        return false;
++      unsigned Mask = 0, Loads = 0;
++      Value *InBase = nullptr, *OutBase = nullptr;
++      auto address = [&](Value *Ptr, Value *&Root, bool Read) -> int {
++        auto *G = dyn_cast<GetElementPtrInst>(Ptr);
++        if (!G || G->getNumIndices() != 1 || G->getParent() != E ||
++            G->getPointerAddressSpace() != 0 || !G->isInBounds() ||
++            F.getDataLayout().getTypeAllocSize(G->getSourceElementType()) != 4)
++          return -1;
++        auto *Arg = dyn_cast<Argument>(G->getPointerOperand());
++        if (!Arg || !Arg->hasNoAliasAttr() ||
++            (Read && !Arg->onlyReadsMemory()) || (Root && Root != Arg))
++          return -1;
++        Root = Arg;
++        Value *Offset = G->getOperand(1);
++        int J = 0;
++        if (auto *Or = dyn_cast<BinaryOperator>(Offset);
++            Or && Or->getOpcode() == Instruction::Or) {
++          auto *C = dyn_cast<ConstantInt>(Or->getOperand(1));
++          if (!C || C->getValue().uge(16))
++            return -1;
++          J = C->getZExtValue();
++          Offset = Or->getOperand(0);
++        }
++        auto *Sh = dyn_cast<BinaryOperator>(Offset);
++        if (!Sh || Sh->getOpcode() != Instruction::Shl ||
++            Sh->getOperand(0) != Index || !constant(Sh->getOperand(1), 4))
++          return -1;
++        return J;
++      };
++      for (auto &I : *E) {
++        if (isa<LoadInst>(I))
++          ++Loads;
++        auto *St = dyn_cast<StoreInst>(&I);
++        if (!St)
++          continue;
++        auto *X = dyn_cast<BinaryOperator>(St->getValueOperand());
++        if (!X || X->getOpcode() != Instruction::Xor ||
++            !X->getType()->isIntegerTy(32) || St->getAlign() < Align(4))
++          return false;
++        auto *L = dyn_cast<LoadInst>(X->getOperand(0));
++        auto *Add = dyn_cast<BinaryOperator>(X->getOperand(1));
++        if (!L || L->getParent() != E || L->getAlign() < Align(4) ||
++            !L->hasOneUse() || !Add || Add->getParent() != E ||
++            Add->getOpcode() != Instruction::Add ||
++            Add->hasPoisonGeneratingFlags())
++          return false;
++        Value *Back = Add->getOperand(0);
++        if (!Results.count(Back) || !Seeds.count(Add->getOperand(1)))
++          return false;
++        for (auto *U : Back->users())
++          if (cast<Instruction>(U)->getParent() == E && U != Add)
++            return false;
++        int J = address(L->getPointerOperand(), InBase, true);
++        if (J < 0 || J != address(St->getPointerOperand(), OutBase, false) ||
++            (Mask & (1u << J)))
++          return false;
++        Mask |= 1u << J;
++        Pairs.push_back({L, St, Back, unsigned(J)});
++      }
++      return Loads == 16 && Mask == 65535 && InBase != OutBase;
++    };
++    bool Direct = direct();
++    if (Direct)
++      Tmp->eraseFromParent();
++    SmallVector<Value *, 16> Words;
++    for (auto *I : State) {
++      auto *Back = I->getIncomingValueForBlock(Loop);
++      if (llvm::is_contained(Words, Back))
++        continue;
++      Value *Out = V.lookup(Back);
++      if (C906IO & 4) {
++        Instruction *Add = nullptr;
++        for (auto *U : Back->users()) {
++          auto *J = cast<Instruction>(U);
++          if (J->getParent() != E)
++            continue;
++          if (Add || J->getOpcode() != Instruction::Add ||
++              J->hasPoisonGeneratingFlags()) {
++            Add = nullptr;
++            break;
++          }
++          Add = J;
++        }
++        if (Add) {
++          auto *X = Add->getOperand(Add->getOperand(0) == Back ? 1 : 0);
++          if (Seeds.count(X)) {
++            Value *Seed = nullptr;
++            if (loopLocal(X, H, Loop, E))
++              Seed = V.lookup(X);
++            else
++              Seed = O.CreateIntrinsic(
++                  Intrinsic::xtheadvector_vmv_v_x, {VT},
++                  {O.CreateZExt(reload(X, O), O.getInt64Ty()), Mode});
++            if (Seed) {
++              Out = op(O, Intrinsic::xtheadvector_vadd_vv, Out, Seed);
++              Feed[Back] = Add;
++            }
++          }
++        }
++      }
++      if (Direct) {
++        VectorResult[Back] = Out;
++        Words.push_back(Back);
++        continue;
++      }
++      auto *Ptr = O.CreateConstGEP1_32(W, Tmp, 4 * Words.size());
++      O.CreateIntrinsic(Intrinsic::xtheadvector_vse_v, {VT}, {Out, Ptr, Mode});
++      Words.push_back(Back);
++    }
++    if (Direct) {
++      auto *Stride = O.getInt64(64);
++      for (auto &P : Pairs) {
++        auto ptr = [&](Value *Ptr) {
++          auto *G = cast<GetElementPtrInst>(Ptr);
++          return O.CreateGEP(
++              W, G->getPointerOperand(),
++              O.CreateAdd(O.CreateShl(Base, 4), O.getInt64(P.Offset)));
++        };
++        auto *Input =
++            O.CreateIntrinsic(Intrinsic::xtheadvector_vlse_v, {VT},
++                              {ptr(P.Load->getPointerOperand()), Stride, Mode});
++        auto *X = op(O, Intrinsic::xtheadvector_vxor_vv, Input,
++                     VectorResult.lookup(P.Back));
++        O.CreateIntrinsic(Intrinsic::xtheadvector_vsse_v, {VT},
++                          {X, ptr(P.Store->getPointerOperand()), Stride, Mode});
++      }
++    }
++    BasicBlock *Last = Finish;
++    for (unsigned K = Direct ? 4 : 0; K < Group; K++) {
++      if (K == 4 && Min == 4) {
++        Last = create("xtv.fifth");
++        auto *Left = O.CreateSub(N, Base);
++        O.CreateCondBr(O.CreateICmpEQ(Left, O.getInt64(4)), Exit, Last);
++        O.SetInsertPoint(Last);
++        if (C906IO & 16)
++          for (auto &Item : Seeds)
++            if (Item.first != Item.second)
++              Scalars[4][Item.first] = reload(Item.first, O);
++      }
++      if (K && K < 4)
++        init(K, O);
++      if (K < 4)
++        for (unsigned J = 0; J < Words.size(); J++)
++          Scalars[K][lookup(Feed, Words[J])] =
++              O.CreateLoad(W, O.CreateConstGEP1_32(W, Tmp, 4 * J + K));
++      for (auto &I : *E)
++        if (!I.isTerminator() && &I != Index->getIncomingValueForBlock(E) &&
++            &I != cast<BranchInst>(E->getTerminator())->getCondition() &&
++            !Scalars[K].count(&I))
++          duplicate(O, I, Scalars[K]);
++    }
++    auto *Next = O.CreateAdd(Base, O.getInt64(Group));
++    Base->addIncoming(Next, Last);
++    O.CreateCondBr(O.CreateICmpUGE(O.CreateSub(N, Next), O.getInt64(Min)),
++                   Start, Done);
++    T.CreateCondBr(T.CreateICmpEQ(Next, N), Exit, H);
++    Index->addIncoming(Next, Done);
++    F.addFnAttr("c906-strip-e32");
++    return true;
++  }
++};
++} // namespace
++
+ struct C906V071Pass final : FunctionPass {
+   static char ID;
+   RISCVTargetMachine &TM;
+@@ -1003,6 +1525,11 @@
+     if (skipFunction(F) || F.hasFnAttribute(Attribute::StrictFP) ||
+         F.hasFnAttribute(Attribute::NoImplicitFloat) || !useC906V071(ST))
+       return false;
++    if (C906GroupBlocks && !F.hasOptSize()) {
++      for (BasicBlock &BB : F)
++        if (C906Strip::run(F, &BB))
++          return true;
++    }
+     SmallVector<StoreInst *> Stores;
+     for (auto &BB : F)
+       for (auto &I : BB)
+--- a/llvm/lib/Target/RISCV/RISCVXTVExpand.h
++++ b/llvm/lib/Target/RISCV/RISCVXTVExpand.h
+@@ -239,6 +239,86 @@
+     return Changed;
+   }
+ 
++  // Fuse a single-use e32,m1 product into a tied accumulator before RA.
++  // Only strip-generated functions opt in. The post-RA pass restores e32
++  // after spills just as for the ordinary XTV pseudos.
++  static bool fuseMAC(MachineFunction &MF, const RISCVInstrInfo &TII) {
++    auto &MRI = MF.getRegInfo();
++    bool Changed = false;
++    for (auto &BB : MF)
++      for (auto &MI : llvm::make_early_inc_range(BB)) {
++        if (MI.getOpcode() != RISCV::PseudoXTV_VADD_VV_M1 ||
++            MI.getOperand(3).getImm() != 8)
++          continue;
++        for (unsigned J : {1u, 2u}) {
++          Register R = MI.getOperand(J).getReg();
++          if (!R.isVirtual() || !MRI.hasOneNonDBGUse(R))
++            continue;
++          auto *M = MRI.getUniqueVRegDef(R);
++          if (!M || M->getParent() != &BB ||
++              M->getOpcode() != RISCV::PseudoXTV_VMUL_VV_M1 ||
++              M->getOperand(3).getImm() != 8)
++            continue;
++          auto Acc = MI.getOperand(3 - J).getReg();
++          auto X = M->getOperand(1).getReg(), Y = M->getOperand(2).getReg();
++          MRI.clearKillFlags(X);
++          MRI.clearKillFlags(Y);
++          BuildMI(BB, MI, MI.getDebugLoc(), TII.get(RISCV::TH_VMACC_VV),
++                  MI.getOperand(0).getReg())
++              .addReg(Acc)
++              .addReg(X)
++              .addReg(Y)
++              .addReg(0);
++          MRI.markUsesInDebugValueAsUndef(R);
++          M->eraseFromParent();
++          MI.eraseFromParent();
++          Changed = true;
++          break;
++        }
++      }
++    return Changed;
++  }
++  // Merge two streams without changing the order within either. Only
++  // GPR-only scalar ops and vector ops with no GPR operands are eligible.
++  static void balance(MachineBasicBlock &BB) {
++    if (!BB.isSuccessor(&BB))
++      return;
++    SmallVector<MachineInstr *, 128> V, S;
++    for (auto &I : BB) {
++      if (I.isTerminator())
++        break;
++      if (!plain(I))
++        return;
++      switch (I.getOpcode()) {
++      case RISCV::TH_VMACC_VV:
++      case RISCV::TH_VSRL_VV:
++      case RISCV::TH_VADD_VV:
++      case RISCV::TH_VXOR_VV:
++        V.push_back(&I);
++        break;
++      case RISCV::TH_SRRIW:
++      case RISCV::ADDW:
++      case RISCV::ADDIW:
++      case RISCV::XOR:
++        if (I.getNumOperands() != 3)
++          return;
++        S.push_back(&I);
++        break;
++      default:
++        return;
++      }
++    }
++    if (V.empty() || S.empty())
++      return;
++    auto End = BB.getFirstTerminator();
++    size_t J = 0;
++    for (size_t I = 0; I < V.size(); ++I) {
++      BB.splice(End, &BB, V[I]->getIterator());
++      while (J * V.size() < (I + 1) * S.size())
++        BB.splice(End, &BB, S[J++]->getIterator());
++    }
++  }
++
+ public:
+   static char ID;
+   explicit XTVExpand(bool Before) : MachineFunctionPass(ID), BeforeRA(Before) {}
+@@ -252,11 +332,23 @@
+       return false;
+     const auto &TII = *ST.getInstrInfo();
+     const auto &TRI = *ST.getRegisterInfo();
+-    bool Changed = false;
++    bool Strip = MF.getFunction().hasFnAttribute("c906-strip-e32");
++    bool Changed = BeforeRA && Strip && fuseMAC(MF, TII);
+     for (auto &BB : MF) {
+       int Current = -1;
+       for (auto I = BB.begin(); I != BB.end();) {
+         MachineInstr &MI = *I++;
++        if (!BeforeRA && Strip && MI.getOpcode() == RISCV::TH_VMACC_VV) {
++          if (Current != 8) {
++            BuildMI(BB, MI, MI.getDebugLoc(), TII.get(RISCV::TH_VSETVLI),
++                    RISCV::X0)
++                .addReg(RISCV::X0)
++                .addImm(8);
++            Current = 8;
++            Changed = true;
++          }
++          continue;
++        }
+         unsigned Real = 0;
+         int WholeType = -1;
+         switch (MI.getOpcode()) {
+@@ -386,8 +478,11 @@
+       if (C906VL)
+         simplifyVL(MF, TRI);
+       if (C906Mix)
+-        for (auto &BB : MF)
++        for (auto &BB : MF) {
+           mix(BB, TRI);
++          if (Strip)
++            balance(BB);
++        }
+     }
+     return Changed;
+   }

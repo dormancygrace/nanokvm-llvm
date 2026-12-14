@@ -1,0 +1,99 @@
+#!/bin/bash
+# Run with: bash tests/run <toolchain root> <vendor qemu-riscv64> <work directory>
+set -euo pipefail
+ulimit -c 0
+d=$(cd "$(dirname "$0")" && pwd)
+tool=$(realpath "$1")
+emu=$(realpath "$2")
+mkdir -p "$3"
+cd "$3"
+work=$PWD
+cc="$tool/bin/clang"
+ld="$tool/bin/ld.lld"
+isa=(--target=riscv64-linux-gnu -march=rv64gc -mabi=lp64d -mtune=thead-c906 -ffreestanding)
+xt=(-march=rv64gc_xtheadvector -mllvm -verify-machineinstrs)
+"$cc" --version |head -1
+"$ld" --version
+"$emu" --version |head -1
+python3 "$d/generate.py" .
+"$cc" "${isa[@]}" -c "$d/start.S" -o start.o
+riscv64-linux-gnu-gcc -march=rv64gc -mabi=lp64d -O2 -ffreestanding -fno-tree-vectorize -fno-tree-slp-vectorize -c oracle.c -o oracle.o
+for i in 2 3;do
+ "$cc" "${isa[@]}" "${xt[@]}" -O$i -Rpass=loop-vectorize -c loops.c -o "loops$i.o" 2>"cc$i.log"
+ test "$(grep -c 'remark: vectorized loop' cc$i.log)" = 45
+ python3 "$d/check.py" "loops$i.o" all
+ "$ld" -static start.o oracle.o "loops$i.o" -o "probe$i"
+ "$emu" -cpu c906fdv "./probe$i"
+ echo "O$i oracle PASS"
+ "$cc" "${isa[@]}" "${xt[@]}" -O$i -flto=thin -c loops.c -o "thin$i.bc"
+ "$ld" --lto-O$i -mllvm -mattr=+m,+a,+f,+d,+c,+xtheadvector -mllvm -verify-machineinstrs -static start.o oracle.o "thin$i.bc" -o "thin$i"
+ python3 "$d/check.py" "thin$i" all
+ "$emu" -cpu c906fdv "./thin$i"
+ echo "O$i ThinLTO oracle PASS"
+done
+"$cc" "${isa[@]}" -O3 -c loops.c -o disabled.o
+"$cc" "${isa[@]}" "${xt[@]}" -O3 -fno-vectorize -fno-slp-vectorize -c loops.c -o scalar.o
+"$cc" "${isa[@]}" "${xt[@]}" -O3 -c "$d/excluded.c" -o excluded.o
+"$cc" "${isa[@]}" "${xt[@]}" -O3 -mtune=generic-rv64 -c loops.c -o generic.o
+"$cc" "${isa[@]}" "${xt[@]}" -O3 -ffp-model=strict -c "$d/promoted.c" -o strict.o
+"$cc" "${isa[@]}" "${xt[@]}" -O3 -c "$d/promoted.c" -o promoted.o
+riscv64-linux-gnu-objdump -d promoted.o >promoted.dis
+grep -q '00807057' promoted.dis
+grep -q '00c07057' promoted.dis
+for f in disabled.o scalar.o excluded.o strict.o generic.o;do
+ riscv64-linux-gnu-objdump -d "$f" >"$f.dis"
+ if grep -E '[[:space:]]00[0-9a-f]07057[[:space:]]' "$f.dis";then echo "unexpected XTheadVector in $f"; exit 1;fi
+done
+if "$cc" "${isa[@]}" "${xt[@]}" -O3 -march=rv64gcv_xtheadvector -c "$d/small.c" -o conflict.o 2>conflict.log;then exit 1;fi
+grep -q 'incompatible' conflict.log
+test ! -e conflict.o
+echo "opt-out, unsupported, wrong CPU, mixed-ISA checks PASS"
+"$cc" "${isa[@]}" "${xt[@]}" -O3 -Rpass=loop-vectorize -c "$d/small.c" -o small.o
+riscv64-linux-gnu-gcc -march=rv64gc -O1 -ffreestanding -fno-tree-vectorize -c "$d/smoke.c" -o smoke.o
+"$ld" -static start.o small.o smoke.o -o smoke
+"$emu" -cpu c906fdv ./smoke
+echo "smoke PASS"
+python3 "$d/extended.py"
+riscv64-linux-gnu-gcc -march=rv64gc -mabi=lp64d -O2 -ffreestanding -ffp-contract=off -fno-tree-vectorize -fno-math-errno -fno-tree-slp-vectorize -c ref.c -o ref.o
+extra=(-ffp-contract=off -fno-math-errno)
+for i in 2 3;do
+ for mode in normal thin;do
+  out="extended-$i-$mode"
+  if [[ $mode == thin ]];then
+   "$cc" "${isa[@]}" "${xt[@]}" -O$i "${extra[@]}" -flto=thin -c extended.c -o "$out.bc"
+   "$ld" --lto-O$i -mllvm -mattr=+m,+a,+f,+d,+c,+xtheadvector -mllvm -verify-machineinstrs -static start.o ref.o "$out.bc" -o "$out"
+   python3 "$d/verify-extended.py" "$out" auto
+  else
+   "$cc" "${isa[@]}" "${xt[@]}" -O$i "${extra[@]}" -c extended.c -o "$out.o"
+   "$ld" -static start.o ref.o "$out.o" -o "$out"
+   python3 "$d/verify-extended.py" "$out.o" auto
+  fi
+  "$emu" -cpu c906fdv "./$out"
+  echo "$out scalar oracle PASS"
+ done
+done
+for m in 1 2 4 8; do
+ "$cc" "${isa[@]}" "${xt[@]}" -mllvm -riscv-c906-lmul=$m -O3 "${extra[@]}" -DFORCE -c extended.c -o "e$m.o"
+ "$ld" -static start.o ref.o "e$m.o" -o "e$m"
+ python3 "$d/verify-extended.py" "e$m.o" force
+ "$emu" -cpu c906fdv "./e$m"
+ echo "LMUL cap $m oracle PASS"
+done
+cp "$d"/special{,ref}.c .
+cp "$d/special.json" expected.json
+bash "$d/special" "$tool"
+python3 "$d/verify-extended.py" special.o force
+"$emu" -cpu c906fdv ./plus
+echo "FP16, widening, FP dot, reverse PASS"
+mkdir -p asm
+cd asm
+python3 "$d/asm/check.py" "$cc"
+cp "$d/asm/insts" .
+python3 "$d/asm/table.py"
+cmp ops.inc "$d/asm/ops.inc"
+"$cc" "${isa[@]}" "${xt[@]}" -O3 -c "$d/asm/inline.c" -o inline.o
+"$ld" -static ../start.o inline.o -o inline
+"$emu" -cpu c906fdv ./inline
+echo "inline th.v* assembly PASS"
+bash "$d/native" "$tool" "$emu" "$work"
+bash "$d/groups" "$tool" "$emu" "$work/groups-test"

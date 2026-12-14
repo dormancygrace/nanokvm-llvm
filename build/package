@@ -1,0 +1,16 @@
+#!/usr/bin/env bash
+set -euo pipefail
+work=$(realpath "${1:?provide the build directory}")
+out=$(realpath -m "${2:?provide an output archive name}")
+stage=$(mktemp -d)
+trap 'rm -rf -- "$stage"' EXIT
+sdk=$(dirname "$(realpath "$work/tool/lib")")
+mkdir -p "$stage/bin" "$stage/lib/clang"
+cp -a "$work/tool/bin/." "$stage/bin/"
+cp -a "$sdk/lib/clang/23" "$stage/lib/clang/"
+cp "$work/llvm-project-23.1.7.src/llvm/LICENSE.TXT" "$stage/"
+find "$stage/bin" -type f -exec "$sdk/bin/llvm-strip" {} +
+cd "$stage"
+sha256sum bin/* >SHA256SUMS
+tar --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner -cf - bin lib LICENSE.TXT SHA256SUMS | zstd -T4 -9 -o "$out"
+sha256sum "$out"

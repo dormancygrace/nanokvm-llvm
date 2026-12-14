@@ -1,0 +1,24 @@
+#!/bin/bash
+# Usage: bash build/build LLVM-23.1.7-Linux-X64 llvm-project-23.1.7.src.tar.xz EMPTY_OUTPUT
+set -euo pipefail
+d=$(cd "$(dirname "$0")" && pwd)
+X=$(realpath "$1"); src=$(realpath "$2")
+mkdir -p "$3"; B=$(realpath "$3")
+test -z "$(ls -A "$B")" || { echo 'Use an empty output directory' >&2;exit 1; }
+echo "dad1251bcc0b96000c6dc68097b571b7de9794cb77c30c0adbd35d297de6923c  $src"|sha256sum -c -
+test "$("$X/bin/llvm-config" --version)" = 23.1.7
+export PATH="$X/bin:$PATH"
+S="$B/llvm-project-23.1.7.src"
+L="$S/llvm/lib/Target/RISCV"
+export X S L B
+tar -xf "$src" -C "$B" llvm-project-23.1.7.src/{llvm/LICENSE.TXT,llvm/include,llvm/lib/Target/RISCV,llvm/lib/TargetParser,llvm/lib/IR,llvm/cmake/modules,llvm/tools/llvm-mc,llvm/tools/llc,llvm/tools/llvm-objdump,llvm/tools/llvm-mca,llvm/tools/llvm-exegesis,clang/tools/driver,lld/tools/lld}
+while read -r p;do patch -p1 --fuzz=0 -d "$S" <"$d/../patches/$p";done <"$d/../patches/series"
+cd "$B"
+mkdir -p inc/llvm/{IR,TargetParser,Config} obj tool/bin
+ln -s "$X/lib" tool/lib
+echo '#include "llvm/Config/llvm-config.h"' >inc/llvm/Config/config.h
+bash "$d/irgen"
+python3 "$d/gens"
+python3 "$d/build.py"
+ninja -j "${JOBS:-8}" tool/bin/{clang,ld.lld,llvm-objdump,llvm-mc,llc,llvm-mca,llvm-exegesis}
+ln -s clang tool/bin/clang++

@@ -1,0 +1,28 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+tool=$(realpath "${1:?absolute path to tool directory}")
+out=$(mktemp -d)
+trap 'rm -rf -- "$out"' EXIT
+cc=$tool/bin/clang
+opts=(--target=riscv64-linux-gnu -march=rv64gc_xtheadbb_xtheadvector -mabi=lp64d -mtune=thead-c906
+      -O3 -fno-unroll-loops -ffreestanding -fno-builtin -fno-slp-vectorize -fno-vectorize
+      -mllvm -verify-machineinstrs -mllvm -riscv-c906-reuse-vl -mllvm -riscv-c906-mix)
+for n in 0 4 5;do
+  "$cc" "${opts[@]}" -mllvm -riscv-c906-group-blocks=$n -DNAME=example -S examples/chacha.c -o "$out/$n.s"
+done
+if grep -q 'th\.v' "$out/0.s"; then exit 1; fi
+for n in 4 5;do
+  for op in vmacc.vv:32 vlse.v:16 vsse.v:16;do
+    test "$(grep -Fc "th.${op%:*}" "$out/$n.s")" = "${op#*:}"
+  done
+done
+test "$(grep -Fc th.srriw "$out/5.s")" = 64
+"$cc" "${opts[@]}" -fvectorize -mllvm -riscv-c906-auto-lmul -mllvm -riscv-c906-vector-carry -DSUF=_v -c examples/loops.c -o "$out/loops.o"
+"$tool/bin/llvm-objdump" --mattr=+xtheadvector -d "$out/loops.o" >"$out/loops.asm"
+grep -q th.vred "$out/loops.asm"
+"$cc" "${opts[@]}" -DNAME=example -flto=thin -c examples/chacha.c -o "$out/test.bc"
+"$tool/bin/ld.lld" -r --lto-O3 -mllvm=-mattr=+f,+d -mllvm=-vectorize-slp=false -mllvm=-vectorize-loops=false -mllvm=-riscv-c906-group-blocks=5 -mllvm=-riscv-c906-reuse-vl -mllvm=-riscv-c906-mix -mllvm=-verify-machineinstrs "$out/test.bc" -o "$out/test.o"
+"$tool/bin/llvm-objdump" --mattr=+xtheadvector -d "$out/test.o" >"$out/test.asm"
+test "$(grep -Fc th.vsse.v "$out/test.asm")" = 16
+echo 'C906 code generation checks passed'

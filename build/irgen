@@ -1,0 +1,6 @@
+set -e
+cd "$S/llvm/include"
+for mode in 'IntrinsicImpl.inc -gen-intrinsic-impl' 'IntrinsicEnums.inc -gen-intrinsic-enums' 'IntrinsicsXTV.h -gen-intrinsic-enums -intrinsic-prefix=xtheadvector' 'IntrinsicsXCore.h -gen-intrinsic-enums -intrinsic-prefix=xcore';do
+ set -- $mode;name=$1;shift;llvm-tblgen -I . llvm/IR/Intrinsics.td "$@" -o "$B/inc/llvm/IR/$name"
+done
+cmp "$B/inc/llvm/IR/IntrinsicsXCore.h" "$X/include/llvm/IR/IntrinsicsXCore.h"

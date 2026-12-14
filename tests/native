@@ -1,0 +1,46 @@
+set -euo pipefail
+ulimit -c 0
+d=$(cd "$(dirname "$0")" && pwd)
+tool=$(realpath "$1")
+emu=$(realpath "$2")
+cd "$3"
+bin="$tool/bin"
+flags=(--target=riscv64-linux-gnu -march=rv64gc_xtheadvector -mabi=lp64d -mtune=thead-c906 -ffreestanding -O3)
+llvm=(-mtriple=riscv64-linux-gnu -mattr=+xtheadvector,+m,+a,+f,+d,+c -mtune=thead-c906 -verify-machineinstrs)
+python3 "$d/pressure.py" >stress.ll
+"$bin/llc" "${llvm[@]}" stress.ll -o stress.s
+test "$(grep -c 'Folded Spill' stress.s)" -gt 0
+test "$(grep -c 'Folded Reload' stress.s)" -gt 0
+if grep -E 'vlenb|[[:space:]]v[a-z]+[0-9]+r|[[:space:]]vset' stress.s;then exit 1;fi
+"$bin/llc" "${llvm[@]}" stress.ll -filetype=obj -o stress.o
+riscv64-linux-gnu-gcc -march=rv64gc -O2 -ffreestanding -fno-tree-vectorize -c "$d/pressure.c" -o pressure.o
+"$bin/ld.lld" -static start.o stress.o pressure.o -o stress
+"$emu" -cpu c906fdv ./stress
+echo 'register pressure, LMUL 1/2/4/8 spill and reload PASS'
+"$bin/clang" "${flags[@]}" -S -emit-llvm "$d/small.c" -o small.ll
+"$bin/llc" "${llvm[@]}" -stop-after=finalize-isel small.ll -o small.mir
+grep -q 'PseudoXTV_VADD_VV_M1' small.mir
+grep -q 'llvm.xtheadvector.vadd.vv' small.mir
+if grep -E 'INLINEASM|\.insn' small.mir;then exit 1;fi
+"$bin/clang" "${flags[@]}" -S "$d/small.c" -o small.s
+grep -q 'th.vadd.vv' small.s
+riscv64-linux-gnu-readelf -A small.o |grep xtheadvector1p0
+echo 'SelectionDAG, virtual registers and ELF attributes PASS'
+cd asm
+"$bin/llvm-objdump" -d llvm.o >dis
+test "$(grep -c '[[:space:]]th\.' dis)" = 3791
+awk '/^ *[a-f0-9]+:/ {print substr($0,index($0,"th."))}' dis >roundtrip.s
+"$bin/llvm-mc" -triple=riscv64 -mattr=+xtheadvector,+f,+d -filetype=obj roundtrip.s -o rt.o
+riscv64-linux-gnu-objcopy -O binary -j .text rt.o rt.bin
+cmp rt.bin llvm.bin
+echo '3791 LLVM disassembly and reassembly round trips PASS'
+cd ..
+"$bin/llvm-mca" -mtriple=riscv64 -mcpu=thead-c906 -mattr=+xtheadvector -instruction-tables "$d/model.s" >mca.txt
+grep -Eq ' 3 +2.00 .*th.vadd.vv' mca.txt
+grep -Eq ' 40 +40.00 .*th.vdivu.vv' mca.txt
+grep -Eq ' 36 +36.00 .*th.vfdiv.vv' mca.txt
+"$bin/llvm-exegesis" -mode=latency -snippets-file="$d/add.s" -mtriple=riscv64 -mcpu=thead-c906 -mattr=+xtheadvector -benchmark-phase=prepare-and-assemble-snippet >snippet.yml
+grep -q 'TH_VADD_VV' snippet.yml
+grep -q 'assembled_snippet: .*5770800057848402' snippet.yml
+echo "MCA cost table and llvm-exegesis XTheadVector snippet assembly PASS (no hardware counters)"
+python3 "$d/matrix.py" "$bin"

@@ -1,0 +1,106 @@
+--- a/llvm/lib/Target/RISCV/RISCVXTheadVector071.h
++++ b/llvm/lib/Target/RISCV/RISCVXTheadVector071.h
+@@ -22,6 +22,8 @@
+ 
+ namespace llvm {
+ 
++static cl::opt<bool> C906Rotate("riscv-c906-rotate", cl::Hidden, cl::init(false), cl::desc("Lower integer rotates to XTheadVector shifts"));
++static cl::opt<bool> C906Carry("riscv-c906-vector-carry", cl::Hidden, cl::init(false), cl::desc("Keep integer reductions in XTheadVector registers"));
+ static cl::opt<unsigned> C906LMUL(
+     "riscv-c906-lmul", cl::Hidden, cl::init(1),
+     cl::desc("Maximum C906 vector group for loop vectorization (1,2,4,8)"));
+@@ -589,6 +591,36 @@
+       break;
+     case Instruction::Call:
+       switch (cast<CallInst>(I)->getIntrinsicID()) {
++      case Intrinsic::fshl:
++      case Intrinsic::fshr: {
++        if (!C906Rotate || I->getOperand(0) != I->getOperand(1) ||
++            I->getType() != Ty || !Ty->getScalarType()->isIntegerTy())
++          return 0;
++        auto *Shift = dyn_cast_or_null<ConstantInt>(getSplatValue(I->getOperand(2)));
++        if (!Shift)
++          return 0;
++        unsigned L = Shift->getZExtValue() % SEW;
++        unsigned A = emit(I->getOperand(0));
++        if (!A || !L)
++          return A;
++        if (cast<CallInst>(I)->getIntrinsicID() == Intrinsic::fshr)
++          L = SEW - L;
++        auto splat = [&](unsigned N) {
++          unsigned X = input(ConstantInt::get(Ty->getScalarType(), N));
++          if (!X) return 0u;
++          unsigned V = alloc();
++          scalarOp(87, 4, 47, V, X);
++          return V;
++        };
++        unsigned Left = splat(L), Right = splat(SEW - L);
++        if (!Left || !Right)
++          return 0;
++        unsigned Lo = alloc(), Hi = alloc(), D = alloc();
++        vv(Lo,A,Left,37);
++        vv(Hi,A,Right,40);
++        vv(D,Lo,Hi,10);
++        return D;
++      }
+       case Intrinsic::umin:
+         F = 4;
+         break;
+@@ -668,7 +700,7 @@
+     }
+     return D;
+   }
+-  Value *finish(IRBuilder<> &B) {
++  Value *finish(IRBuilder<> &B, unsigned Want = 0) {
+     SmallVector<Value *> Values(Next, nullptr);
+     Value *Result = nullptr;
+     for (const Operation &O : Ops) {
+@@ -724,7 +756,7 @@
+       Result = B.CreateIntrinsic(O.ID, Types, Args);
+       Values[O.D] = Result;
+     }
+-    return Result;
++    return Want ? Values[Want] : Result;
+   }
+ 
+ public:
+@@ -809,6 +841,39 @@
+       unsigned Data = Seq.emit(Step->getOperand(1 - N)), D = Seq.alloc();
+       if (!Data || !D || Seq.Inputs.size() >= 8)
+         return false;
++      // Preserve a vector recurrence until the unique exit. Only a full chunk
++      // enters this block. Leave LLVM's scalar remainder completely intact.
++      if (C906Carry && !FP && F <= 3 && Red.getParent() != BB &&
++          BB->getSingleSuccessor() == nullptr &&
++          Red.getParent()->getSinglePredecessor() == BB &&
++          P->getIncomingBlock(1-K)->getSingleSuccessor() == BB &&
++          (F == 1 ? Init->isAllOnesValue() : Init->isNullValue()) &&
++          !Step->hasPoisonGeneratingFlags()) {
++        using namespace Intrinsic;
++        static constexpr ID Combine[] = {xtheadvector_vadd_vv, xtheadvector_vand_vv,
++                                         xtheadvector_vor_vv, xtheadvector_vxor_vv};
++        static constexpr ID Fold[] = {xtheadvector_vredsum_vs, xtheadvector_vredand_vs,
++                                      xtheadvector_vredor_vs, xtheadvector_vredxor_vs};
++        auto *Pre = P->getIncomingBlock(1-K);
++        IRBuilder<> Entry(Pre->getTerminator()), Body(Step), Exit(&Red);
++        auto *VT = ScalableVectorType::get(Body.getInt8Ty(), Seq.M * 8);
++        auto *Mode = Body.getInt64(((Log2_32(Seq.SEW)-3)<<2) | Log2_32(Seq.M));
++        auto *Neutral = Body.getInt64(F == 1 ? ~uint64_t(0) : 0);
++        auto *Zero = Entry.CreateIntrinsic(xtheadvector_vmv_v_x, {VT}, {Neutral,Mode});
++        auto *Vec = PHINode::Create(VT, 2, "xtv.acc", P->getIterator());
++        Vec->addIncoming(Zero,Pre);
++        Value *Chunk = Seq.finish(Body,Data);
++        auto *Sum = Body.CreateIntrinsic(Combine[F], {VT}, {Chunk,Vec,Mode});
++        Vec->addIncoming(Sum,BB);
++        auto *Seed = Exit.CreateIntrinsic(xtheadvector_vmv_v_x, {VT}, {Neutral,Mode});
++        auto *Reduced = Exit.CreateIntrinsic(Fold[F], {VT}, {Sum,Seed,Mode});
++        auto *Low = Exit.CreateIntrinsic(xtheadvector_vext_x_v, {VT}, {Reduced,Mode});
++        Red.replaceAllUsesWith(Exit.CreateTruncOrBitCast(Low,Init->getType()));
++        Red.eraseFromParent();
++        P->setIncomingValue(K,PoisonValue::get(P->getType()));
++        RecursivelyDeleteTriviallyDeadInstructions(Step);
++        return true;
++      }
+       auto *Carry =
+           PHINode::Create(Init->getType(), 2, "c906.carry", P->getIterator());
+       Carry->addIncoming(Init, P->getIncomingBlock(1 - K));
