@@ -317,6 +317,33 @@ done
 sed -n '/^join:/,/^\.Lfunc_end/p' segment-default.s >part.s
 grep -Fq 'th.vsseg3e.v' part.s
 segcc -emit-llvm -o segment-default.ll
+# Check the specific functions executed by the unforced runtime oracle.
+"$cc" "${isa[@]}" "${xt[@]}" -O3 -c "$d/auto-segments.c" -o weighted.o
+"$tool/bin/llvm-objdump" -d -M no-aliases weighted.o >weighted.dump
+for item in gray2:2 blend:2 gray:3 gray4:4; do
+  sed -n "/<${item%:*}>:/,/^$/p" weighted.dump >part.dump
+  grep -Fq "th.vlseg${item#*:}e.v" part.dump
+  grep -Fq 'th.vwmaccu.vx' part.dump
+done
+"$ld" -static start.o auto-segments-ref.o weighted.o -o weighted
+"$emu" -cpu c906fdv ./weighted
+sed -n '/^define .*@biased(/,/^}/p' segment-default.ll >part.ll
+grep -Fq 'load <24 x i8>' part.ll
+# LV may choose VF 16 for a pair even without a hint. Inspect its input.
+segcc -mllvm -print-before=loop-vectorize -mllvm -print-module-scope \
+  -o /dev/null 2>weighted.log
+python3 - <<'PY'
+import re
+from pathlib import Path
+log = Path('weighted.log').read_text()
+for name in ['gray2', 'low', 'high']:
+    dump = log.split('LoopVectorizePass on ' + name + ' ***')[1].split('*** IR Dump')[0]
+    body = dump.split('@' + name + '(')[1].split('}')[0]
+    loop = re.search(r'!llvm.loop (!\d+)', body)[1]
+    md = re.search(rf'^{loop} = distinct (.*)', dump, re.M)[1]
+    widths = re.findall(r'^(!\d+) = !\{!"llvm.loop.vectorize.width", i32 16\}', dump, re.M)
+    assert any(tag in re.findall(r'!\d+', md) for tag in widths) == (name == 'gray2')
+PY
 for item in 'pair64:4 x i64' 'five32:20 x i32' 'eight8:128 x i8'; do
   name=${item%:*}
   sed -n "/^define .*@$name(/,/^}/p" segment-default.ll >part.ll

@@ -6,6 +6,33 @@ typedef unsigned long N;
   F(pair16, unsigned short, 2)                                                 \
   F(quad32, unsigned, 4) F(five8, B, 5) F(pair64, N, 2) F(five32, unsigned, 5) \
       F(eight8, B, 8)
+// Also run these at the ordinary loop-vectorizer width.
+#ifdef ORACLE
+#define GRAY(name, value)                                                      \
+  extern void name(B *, const B *, N);                                         \
+  static int check_##name(const B *p, N n) {                                   \
+    B out[100];                                                                \
+    out[n] = 42;                                                               \
+    name(out, p, n);                                                           \
+    for (N i = 0; i < n; ++i)                                                  \
+      if (out[i] != (B)((value) >> 8))                                         \
+        return 1;                                                              \
+    return out[n] != 42;                                                       \
+  }
+#else
+#define GRAY(name, value)                                                      \
+  void name(B *restrict out, const B *p, N n) {                                \
+    for (N i = 0; i < n; ++i)                                                  \
+      out[i] = (value) >> 8;                                                   \
+  }
+#endif
+GRAY(gray2, 77 * p[2 * i] + 150 * p[2 * i + 1])
+GRAY(blend, 77 * p[2 * i] + 179 * p[2 * i + 1])
+GRAY(low, p[2 * i] + 77 * p[2 * i + 1])
+GRAY(high, 77 * p[2 * i] + p[2 * i + 1])
+GRAY(gray4,
+     77 * p[4 * i] + 150 * p[4 * i + 1] + 29 * p[4 * i + 2] + p[4 * i + 3])
+GRAY(biased, 77 * p[3 * i] + 150 * p[3 * i + 1] + 29 * p[3 * i + 2] + 128)
 #ifdef ORACLE
 #define TEST(name, T, M)                                                       \
   {                                                                            \
@@ -41,14 +68,17 @@ void split(const B *, B *, B *, B *, N);
 void join(B *, const B *, const B *, const B *, N);
 void reverse(B *, const B *, N);
 int main(void) {
-  B src[300], dst[300], rev[300], x[100], y[100], z[100];
-  for (N i = 0; i < 300; ++i)
+  B src[400], dst[300], rev[300], x[100], y[100], z[100];
+  for (N i = 0; i < 400; ++i)
     src[i] = 53 * i + 41;
   for (N n = 0; n < 100; ++n) {
     for (N i = 0; i < 300; ++i)
       dst[i] = rev[i] = 42;
     for (N i = 0; i < 100; ++i)
       x[i] = y[i] = z[i] = 42;
+    if (check_gray2(src, n) || check_blend(src, n) || check_low(src, n) ||
+        check_high(src, n) || check_gray4(src, n) || check_biased(src, n))
+      return 2;
     gray(dst, src, n);
     for (N j = 0; j < n; ++j)
       if (dst[j] !=
