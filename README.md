@@ -245,3 +245,31 @@ The explicit `vsmul` and `vnclip[u]` intrinsics use RNU (nearest, ties
 toward positive infinity). Expansion saves and restores both `vxrm` and
 `vxsat`. These forms are for an explicit rounding contract. Ordinary
 truncation still uses a non-rounding shift or a narrow store.
+
+### Optional C906 vector half arithmetic
+
+Use `-march=rv64gc_xtheadvector -mtune=thead-c906 -mllvm -riscv-c906-vector-half`
+for direct load / binary operation / store loops. Add
+`-Xclang -ffloat16-excess-precision=none -ffp-contract=off` to request
+half-precision operations in C. This opt-in covers addition, subtraction,
+multiplication and division. It leaves the scalar ISA, comparisons, min/max,
+conversions and strict FP functions alone. It does not advertise Zfh.
+For LTO and ThinLTO also pass `-Wl,-mllvm,-riscv-c906-vector-half` at
+link time. With LLVM 23.1.7 avoid combining `-ffp-model=strict` and
+`-Xclang -ffloat16-excess-precision=none` on scalar targets without Zfh.
+Upstream RISC-V legalization rejects constrained half arithmetic in this
+configuration even with the vector option disabled.
+
+A scalar remainder may still call `__extendhfsf2` and `__truncsfhf2`. Use
+libraries built for the board. Some cross libgcc builds require standard V.
+For freestanding LP64D code, extract `compiler-rt/lib/builtins` from the
+matching LLVM source archive and run
+
+```sh
+bash build/half-runtime "$tool" "$src/compiler-rt/lib/builtins" "$out"
+```
+
+Link `$out/extendhfsf2.o` and `$out/truncsfhf2.o` with the application.
+The compiler-rt build needs `COMPILER_RT_HAS_FLOAT16` so half arguments
+follow the floating-point ABI. The limited helpers in `tests/half-runtime.c`
+are only for the self-contained finite test matrix.

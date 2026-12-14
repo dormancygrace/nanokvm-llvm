@@ -1,0 +1,173 @@
+--- a/llvm/lib/Target/RISCV/RISCVXTheadVector071.h
++++ b/llvm/lib/Target/RISCV/RISCVXTheadVector071.h
+@@ -30,9 +30,31 @@
+
+ static cl::opt<bool> C906Rotate("riscv-c906-rotate", cl::Hidden, cl::init(false), cl::desc("Lower integer rotates to XTheadVector shifts"));
+ static cl::opt<bool> C906Carry("riscv-c906-vector-carry", cl::Hidden, cl::init(false), cl::desc("Keep integer reductions in XTheadVector registers"));
++static cl::opt<bool> C906VectorHalf(
++    "riscv-c906-vector-half", cl::Hidden, cl::init(false),
++    cl::desc("Allow C906 vector half arithmetic without scalar Zfh"));
+ static cl::opt<bool> C906Indexed(
+     "riscv-c906-index-loads", cl::Hidden, cl::init(false),
+     cl::desc("Select indexed loads for cache-resident C906 tables"));
++bool useC906Half(const Function &F) {
++  return C906VectorHalf && !F.hasFnAttribute(Attribute::StrictFP);
++}
++
++// Share the exact binary shape between the scalar cost query and the
++// vector store matcher. A half result consumed by another op is not a root.
++bool isC906HalfBinary(const Instruction *I) {
++  auto *Op = dyn_cast_or_null<BinaryOperator>(I);
++  if (!Op || !Op->getType()->getScalarType()->isHalfTy() ||
++      !Op->getParent() || !useC906Half(*Op->getFunction()) ||
++      !isa<LoadInst>(Op->getOperand(0)) || !isa<LoadInst>(Op->getOperand(1)) ||
++      cast<LoadInst>(Op->getOperand(0))->getParent() != Op->getParent() ||
++      cast<LoadInst>(Op->getOperand(1))->getParent() != Op->getParent())
++    return false;
++  return Op->getOpcode() == Instruction::FAdd ||
++         Op->getOpcode() == Instruction::FSub ||
++         Op->getOpcode() == Instruction::FMul ||
++         Op->getOpcode() == Instruction::FDiv;
++}
+ bool enableC906IndexedLoads() { return C906Indexed; }
+ bool fitsC906Index(unsigned Bits, unsigned Shift, bool Zero, unsigned SEW) {
+   return is_contained({8u, 16u, 32u, 64u}, Bits) && Bits <= SEW &&
+@@ -138,6 +160,7 @@
+   unsigned M = 0, Steps = 0, Next = 1;
+   unsigned SEW = 0, Group = 0, Width = 0;
+   Type *Ty = nullptr;
++  bool HalfArithmetic = false;
+   DenseMap<Value *, unsigned> Reg;
+   SmallVector<Value *, 8> Inputs;
+   // Plan the whole DAG before touching IR. Numbers here are SSA handles,
+@@ -413,7 +436,8 @@
+         T->getScalarSizeInBits() != SEW)
+       return false;
+     Type *E = V->getElementType();
+-    return E->isIntegerTy() || (E->isHalfTy() && ST.hasStdExtZfh()) ||
++    return E->isIntegerTy() || (E->isHalfTy() &&
++                                (ST.hasStdExtZfh() || HalfArithmetic)) ||
+            (E->isFloatTy() && ST.hasStdExtF()) ||
+            (E->isDoubleTy() && ST.hasStdExtD());
+   }
+@@ -1474,6 +1498,10 @@
+   }
+   bool lower(StoreInst &S) {
+     Value *Old = S.getValueOperand(), *Root = Old;
++    // Only directly loaded half operands of these four operations are
++    // audited. Do not infer scalar Zfh, comparisons, min/max or conversions.
++    HalfArithmetic = ST.hasStdExtF() && !ST.hasStdExtZfh() &&
++                     isC906HalfBinary(dyn_cast<Instruction>(Old));
+     unsigned E = Old->getType()->getScalarSizeInBits();
+     Value *X = nullptr, *Y = nullptr;
+     Intrinsic::ID High = Intrinsic::not_intrinsic;
+--- a/llvm/lib/Target/RISCV/RISCVTargetTransformInfo.cpp
++++ b/llvm/lib/Target/RISCV/RISCVTargetTransformInfo.cpp
+@@ -394,7 +394,7 @@
+ // SG2002, VLEN=128. Times in cycles. Integer/FP divides use nontrivial
+ // independent operands because a chain can converge to zero or one.
+ // See measurements/ for raw timing distributions and assumptions.
+-static unsigned c906Group(Type *T) {
++static unsigned c906RawGroup(Type *T) {
+   auto *VT = dyn_cast<FixedVectorType>(T);
+   if (!VT ||
+       (!VT->getElementType()->isIntegerTy() &&
+@@ -405,10 +405,26 @@
+   return is_contained({128u, 256u, 512u, 1024u}, Bits) ? Bits / 128 : 0;
+ }
+
++unsigned RISCVTTIImpl::c906Group(Type *T, const Instruction *I) const {
++  if (!T->getScalarType()->isHalfTy() || ST->hasStdExtZfh())
++    return c906RawGroup(T);
++  if (!I || !ST->hasStdExtF())
++    return 0;
++  // Without Zfh, only discount direct load / binary / store chains.
++  if (auto *S = dyn_cast<StoreInst>(I))
++    I = dyn_cast<Instruction>(S->getValueOperand());
++  else if (isa<LoadInst>(I) && I->hasOneUse())
++    I = dyn_cast<Instruction>(*I->user_begin());
++  if (!isC906HalfBinary(I) || !I->hasOneUse() ||
++      !isa<StoreInst>(*I->user_begin()))
++    return 0;
++  return c906RawGroup(T);
++}
++
+ static unsigned c906Cost(Type *T, TTI::TargetCostKind K, unsigned Op = 0) {
+   if (K == TTI::TCK_CodeSize)
+     return 1;
+-  unsigned M = c906Group(T), E = T->getScalarSizeInBits();
++  unsigned M = c906RawGroup(T), E = T->getScalarSizeInBits();
+   bool Lat = K == TTI::TCK_Latency;
+   unsigned Issue = 2 * M;
+   switch (Op) {
+@@ -1323,7 +1339,7 @@
+       S->getAlign().value() * 8 < SEW || Idx->getAlign().value() * 8 < Bits ||
+       !fitsC906Index(Bits, Shift, Zero, SEW))
+     return 0;
+-  return c906Group(FixedVectorType::get(V->getType(), VT->getNumElements()));
++  return c906RawGroup(FixedVectorType::get(V->getType(), VT->getNumElements()));
+ }
+
+ InstructionCost
+@@ -2493,7 +2509,11 @@
+ }
+
+ unsigned RISCVTTIImpl::getNumberOfParts(Type *Ty) const {
+-  if (useC906V071(*ST) && c906Group(Ty))
++  // This query has no instruction context. Permit a legal group here,
++  // then check the actual users in the instruction cost hooks.
++  if (useC906V071(*ST) && c906RawGroup(Ty) &&
++      (!Ty->getScalarType()->isHalfTy() || ST->hasStdExtZfh() ||
++       (ST->hasStdExtF() && useC906Half(*C906Fn))))
+     return 1;
+   return BaseT::getNumberOfParts(Ty);
+ }
+@@ -2504,7 +2524,7 @@
+                                               TTI::TargetCostKind CostKind,
+                                               TTI::OperandValueInfo OpInfo,
+                                               const Instruction *I) const {
+-  if (c906Group(Src) && useC906V071(*ST) && !AddressSpace &&
++  if (c906Group(Src, I) && useC906V071(*ST) && !AddressSpace &&
+       Alignment.value() * 8 >= Src->getScalarSizeInBits())
+     return c906Cost(Src, CostKind, Opcode) +
+            (CostKind == TTI::TCK_RecipThroughput &&
+@@ -2929,7 +2949,19 @@
+     unsigned Opcode, Type *Ty, TTI::TargetCostKind CostKind,
+     TTI::OperandValueInfo Op1Info, TTI::OperandValueInfo Op2Info,
+     ArrayRef<const Value *> Args, const Instruction *CxtI) const {
+-  if (c906Group(Ty) && useC906V071(*ST)) {
++  unsigned Group = c906Group(Ty, CxtI);
++  // A half vector can be one legal part even when this operation needs
++  // two input extensions, scalar arithmetic and a result truncation per lane.
++  if (!Group && Ty->getScalarType()->isHalfTy() && isa<FixedVectorType>(Ty) &&
++      CostKind == TTI::TCK_RecipThroughput && useC906V071(*ST) &&
++      !ST->hasStdExtZfh() && useC906Half(*C906Fn) &&
++      is_contained({Instruction::FAdd, Instruction::FSub, Instruction::FMul,
++                    Instruction::FDiv}, Opcode)) {
++    auto Scalar = getArithmeticInstrCost(Opcode, Ty->getScalarType(), CostKind);
++    return (Scalar + 3 * TTI::TCC_Expensive) *
++           cast<FixedVectorType>(Ty)->getNumElements();
++  }
++  if (Group && useC906V071(*ST)) {
+     switch (Opcode) {
+     case Instruction::Add:
+     case Instruction::Sub:
+--- a/llvm/lib/Target/RISCV/RISCVTargetTransformInfo.h
++++ b/llvm/lib/Target/RISCV/RISCVTargetTransformInfo.h
+@@ -27,6 +27,8 @@
+
+ unsigned getC906LMUL();
+ bool fitsC906Index(unsigned Bits, unsigned Shift, bool Zero, unsigned SEW);
++bool useC906Half(const Function &F);
++bool isC906HalfBinary(const Instruction *I);
+ unsigned chooseC906LMUL(const Function &F);
+ unsigned autoC906Width(const Function &F);
+ bool c906UseShortTail(const Function &F);
+@@ -41,6 +43,7 @@
+
+   const RISCVSubtarget *ST;
+   const Function *C906Fn;
++  unsigned c906Group(Type *T, const Instruction *I = nullptr) const;
+   const RISCVTargetLowering *TLI;
+
+   const RISCVSubtarget *getST() const { return ST; }
