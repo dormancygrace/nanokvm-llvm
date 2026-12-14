@@ -1,0 +1,123 @@
+diff --git a/llvm/lib/Target/RISCV/RISCVTargetTransformInfo.cpp b/llvm/lib/Target/RISCV/RISCVTargetTransformInfo.cpp
+index 9515a9b..acd9c62 100644
+--- a/llvm/lib/Target/RISCV/RISCVTargetTransformInfo.cpp
++++ b/llvm/lib/Target/RISCV/RISCVTargetTransformInfo.cpp
+@@ -3609,6 +3609,9 @@ bool RISCVTTIImpl::getTgtMemIntrinsic(IntrinsicInst *Inst,
+ }
+ 
+ unsigned RISCVTTIImpl::getRegUsageForType(Type *Ty) const {
++  if (useC906V071(*ST) && useC906AutoLMUL() && !C906Fn->hasOptSize())
++    if (unsigned M = c906RawGroup(Ty))
++      return M;
+   if (Ty->isVectorTy()) {
+     // f16 with only zvfhmin and bf16 will be promoted to f32
+     Type *EltTy = cast<VectorType>(Ty)->getElementType();
+diff --git a/llvm/lib/Target/RISCV/RISCVTargetTransformInfo.h b/llvm/lib/Target/RISCV/RISCVTargetTransformInfo.h
+index 0ef20f4..c6271c0 100644
+--- a/llvm/lib/Target/RISCV/RISCVTargetTransformInfo.h
++++ b/llvm/lib/Target/RISCV/RISCVTargetTransformInfo.h
+@@ -29,6 +29,7 @@ unsigned getC906LMUL();
+ bool fitsC906Index(unsigned Bits, unsigned Shift, bool Zero, unsigned SEW);
+ bool useC906Half(const Function &F);
+ bool isC906HalfBinary(const Instruction *I);
++bool useC906AutoLMUL();
+ unsigned chooseC906LMUL(const Function &F);
+ unsigned autoC906Width(const Function &F);
+ bool c906UseShortTail(const Function &F);
+diff --git a/llvm/lib/Target/RISCV/RISCVXTheadVector071.h b/llvm/lib/Target/RISCV/RISCVXTheadVector071.h
+index 01164b9..7770ef6 100644
+--- a/llvm/lib/Target/RISCV/RISCVXTheadVector071.h
++++ b/llvm/lib/Target/RISCV/RISCVXTheadVector071.h
+@@ -84,6 +84,7 @@ unsigned getC906LMUL() {
+ static cl::opt<bool>
+     C906Auto("riscv-c906-auto-lmul", cl::Hidden, cl::init(false),
+              cl::desc("Estimate C906 fixed vector width from IR"));
++bool useC906AutoLMUL() { return C906Auto; }
+ unsigned chooseC906LMUL(const Function &F) {
+   if (F.hasFnAttribute("c906-clip-tail"))
+     return 2;
+@@ -95,8 +96,34 @@ unsigned chooseC906LMUL(const Function &F) {
+   unsigned Demand = 0, Chosen = 1;
+   for (const BasicBlock &B : F) {
+     unsigned Loads = 0, Stores = 0, ALU = 0, Rec = 0, Expand = 1;
+-    bool Rotate = false, FP = false;
++    bool Rotate = false, FP = false, Compact = false;
++    // Track scalar data values that would become simultaneous vector
++    // groups. Count the result before releasing last-use inputs, since
++    // widening instructions may require a disjoint destination.
++    SmallPtrSet<const Instruction *, 16> Live;
++    unsigned Peak = 0;
++    DenseMap<const Instruction *, unsigned> Uses;
++    for (const Instruction &I : B)
++      for (const Value *V : I.operands())
++        if (auto *Def = dyn_cast<Instruction>(V))
++          if (Def->getParent() == &B)
++            ++Uses[Def];
+     for (const Instruction &I : B) {
++      if (isa<LoadInst>(I) || isa<CastInst>(I) || isa<BinaryOperator>(I) ||
++          isa<SelectInst>(I)) {
++        bool Data =
++            isa<LoadInst>(I) || llvm::any_of(I.operands(), [&](const Use &U) {
++              return Live.contains(dyn_cast<Instruction>(U.get()));
++            });
++        if (Data && I.getType()->isIntOrIntVectorTy()) {
++          Live.insert(&I);
++          Peak = std::max(Peak, unsigned(Live.size()));
++        }
++      }
++      for (const Value *V : I.operands())
++        if (auto *Def = dyn_cast<Instruction>(V))
++          if (Def->getParent() == &B && !--Uses[Def])
++            Live.erase(Def);
+       if (const auto *L = dyn_cast<LoadInst>(&I)) {
+         Loads += L->isSimple();
+         FP |= L->getType()->isFloatingPointTy();
+@@ -107,6 +134,8 @@ unsigned chooseC906LMUL(const Function &F) {
+       } else if (const auto *P = dyn_cast<PHINode>(&I)) {
+         Rec += P->getType()->isIntegerTy();
+       } else if (const auto *C = dyn_cast<IntrinsicInst>(&I)) {
++        Compact |=
++            C->getIntrinsicID() == Intrinsic::experimental_vector_compress;
+         Rotate |= C->getIntrinsicID() == Intrinsic::fshl ||
+                   C->getIntrinsicID() == Intrinsic::fshr;
+       } else if (isa<SExtInst>(I) || isa<ZExtInst>(I)) {
+@@ -129,6 +158,12 @@ unsigned chooseC906LMUL(const Function &F) {
+       M = 2;
+     else if (Expand == 2 || (!Stores && Loads == 2 && Rec <= 2))
+       M = 8;
++    // Keep one whole group free for v0 and another for shuffles,
++    // widening or copies. Compression on PCIe costs 3/10/36/136 cycles.
++    while (M > 1 && (Peak + 2) * M > 32)
++      M /= 2;
++    if (Compact)
++      M = 1;
+     if (Weight > Demand || (Weight == Demand && M < Chosen)) {
+       Demand = Weight;
+       Chosen = M;
+@@ -150,6 +185,26 @@ bool c906UseShortTail(const Function &F) {
+     if (MDNode *ID = B.getTerminator()->getMetadata(LLVMContext::MD_loop))
+       if (findOptionMDForLoopID(ID, "llvm.loop.c906.last"))
+         return false;
++  // Byte and halfword streams leave up to 63 or 31 elements after m4.
++  // Give the vectorizer a smaller group for the remaining binary work.
++  // Word streams showed excessive code growth for this strategy.
++  if (chooseC906LMUL(F) >= 4) {
++    unsigned Stores = 0;
++    bool Narrow = false;
++    for (const auto &BB : F)
++      for (const auto &I : BB)
++        if (auto *S = dyn_cast<StoreInst>(&I)) {
++          ++Stores;
++          auto *Op = dyn_cast<BinaryOperator>(S->getValueOperand());
++          Narrow = S->isSimple() && Op &&
++                   (Op->getType()->isIntegerTy(8) ||
++                    Op->getType()->isIntegerTy(16)) &&
++                   isa<LoadInst>(Op->getOperand(0)) &&
++                   isa<LoadInst>(Op->getOperand(1));
++        }
++    if (Stores == 1 && Narrow)
++      return true;
++  }
+   // The scalar cleanup cost dominates for byte copies and rotates. Avoid
+   // cloning reductions whose small epilogues would legalize back to scalar.
+   for (const BasicBlock &B : F)

@@ -71,6 +71,13 @@ Widening MAC needs a destination group of at least m2. The default
 `-mllvm -riscv-c906-lmul=2` or `-mllvm -riscv-c906-auto-lmul`. The loop
 vectorizer must still pick a wide enough group.
 
+Auto LMUL estimates the peak number of locally live integer values,
+counts physical vector groups and reserves space for masks and temporary
+values. It considers a smaller epilogue group for simple byte and halfword
+binary streams. This favors long runs at a code size and short-run cost.
+An explicit LMUL cap still applies. Supply the option to the linker as
+well for ThinLTO.
+
 The grouped pass is disabled by default. Set `-mllvm -riscv-c906-group-blocks=4`
 for a vector-only control. Use `-mllvm -riscv-c906-strip-io=0` to disable
 the I/O optimizations. See [build/check](build/check) for ThinLTO linker
