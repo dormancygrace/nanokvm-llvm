@@ -215,6 +215,31 @@ done
     done
   done
 )
+# Default lookup policy, without a forced width or indexed flag.
+for level in 2 3; do
+  "$cc" "${isa[@]}" "${xt[@]}" -O"$level" -c "$d/indexed.c" -o lut.o
+  "$tool/bin/llvm-objdump" -d -M no-aliases lut.o >lut.dump
+  "$cc" "${isa[@]}" "${xt[@]}" -O"$level" -S -emit-llvm "$d/indexed.c" -o lut.ll
+  for name in zero16 byte half word; do
+    sed -n "/<$name>:/,/^$/p" lut.dump >part.dump
+    grep -Fq 'th.vlx' part.dump
+  done
+  for name in sign16 zero8 full16 high masked reverse stepin stepout indirect consumer; do
+    sed -n "/<$name>:/,/^$/p" lut.dump >part.dump
+    sed -n "/^define .*@$name(/,/^}/p" lut.ll >part.ll
+    grep -Fq 'store ' part.ll
+    test -s part.dump
+    if grep -Eq 'th\.vlx|llvm\.masked\.gather' part.dump part.ll; then exit 1; fi
+  done
+  "$ld" -static start.o indexed-ref.o lut.o -o "lut-$level"
+  "$emu" -cpu c906fdv "./lut-$level"
+done
+for mode in off size; do
+  flags=(-O3 -mllvm -riscv-c906-index-loads=false)
+  if [[ $mode == size ]]; then flags=(-Os); fi
+  "$cc" "${isa[@]}" "${xt[@]}" "${flags[@]}" -S "$d/indexed.c" -o lut-control.s
+  if grep -Fq 'th.vlx' lut-control.s; then exit 1; fi
+done
 python3 "$d/segments.py"
 "$tool/bin/llc" -mtriple=riscv64-linux-gnu -mattr=+xtheadvector,+m,+a,+f,+d,+c -mtune=thead-c906 -verify-machineinstrs -filetype=obj segments.ll -o segments.o
 "$tool/bin/llvm-objdump" -d -M no-aliases segments.o >segments.asm

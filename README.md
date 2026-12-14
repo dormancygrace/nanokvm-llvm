@@ -90,6 +90,10 @@ and kernel-managed vector context.
 
 Default tuning recognizes a loaded unsigned byte index and an argument
 or global base. These limit the lookup span to 256 entries, at most 1 KiB.
+The index and output must advance together by one element. An unsigned
+byte offset requires a destination at least 16 bits wide, so a byte-to-byte
+lookup stays generic. For ThinLTO pass the disable flag at link time too
+(`-Wl,-mllvm,-riscv-c906-index-loads=false`).
 Use `-mllvm -riscv-c906-index-loads=false` to disable the optimization or
 `true` for the wider experimental policy on known resident tables. A full
 gather from a scalar base and a loaded vector of offsets can use

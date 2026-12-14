@@ -1,5 +1,5 @@
 diff --git a/llvm/lib/Target/RISCV/RISCVTargetTransformInfo.cpp b/llvm/lib/Target/RISCV/RISCVTargetTransformInfo.cpp
-index acd9c62..f92040d 100644
+index acd9c62..3f55c62 100644
 --- a/llvm/lib/Target/RISCV/RISCVTargetTransformInfo.cpp
 +++ b/llvm/lib/Target/RISCV/RISCVTargetTransformInfo.cpp
 @@ -1338,13 +1338,13 @@ InstructionCost RISCVTTIImpl::getInterleavedMemoryOpCost(
@@ -23,12 +23,12 @@ index acd9c62..f92040d 100644
    Type *DataTy = MICA.getDataType();
    Align Alignment = MICA.getAlignment();
 -  if (IsLoad && useC906V071(*ST) && enableC906IndexedLoads()) {
-+  if (IsLoad && useC906V071(*ST) && enableC906IndexedLoads(*C906Fn)) {
++  if (IsLoad && useC906V071(*ST) && hasC906IndexedLoads()) {
      if (MICA.getID() == Intrinsic::masked_gather &&
          CostKind == TTI::TCK_RecipThroughput &&
          isLegalMaskedGather(DataTy, Alignment)) {
 diff --git a/llvm/lib/Target/RISCV/RISCVTargetTransformInfo.h b/llvm/lib/Target/RISCV/RISCVTargetTransformInfo.h
-index c6271c0..08eb56b 100644
+index c6271c0..db4f3f4 100644
 --- a/llvm/lib/Target/RISCV/RISCVTargetTransformInfo.h
 +++ b/llvm/lib/Target/RISCV/RISCVTargetTransformInfo.h
 @@ -34,7 +34,8 @@ unsigned chooseC906LMUL(const Function &F);
@@ -41,24 +41,71 @@ index c6271c0..08eb56b 100644
  bool forceC906Segments();
  
  class RISCVTTIImpl final : public BasicTTIImplBase<RISCVTTIImpl> {
-@@ -361,7 +362,7 @@ public:
+@@ -45,6 +46,14 @@ class RISCVTTIImpl final : public BasicTTIImplBase<RISCVTTIImpl> {
+ 
+   const RISCVSubtarget *ST;
+   const Function *C906Fn;
++  // Memoize the function-wide legality hint. Pricing still validates
++  // each scalar stream, and lowering checks the final vector tree.
++  mutable std::optional<bool> C906HasLookup;
++  bool hasC906IndexedLoads() const {
++    if (!C906HasLookup)
++      C906HasLookup = enableC906IndexedLoads(*C906Fn);
++    return *C906HasLookup;
++  }
+   unsigned c906Group(Type *T, const Instruction *I = nullptr) const;
+   const RISCVTargetLowering *TLI;
+ 
+@@ -361,7 +370,7 @@ public:
    }
  
    bool isLegalMaskedGather(Type *DataType, Align Alignment) const override {
 -    if (useC906V071(*ST) && enableC906IndexedLoads() &&
-+    if (useC906V071(*ST) && enableC906IndexedLoads(*C906Fn) &&
++    if (useC906V071(*ST) && hasC906IndexedLoads() &&
          isa<FixedVectorType>(DataType) &&
          DataType->getScalarType()->isIntegerTy() &&
          is_contained({8u, 16u, 32u}, DataType->getScalarSizeInBits()) &&
 diff --git a/llvm/lib/Target/RISCV/RISCVXTheadVector071.h b/llvm/lib/Target/RISCV/RISCVXTheadVector071.h
-index 7770ef6..3bc3b33 100644
+index 1c1a1f8..d6fd7d8 100644
 --- a/llvm/lib/Target/RISCV/RISCVXTheadVector071.h
 +++ b/llvm/lib/Target/RISCV/RISCVXTheadVector071.h
-@@ -68,7 +68,33 @@ bool isC906HalfBinary(const Instruction *I) {
+@@ -68,7 +68,85 @@ bool isC906HalfBinary(const Instruction *I) {
           Op->getOpcode() == Instruction::FMul ||
           Op->getOpcode() == Instruction::FDiv;
  }
 -bool enableC906IndexedLoads() { return C906Indexed; }
++// Before LV, require both streams to advance by one element in the
++// same single-block loop. A shuffle, interleave or predicate would break
++// the direct vector load -> operation -> store pattern after LV.
++static bool c906ForwardStream(const LoadInst &L, const StoreInst &S) {
++  const auto *BB = L.getParent();
++  if (!L.isSimple() || !S.isSimple() || S.getParent() != BB ||
++      L.getPointerAddressSpace() || S.getPointerAddressSpace())
++    return false;
++  const auto &DL = L.getModule()->getDataLayout();
++  auto index = [&](const Value *Ptr, Type *T) -> const PHINode * {
++    auto *G = dyn_cast<GetElementPtrInst>(Ptr);
++    if (!G || G->getNumIndices() != 1 ||
++        DL.getTypeAllocSize(G->getSourceElementType()) != DL.getTypeAllocSize(T))
++      return nullptr;
++    auto *Base = dyn_cast<Instruction>(G->getPointerOperand());
++    if (Base && Base->getParent() == BB)
++      return nullptr;
++    return dyn_cast<PHINode>(G->getOperand(1));
++  };
++  auto *IV = index(L.getPointerOperand(), L.getType());
++  if (!IV || IV->getParent() != BB || IV->getNumIncomingValues() != 2 ||
++      IV != index(S.getPointerOperand(), S.getValueOperand()->getType()))
++    return false;
++  int Back = IV->getBasicBlockIndex(BB);
++  if (Back < 0)
++    return false;
++  auto *Inc = dyn_cast<BinaryOperator>(IV->getIncomingValue(Back));
++  return Inc && Inc->getOpcode() == Instruction::Add &&
++         Inc->getOperand(0) == IV &&
++         PatternMatch::match(Inc->getOperand(1), PatternMatch::m_One());
++}
++
 +// Only an unsigned byte index into a fixed base proves a footprint of
 +// at most 256 entries (1 KiB for words). Keep this proof local to the
 +// particular lookup, even when another lookup in the function qualifies.
@@ -69,8 +116,28 @@ index 7770ef6..3bc3b33 100644
 +      !isa<Argument, GlobalVariable>(G.getPointerOperand()))
 +    return false;
 +  auto *Z = dyn_cast<ZExtInst>(G.getOperand(1));
-+  return Z && Z->getSrcTy()->getScalarType()->isIntegerTy(8) &&
-+         isa<LoadInst>(Z->getOperand(0));
++  auto *Idx = Z ? dyn_cast<LoadInst>(Z->getOperand(0)) : nullptr;
++  if (!Idx || !Idx->getType()->getScalarType()->isIntegerTy(8))
++    return false;
++  // The vector tree checks the full mask and the direct store itself.
++  if (Idx->getType()->isVectorTy())
++    return true;
++  auto *Table = G.hasOneUse() ? dyn_cast<LoadInst>(*G.user_begin()) : nullptr;
++  if (!Table || !Table->isSimple() || !Table->hasOneUse() ||
++      !Idx->hasOneUse() || !Z->hasOneUse() ||
++      Table->getParent() != Idx->getParent() ||
++      !Table->getType()->isIntegerTy())
++    return false;
++  const Value *V = Table;
++  if (auto *Ext = dyn_cast<ZExtInst>(*Table->user_begin())) {
++    if (!Ext->hasOneUse())
++      return false;
++    V = Ext;
++  }
++  auto *Out = dyn_cast<StoreInst>(*V->user_begin());
++  return Out && Out->getValueOperand() == V &&
++         V->getType()->getIntegerBitWidth() >= 16 &&
++         c906ForwardStream(*Idx, *Out);
 +}
 +bool enableC906IndexedLoads(const Function &F) {
 +  if (C906Indexed.getNumOccurrences())
@@ -89,7 +156,7 @@ index 7770ef6..3bc3b33 100644
  bool fitsC906Index(unsigned Bits, unsigned Shift, bool Zero, unsigned SEW) {
    return is_contained({8u, 16u, 32u, 64u}, Bits) && Bits <= SEW &&
           (SEW == 64 || Bits + Shift + unsigned(Zero) <= SEW);
-@@ -919,14 +945,24 @@ private:
+@@ -937,14 +1015,24 @@ private:
    // Indexed memory uses signed byte offsets at the active SEW on SG2002.
    // Never truncate an unconstrained unsigned index or speculate masked lanes.
    unsigned indexed(IntrinsicInst *I) {
@@ -116,7 +183,7 @@ index 7770ef6..3bc3b33 100644
          I->getModule()->getDataLayout().getTypeAllocSize(
              G->getSourceElementType()) != TypeSize::getFixed(E / 8) ||
          !is_contained({8u, 16u, 32u}, E) || E > SEW ||
-@@ -2193,7 +2229,7 @@ struct C906GatherPass final : FunctionPass {
+@@ -2211,7 +2299,7 @@ struct C906GatherPass final : FunctionPass {
    StringRef getPassName() const override { return "C906 indexed loads"; }
    bool runOnFunction(Function &F) override {
      const auto &ST = *TM.getSubtargetImpl(F);
