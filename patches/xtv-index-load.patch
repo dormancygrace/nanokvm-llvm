@@ -1,0 +1,339 @@
+--- a/llvm/include/llvm/IR/IntrinsicsXTV.td
++++ b/llvm/include/llvm/IR/IntrinsicsXTV.td
+@@ -119,6 +119,10 @@
+   def int_xtheadvector_#op : Intrinsic<[llvm_anyvector_ty],
+       [llvm_anyvector_ty, LLVMMatchType<0>, llvm_i64_ty],
+       [IntrHasSideEffects, ImmArg<ArgIndex<2>>]>;
++foreach op = ["vlxbu_v", "vlxhu_v", "vlxwu_v"] in
++  def int_xtheadvector_#op : Intrinsic<[llvm_anyvector_ty],
++      [llvm_ptr_ty, LLVMMatchType<0>, llvm_i64_ty],
++      [IntrHasSideEffects, ImmArg<ArgIndex<2>>, IntrArgMemOnly, IntrReadMem]>;
+ def int_xtheadvector_vslidedown_vx : Intrinsic<[llvm_anyvector_ty],
+     [LLVMMatchType<0>, llvm_i64_ty, llvm_i64_ty],
+     [IntrHasSideEffects, ImmArg<ArgIndex<2>>]>;
+--- a/llvm/lib/Target/RISCV/RISCVISelDAGToDAG.cpp
++++ b/llvm/lib/Target/RISCV/RISCVISelDAGToDAG.cpp
+@@ -1161,6 +1161,9 @@
+ #undef XTV_LMUL
+       if (!Pseudo)
+         report_fatal_error("invalid e8 FP operation");
++      if ((ID == Intrinsic::xtheadvector_vlxhu_v && Type < 4) ||
++          (ID == Intrinsic::xtheadvector_vlxwu_v && Type < 8))
++        report_fatal_error("invalid XTheadVector indexed load width");
+       bool WideMAC = Kind == 'F' || Kind == 'T';
+       bool Wide = WideMAC || Kind == 'W';
+       bool Narrow = Kind == 'N' || Kind == 'n' || Kind == 'r';
+--- a/llvm/lib/Target/RISCV/RISCVSchedC906.td
++++ b/llvm/lib/Target/RISCV/RISCVSchedC906.td
+@@ -133,6 +133,12 @@
+   foreach op = ["WriteVIWMulAddV", "WriteVIWMulAddX"] in
+     def : C906Pipe<!cast<SchedWrite>(op#"_M"#m), !if(!eq(m,1),5,!mul(4,m)),
+                    C906VM, !mul(4,m)>;
++// Hot indexed loads on SG2002. MC and generic pseudos use e32.
++def : InstRW<[WriteVLDUX32_M1], (instrs TH_VLXBU_V, TH_VLXHU_V, TH_VLXWU_V)>;
++foreach m = [1, 2, 4, 8] in {
++  defvar cycles = !add(!mul(5,m),1);
++  def : C906Pipe<!cast<SchedWrite>("WriteVLDUX32_M"#m), cycles, C906Mem, cycles>;
++}
+ def : InstRW<[WriteVRGatherVV_M1_E32], (instrs
+     TH_VRGATHER_VV)>;
+ def : InstRW<[WriteVLD1R], (instrs TH_VLB_V, TH_VLBU_V, TH_VLH_V, TH_VLHU_V,
+--- a/llvm/lib/Target/RISCV/RISCVTargetMachine.cpp
++++ b/llvm/lib/Target/RISCV/RISCVTargetMachine.cpp
+@@ -496,6 +496,8 @@
+     addPass(createRISCVCodeGenPrepareLegacyPass());
+   }
+
++  if (getOptLevel() != CodeGenOptLevel::None)
++    addPass(new C906GatherPass(getRISCVTargetMachine()));
+   TargetPassConfig::addIRPasses();
+
+   if (getOptLevel() == CodeGenOptLevel::Aggressive && EnableSelectOpt)
+--- a/llvm/lib/Target/RISCV/RISCVTargetTransformInfo.cpp
++++ b/llvm/lib/Target/RISCV/RISCVTargetTransformInfo.cpp
+@@ -1284,6 +1284,48 @@
+   return MemCost + ShuffleCost;
+ }
+
++// Only price a gather as VLX when the scalar loop has the direct
++// lookup (optionally zero extended) -> store shape handled by lowerGather.
++// Unknown contexts, including SLP address bundles, keep the generic cost.
++static unsigned c906LookupGroup(const MemIntrinsicCostAttributes &MICA) {
++  auto *L = dyn_cast_or_null<LoadInst>(MICA.getInst());
++  auto *VT = dyn_cast<FixedVectorType>(MICA.getDataType());
++  if (!L || !VT || MICA.getVariableMask() || !L->isSimple() ||
++      L->getType() != VT->getElementType() || !L->hasOneUse())
++    return 0;
++  unsigned Bytes = L->getType()->getIntegerBitWidth() / 8;
++  auto *G = dyn_cast<GetElementPtrInst>(L->getPointerOperand());
++  if (!G || G->getNumIndices() != 1 || G->getPointerAddressSpace() ||
++      L->getModule()->getDataLayout().getTypeAllocSize(
++          G->getSourceElementType()) != TypeSize::getFixed(Bytes))
++    return 0;
++  const Value *Index = G->getOperand(1);
++  bool Zero = isa<ZExtInst>(Index);
++  if (Zero || isa<SExtInst>(Index))
++    Index = cast<CastInst>(Index)->getOperand(0);
++  auto *Idx = dyn_cast<LoadInst>(Index);
++  if (!Idx || !Idx->isSimple() || Idx->getPointerAddressSpace() ||
++      Idx->getParent() != L->getParent())
++    return 0;
++  const Value *V = L;
++  if (auto *Z = dyn_cast<ZExtInst>(*L->user_begin())) {
++    if (!Z->hasOneUse())
++      return 0;
++    V = Z;
++  }
++  auto *S = dyn_cast<StoreInst>(*V->user_begin());
++  unsigned SEW = V->getType()->getIntegerBitWidth();
++  unsigned Bits = Idx->getType()->getIntegerBitWidth();
++  unsigned Shift = Log2_32(Bytes);
++  if (!is_contained({8u, 16u, 32u, 64u}, SEW) ||
++      !S || !S->isSimple() || S->getValueOperand() != V ||
++      S->getPointerAddressSpace() || S->getParent() != L->getParent() ||
++      S->getAlign().value() * 8 < SEW || Idx->getAlign().value() * 8 < Bits ||
++      !fitsC906Index(Bits, Shift, Zero, SEW))
++    return 0;
++  return c906Group(FixedVectorType::get(V->getType(), VT->getNumElements()));
++}
++
+ InstructionCost
+ RISCVTTIImpl::getGatherScatterOpCost(const MemIntrinsicCostAttributes &MICA,
+                                      TTI::TargetCostKind CostKind) const {
+@@ -1293,6 +1335,17 @@
+   unsigned Opcode = IsLoad ? Instruction::Load : Instruction::Store;
+   Type *DataTy = MICA.getDataType();
+   Align Alignment = MICA.getAlignment();
++  if (IsLoad && useC906V071(*ST) && enableC906IndexedLoads()) {
++    if (MICA.getID() == Intrinsic::masked_gather &&
++        CostKind == TTI::TCK_RecipThroughput &&
++        isLegalMaskedGather(DataTy, Alignment)) {
++      if (unsigned M = c906LookupGroup(MICA)) {
++        unsigned Lanes = cast<FixedVectorType>(DataTy)->getNumElements();
++        return Lanes == 4 * M ? 5 * M + 1 : Lanes + 2;
++      }
++    }
++    return BaseT::getMemIntrinsicInstrCost(MICA, CostKind);
++  }
+   if (CostKind != TTI::TCK_RecipThroughput)
+     return BaseT::getMemIntrinsicInstrCost(MICA, CostKind);
+
+--- a/llvm/lib/Target/RISCV/RISCVTargetTransformInfo.h
++++ b/llvm/lib/Target/RISCV/RISCVTargetTransformInfo.h
+@@ -26,10 +26,12 @@
+ namespace llvm {
+
+ unsigned getC906LMUL();
++bool fitsC906Index(unsigned Bits, unsigned Shift, bool Zero, unsigned SEW);
+ unsigned chooseC906LMUL(const Function &F);
+ unsigned autoC906Width(const Function &F);
+ bool c906UseShortTail(const Function &F);
+ bool useC906V071(const RISCVSubtarget &ST);
++bool enableC906IndexedLoads();
+
+ class RISCVTTIImpl final : public BasicTTIImplBase<RISCVTTIImpl> {
+   using BaseT = BasicTTIImplBase<RISCVTTIImpl>;
+@@ -353,6 +355,12 @@
+   }
+
+   bool isLegalMaskedGather(Type *DataType, Align Alignment) const override {
++    if (useC906V071(*ST) && enableC906IndexedLoads() &&
++        isa<FixedVectorType>(DataType) &&
++        DataType->getScalarType()->isIntegerTy() &&
++        is_contained({8u, 16u, 32u}, DataType->getScalarSizeInBits()) &&
++        Alignment.value() * 8 >= DataType->getScalarSizeInBits())
++      return true;
+     return isLegalMaskedGatherScatter(DataType, Alignment);
+   }
+   bool isLegalMaskedScatter(Type *DataType, Align Alignment) const override {
+--- a/llvm/lib/Target/RISCV/RISCVXTV.def
++++ b/llvm/lib/Target/RISCV/RISCVXTV.def
+@@ -138,3 +138,6 @@
+ XTV(VNSRL_VX, vnsrl_vx, n)
+ XTV(VNSRA_VV, vnsra_vv, r)
+ XTV(VNSRL_VV, vnsrl_vv, r)
++XTV(VLXBU_V, vlxbu_v, g)
++XTV(VLXHU_V, vlxhu_v, g)
++XTV(VLXWU_V, vlxwu_v, g)
+--- a/llvm/lib/Target/RISCV/RISCVXTVPseudos.td
++++ b/llvm/lib/Target/RISCV/RISCVXTVPseudos.td
+@@ -1411,3 +1411,14 @@
+         Sched<[!cast<SchedWrite>("WriteVNShiftV_M"#g)]>;
+   }
+ }
++
++// RVV 0.7.1 index groups must be disjoint from the loaded data.
++let hasSideEffects = 1, mayLoad = 1, mayStore = 0,
++    Constraints = "@earlyclobber $dst" in
++foreach m = [1, 2, 4, 8] in {
++  defvar RC = !cast<RegisterClass>(!if(!eq(m, 1), "VRNoV0", "VRM"#m#"NoV0"));
++  foreach op = ["VLXBU", "VLXHU", "VLXWU"] in
++    def PseudoXTV_#op#_V_M#m : Pseudo<(outs RC:$dst),
++        (ins GPR:$base, RC:$indices, uimm5:$vtype), []>,
++        Sched<[!cast<SchedWrite>("WriteVLDUX32_M"#m)]>;
++}
+--- a/llvm/lib/Target/RISCV/RISCVXTheadVector071.h
++++ b/llvm/lib/Target/RISCV/RISCVXTheadVector071.h
+@@ -30,6 +30,14 @@
+
+ static cl::opt<bool> C906Rotate("riscv-c906-rotate", cl::Hidden, cl::init(false), cl::desc("Lower integer rotates to XTheadVector shifts"));
+ static cl::opt<bool> C906Carry("riscv-c906-vector-carry", cl::Hidden, cl::init(false), cl::desc("Keep integer reductions in XTheadVector registers"));
++static cl::opt<bool> C906Indexed(
++    "riscv-c906-index-loads", cl::Hidden, cl::init(false),
++    cl::desc("Select indexed loads for cache-resident C906 tables"));
++bool enableC906IndexedLoads() { return C906Indexed; }
++bool fitsC906Index(unsigned Bits, unsigned Shift, bool Zero, unsigned SEW) {
++  return is_contained({8u, 16u, 32u, 64u}, Bits) && Bits <= SEW &&
++         (SEW == 64 || Bits + Shift + unsigned(Zero) <= SEW);
++}
+ static cl::opt<unsigned> C906LMUL(
+     "riscv-c906-lmul", cl::Hidden, cl::init(1),
+     cl::desc("Maximum C906 vector group for loop vectorization (1,2,4,8)"));
+@@ -378,13 +386,15 @@
+   // Move loads only within the same block. Do not cross stores, fences,
+   // potentially throwing calls, volatile operations or lifetime boundaries.
+ public:
+-  bool canSink(LoadInst *LI) const {
++  bool canSink(LoadInst *LI, IntrinsicInst *Gather = nullptr) const {
+     if (!LI->isSimple() || LI->getPointerAddressSpace() ||
+         LI->getAlign().value() * 8 < LI->getType()->getScalarSizeInBits() ||
+         LI->getParent() != Store.getParent() || !LI->comesBefore(&Store))
+       return false;
+     unsigned Scan = 0;
+     for (auto *I = LI->getNextNode(); I != &Store; I = I->getNextNode()) {
++      if (I == Gather)
++        continue;
+       if (++Scan > 96 || I->mayHaveSideEffects() || I->isAtomic() ||
+           isa<FenceInst>(I))
+         return false;
+@@ -425,8 +435,9 @@
+   unsigned memWidth(unsigned E) const {
+     return E == SEW ? 7 : E == 8 ? 0 : E == 16 ? 5 : 6;
+   }
+-  unsigned load(LoadInst *LI, bool Signed = false) {
+-    if (!LI || !canSink(LI))
++  unsigned load(LoadInst *LI, bool Signed = false,
++                IntrinsicInst *Gather = nullptr) {
++    if (!LI || !canSink(LI, Gather))
+       return 0;
+     unsigned E = LI->getType()->getScalarSizeInBits();
+     if (!is_contained({8u, 16u, 32u, 64u}, E) || E > SEW)
+@@ -764,9 +775,61 @@
+     record(Op, D, Wide, Amount);
+     return D;
+   }
++  // Indexed memory uses signed byte offsets at the active SEW on SG2002.
++  // Never truncate an unconstrained unsigned index or speculate masked lanes.
++  unsigned indexed(IntrinsicInst *I) {
++    if (!C906Indexed || !I || I->getIntrinsicID() != Intrinsic::masked_gather ||
++        I->getParent() != Store.getParent() || !I->comesBefore(&Store) ||
++        !I->hasOneUse() || !PatternMatch::match(I->getArgOperand(1), PatternMatch::m_AllOnes()))
++      return 0;
++    unsigned E = I->getType()->getScalarSizeInBits();
++    auto *G = dyn_cast<GetElementPtrInst>(I->getArgOperand(0));
++    if (!G || G->getNumIndices() != 1 || G->getPointerAddressSpace() ||
++        !G->getPointerOperand()->getType()->isPointerTy() ||
++        I->getModule()->getDataLayout().getTypeAllocSize(
++            G->getSourceElementType()) != TypeSize::getFixed(E / 8) ||
++        !is_contained({8u, 16u, 32u}, E) || E > SEW ||
++        I->getParamAlign(0).valueOrOne().value() * 8 < E)
++      return 0;
++    for (Instruction *P = I->getNextNode(); P != &Store; P = P->getNextNode())
++      if (P->mayHaveSideEffects() || P->isAtomic() || isa<FenceInst>(P) ||
++          isa<CallBase>(P))
++        return 0;
++    Value *Index = G->getOperand(1);
++    auto *Ext = dyn_cast<CastInst>(Index);
++    bool Zero = isa<ZExtInst>(Index);
++    if (Zero || isa<SExtInst>(Index))
++      Index = Ext->getOperand(0);
++    unsigned Shift = Log2_32(E / 8);
++    unsigned Bits = Index->getType()->getScalarSizeInBits();
++    if (!isa<FixedVectorType>(Index->getType()) ||
++        !fitsC906Index(Bits, Shift, Zero, SEW))
++      return 0;
++    unsigned Base = input(G->getPointerOperand());
++    unsigned Off = load(dyn_cast<LoadInst>(Index), !Zero, I);
++    if (!Base || !Off)
++      return 0;
++    if (Shift) {
++      unsigned D = alloc();
++      record(Intrinsic::xtheadvector_vsll_vi, D, Off, Shift);
++      Off = D;
++    }
++    unsigned D = alloc();
++    record(E == 8 ? Intrinsic::xtheadvector_vlxbu_v
++                  : E == 16 ? Intrinsic::xtheadvector_vlxhu_v
++                            : Intrinsic::xtheadvector_vlxwu_v,
++           D, Base, Off);
++    return D;
++  }
+   unsigned build(Value *V) {
+     if (auto *LI = dyn_cast<LoadInst>(V))
+       return load(LI);
++    if (auto *II = dyn_cast<IntrinsicInst>(V))
++      if (II->getIntrinsicID() == Intrinsic::masked_gather)
++        return indexed(II);
++    if (auto *Z = dyn_cast<ZExtInst>(V))
++      if (auto *II = dyn_cast<IntrinsicInst>(Z->getOperand(0)))
++        return indexed(II);
+     if (Value *Scalar = getSplatValue(V)) {
+       if (isa<UndefValue>(Scalar) ||
+           Scalar->getType() != V->getType()->getScalarType())
+@@ -1090,6 +1153,9 @@
+         Types.push_back(ScalableVectorType::get(B.getInt8Ty(), O.M * 16));
+       SmallVector<Value *> Args;
+       switch (Shape) {
++      case 'g':
++        Args.append({Inputs[O.A - 1], Values[O.B]});
++        break;
+       case 'L':
+         Args.push_back(Inputs[O.A - 1]);
+         break;
+@@ -1286,6 +1352,15 @@
+       return true;
+     }
+     return false;
++  }
++  bool lowerGather(StoreInst &S) {
++    Value *V = S.getValueOperand();
++    if (auto *Z = dyn_cast<ZExtInst>(V))
++      V = Z->getOperand(0);
++    auto *G = dyn_cast<IntrinsicInst>(V);
++    if (!G || G->getIntrinsicID() != Intrinsic::masked_gather)
++      return false;
++    return lower(S);
+   }
+   bool lower(StoreInst &S) {
+     Value *Old = S.getValueOperand(), *Root = Old;
+@@ -1832,6 +1907,30 @@
+ #include "RISCVXTVLast.h"
+ } // namespace
+
++// Run before LLVM scalarizes masked operations. All unsupported shapes
++// (notably dynamic masks) continue through that normal scalarizer.
++struct C906GatherPass final : FunctionPass {
++  static char ID;
++  RISCVTargetMachine &TM;
++  explicit C906GatherPass(RISCVTargetMachine &TM) : FunctionPass(ID), TM(TM) {}
++  StringRef getPassName() const override { return "C906 indexed loads"; }
++  bool runOnFunction(Function &F) override {
++    const auto &ST = *TM.getSubtargetImpl(F);
++    if (!C906Indexed || skipFunction(F) || !useC906V071(ST) ||
++        F.hasFnAttribute(Attribute::NoImplicitFloat) ||
++        F.hasFnAttribute(Attribute::StrictFP))
++      return false;
++    bool Changed = false;
++    for (auto &BB : F)
++      for (auto &I : make_early_inc_range(BB))
++        if (auto *S = dyn_cast<StoreInst>(&I))
++          if (isa<FixedVectorType>(S->getValueOperand()->getType()))
++            Changed |= C906Tree(*S, ST).lowerGather(*S);
++    return Changed;
++  }
++};
++char C906GatherPass::ID = 0;
++
+ struct C906V071Pass final : FunctionPass {
+   static char ID;
+   RISCVTargetMachine &TM;
