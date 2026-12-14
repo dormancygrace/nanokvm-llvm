@@ -98,3 +98,24 @@ echo "inline th.v* assembly PASS"
 bash "$d/native" "$tool" "$emu" "$work"
 bash "$d/groups" "$tool" "$emu" "$work/groups-test"
 bash "$d/masks" "$tool" "$emu" "$work"
+cd "$work"
+riscv64-linux-gnu-gcc -march=rv64gc -mabi=lp64d -O2 -ffreestanding -DORACLE \
+  -c "$d/zero-bytes.c" -o zero-ref.o
+for level in 2 3; do
+  for march in rv64gc rv64gc_xtheadbb; do
+    "$cc" "${isa[@]}" -march=$march -O$level -mllvm -verify-machineinstrs \
+      -c "$d/zero-bytes.c" -o zero.o
+    "$tool/bin/llvm-objdump" -d zero.o >zero.dump
+    if [[ $march == rv64gc ]]; then
+      if grep -Fq th.tstnbz zero.dump; then exit 1; fi
+    else
+      for name in any_zero no_zero exact per_byte find_zero; do
+        sed -n "/<$name>:/,/^$/p" zero.dump | grep -Fq th.tstnbz
+      done
+      if sed -n '/<find_zero>:/,/^$/p' zero.dump | grep -wq not; then exit 1; fi
+    fi
+    "$ld" -static start.o zero-ref.o zero.o -o "zero-$march-$level"
+    "$emu" -cpu c906fdv "./zero-$march-$level"
+    echo "Zero-byte tests $march O$level PASS"
+  done
+done

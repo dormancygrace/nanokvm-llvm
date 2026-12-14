@@ -1,0 +1,185 @@
+--- a/llvm/lib/Target/RISCV/RISCVCodeGenPrepare.cpp
++++ b/llvm/lib/Target/RISCV/RISCVCodeGenPrepare.cpp
+@@ -23,6 +23,7 @@
+ #include "llvm/IR/InstVisitor.h"
+ #include "llvm/IR/IntrinsicInst.h"
+ #include "llvm/IR/Intrinsics.h"
++#include "llvm/IR/IntrinsicsRISCV.h"
+ #include "llvm/IR/PatternMatch.h"
+ #include "llvm/InitializePasses.h"
+ #include "llvm/Pass.h"
+@@ -46,6 +47,9 @@
+       : F(F), DL(&F.getDataLayout()), DT(DT), ST(ST) {}
+   bool run();
+   bool visitInstruction(Instruction &I) { return false; }
++  bool visitICmpInst(ICmpInst &I);
++  bool visitMul(BinaryOperator &I);
++  bool visitOr(BinaryOperator &I);
+   bool visitAnd(BinaryOperator &BO);
+   bool visitIntrinsicInst(IntrinsicInst &I);
+   bool expandVPStrideLoad(IntrinsicInst &I);
+@@ -72,6 +76,109 @@
+   }
+ };
+ } // namespace
++
++// T-Head returns 0xff for zero bytes, the complement of orc.b.
++static Value *zeroBytes(IRBuilder<> &B, Value *X) {
++  return B.CreateNot(
++      B.CreateIntrinsic(Intrinsic::riscv_orc_b, {X->getType()}, {X}));
++}
++
++static constexpr uint64_t ByteOnes = 0x0101010101010101ULL;
++static constexpr uint64_t ByteHigh = ByteOnes << 7;
++
++bool RISCVCodeGenPrepare::visitICmpInst(ICmpInst &I) {
++  using namespace PatternMatch;
++  if (!ST->hasVendorXTHeadBb() || !ST->is64Bit() || !I.isEquality() ||
++      !I.getOperand(0)->getType()->isIntegerTy(64))
++    return false;
++
++  // InstCombine canonicalizes ((X - Ones) & ~X & High) != 0 to
++  // ((X | (Ones - 1 - X)) & High) != High. A borrow may flag an
++  // adjacent 0x01, so only replace the boolean test, never its mask.
++  Value *X;
++  if (!match(I.getOperand(1), m_SpecificInt(ByteHigh)) ||
++      !match(I.getOperand(0),
++             m_And(m_c_Or(m_Sub(m_SpecificInt(ByteOnes - 1), m_Value(X)),
++                          m_Deferred(X)),
++                   m_SpecificInt(ByteHigh))))
++    return false;
++  IRBuilder<> B(&I);
++  I.replaceAllUsesWith(
++      B.CreateICmp(I.getPredicate(), zeroBytes(B, X), B.getInt64(0)));
++  RecursivelyDeleteTriviallyDeadInstructions(&I);
++  return true;
++}
++
++bool RISCVCodeGenPrepare::visitMul(BinaryOperator &I) {
++  using namespace PatternMatch;
++  if (!ST->hasVendorXTHeadBb() || !ST->is64Bit() ||
++      !I.getType()->isIntegerTy(64))
++    return false;
++  // In contrast to subtraction, low seven bits plus 0x7f never carry
++  // between bytes. Replicating the inverted high bit gives an exact mask.
++  constexpr uint64_t Low = ~ByteHigh;
++  Value *V, *X;
++  if (!match(&I, m_Mul(m_Xor(m_And(m_LShr(m_Value(V), m_SpecificInt(7)),
++                                   m_SpecificInt(ByteOnes)),
++                             m_SpecificInt(ByteOnes)),
++                       m_SpecificInt(255))) ||
++      !match(V, m_c_Or(m_Add(m_And(m_Value(X), m_SpecificInt(Low)),
++                             m_SpecificInt(Low)),
++                       m_Deferred(X))))
++    return false;
++  IRBuilder<> B(&I);
++  I.replaceAllUsesWith(zeroBytes(B, X));
++  RecursivelyDeleteTriviallyDeadInstructions(&I);
++  return true;
++}
++
++// Match the OR tree from an unrolled byte-by-byte equality test. Require
++// exactly eight disjoint, complete bytes, all from the same SSA value.
++bool RISCVCodeGenPrepare::visitOr(BinaryOperator &I) {
++  using namespace PatternMatch;
++  if (!ST->hasVendorXTHeadBb() || !ST->is64Bit() ||
++      !I.getType()->isIntegerTy(64))
++    return false;
++  SmallVector<Value *, 8> Work{&I};
++  uint64_t Covered = 0;
++  Value *Word = nullptr;
++  unsigned Splits = 0;
++  while (!Work.empty()) {
++    Value *V = Work.pop_back_val(), *A, *B;
++    if (match(V, m_Or(m_Value(A), m_Value(B)))) {
++      if (++Splits > 7)
++        return false;
++      Work.push_back(A);
++      Work.push_back(B);
++      continue;
++    }
++    ConstantInt *Bits;
++    if (!match(V, m_Select(m_Value(A), m_ConstantInt(Bits), m_Zero())))
++      return false;
++    uint64_t Mask = Bits->getZExtValue();
++    if (!Mask || (Mask & Covered) || llvm::countr_zero(Mask) % 8 ||
++        Mask != (255ULL << llvm::countr_zero(Mask)))
++      return false;
++    CmpPredicate Pred;
++    if (!match(A, m_ICmp(Pred, m_Value(B), m_SpecificInt(1ULL << 56))) ||
++        Pred != ICmpInst::ICMP_ULT || Mask != (255ULL << 56)) {
++      if (!match(A, m_ICmp(Pred, m_And(m_Value(B), m_SpecificInt(Mask)),
++                           m_Zero())) ||
++          Pred != ICmpInst::ICMP_EQ)
++        return false;
++    }
++    if (B->getType() != I.getType() || (Word && Word != B))
++      return false;
++    Word = B;
++    Covered |= Mask;
++  }
++  if (Covered != UINT64_MAX)
++    return false;
++  IRBuilder<> B(&I);
++  I.replaceAllUsesWith(zeroBytes(B, Word));
++  RecursivelyDeleteTriviallyDeadInstructions(&I);
++  return true;
++}
+
+ // Try to optimize (i64 (and (zext/sext (i32 X), C1))) if C1 has bit 31 set,
+ // but bits 63:32 are zero. If we know that bit 31 of X is 0, we can fill
+--- a/llvm/lib/Target/RISCV/RISCVISelLowering.cpp
++++ b/llvm/lib/Target/RISCV/RISCVISelLowering.cpp
+@@ -12038,7 +12038,16 @@
+   case Intrinsic::riscv_sm3p1: {
+     unsigned Opc;
+     switch (IntNo) {
+-    case Intrinsic::riscv_orc_b:      Opc = RISCVISD::ORC_B;      break;
++    case Intrinsic::riscv_orc_b:
++      if (Subtarget.hasVendorXTHeadBb() && !Subtarget.hasStdExtZbb()) {
++        // Expose the inversion before DAG combines so byte-zero tests
++        // become a direct branch or comparison against zero.
++        SDValue Z = DAG.getNode(RISCVISD::TH_TSTNBZ, DL, XLenVT,
++                                Op.getOperand(1));
++        return DAG.getNOT(DL, Z, XLenVT);
++      }
++      Opc = RISCVISD::ORC_B;
++      break;
+     case Intrinsic::riscv_brev8:      Opc = RISCVISD::BREV8;      break;
+     case Intrinsic::riscv_sha256sig0: Opc = RISCVISD::SHA256SIG0; break;
+     case Intrinsic::riscv_sha256sig1: Opc = RISCVISD::SHA256SIG1; break;
+@@ -20632,6 +20641,15 @@
+     translateSetCCForBranch(DL, LHS, RHS, CCVal, DAG, Subtarget);
+
+     CC = DAG.getCondCode(CCVal);
++    return true;
++  }
++
++  // Compare the byte-zero mask directly when orc.b is ~th.tstnbz.
++  if (isAllOnesConstant(RHS) && LHS.getOpcode() == ISD::XOR &&
++      isAllOnesConstant(LHS.getOperand(1)) &&
++      LHS.getOperand(0).getOpcode() == RISCVISD::TH_TSTNBZ) {
++    LHS = LHS.getOperand(0);
++    RHS = DAG.getConstant(0, DL, LHS.getValueType());
+     return true;
+   }
+
+--- a/llvm/lib/Target/RISCV/RISCVInstrInfoXTHead.td
++++ b/llvm/lib/Target/RISCV/RISCVInstrInfoXTHead.td
+@@ -22,6 +22,8 @@
+                                          SDTCisSameAs<1, 3>,
+                                          SDTCisPtrTy<2>,
+                                          SDTCisVT<3, XLenVT>]>;
++
++def th_tstnbz : RVSDNode<"TH_TSTNBZ", SDTIntUnaryOp>;
+
+ def th_lwud : RVSDNode<"TH_LWUD", SDT_LoadPair,
+                        [SDNPHasChain, SDNPMayLoad, SDNPMemOperand]>;
+@@ -585,6 +587,7 @@
+ def : Pat<(sext_inreg (XLenVT GPR:$rs1), i16), (TH_EXT GPR:$rs1, 15, 0)>;
+ def : Pat<(sext_inreg (XLenVT GPR:$rs1), i8), (TH_EXT GPR:$rs1, 7, 0)>;
+ def : Pat<(sext_inreg (XLenVT GPR:$rs1), i1), (TH_EXT GPR:$rs1, 0, 0)>;
++def : PatGpr<th_tstnbz, TH_TSTNBZ>;
+ def : PatGpr<ctlz, TH_FF1>;
+ def : Pat<(XLenVT (ctlz (xor (XLenVT GPR:$rs1), -1))), (TH_FF0 GPR:$rs1)>;
+ def : PatGpr<bswap, TH_REV>;
