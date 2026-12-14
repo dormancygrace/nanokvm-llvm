@@ -201,3 +201,15 @@ done
 )
 "$cc" "${isa[@]}" "${xt[@]}" -O3 -mllvm -force-vector-width=4 -S "$d/fp-reduce.c" -o strict.s
 if grep -Eq 'th.vfred(m(in|ax))' strict.s; then exit 1; fi
+python3 "$d/compress.py"
+"$tool/bin/llc" -mtriple=riscv64-linux-gnu -mattr=+xtheadvector,+m,+a,+f,+d,+c -mtune=thead-c906 -verify-machineinstrs -filetype=obj compress.ll -o compress.o
+"$tool/bin/llvm-objdump" -d -M no-aliases compress.o >compress.asm
+test "$(grep -Fc 'th.vcompress.vm' compress.asm)" = 16
+riscv64-linux-gnu-gcc -march=rv64gc -O2 -ffreestanding -c compress.c -o cpref.o
+"$ld" -static start.o cpref.o compress.o -o compress
+"$emu" -cpu c906fdv ./compress
+echo "16 compress configurations x 17 mask patterns PASS"
+# A defined passthrough cannot be ignored by the native form.
+sed -n '1,/^}/p' compress.ll | sed 's/ poison)/ zeroinitializer)/' >defined.ll
+"$tool/bin/llc" -mtriple=riscv64-linux-gnu -mattr=+xtheadvector,+m,+a,+f,+d,+c -mtune=thead-c906 -verify-machineinstrs defined.ll -o defined.s
+if grep -Fq 'th.vcompress.vm' defined.s; then exit 1; fi
