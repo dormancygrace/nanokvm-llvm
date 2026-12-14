@@ -91,25 +91,35 @@ long last(const unsigned *a, unsigned long n) {
 }
 ```
 
-At `-O2` and `-O3`, the default C906 policy looks for an isolated loop
-with a zero-based unit-step induction and a last-index update. For a
-naturally aligned, contiguous 32-bit integer load compared with zero
-(`==` or `!=`) and a direct runtime count, it requests 16 lanes and
-interleave count one. This hint applies only to that loop. Explicit width
-and interleave requests take precedence. LLVM still decides legality and
-generates the scalar remainder.
+At `-O2` and `-O3`, the C906 policy recognizes isolated last-index scans
+with a zero-based unit-step induction. It requests VF 16 and interleave
+count one for a naturally aligned, contiguous 32-bit integer load compared
+with zero (`==` or `!=`). The count can be a function argument, a load
+after inlining or a constant of at least 64. LLVM still checks legality
+and generates the scalar remainder. Explicit width and interleave hints
+take precedence. Auto also handles eligible VF 4 and VF 8 reductions.
 
-The native sequence uses `e32,m4` even with a 64-bit result. Only positions
-0 through 15 are local to the group. The base and carried index keep their
-original width. Lowering requires an increasing induction and either a
-separate match mask with unsigned maximum or a signed maximum seeded with
-the minimum signed value. Both preserve the caller's fallback for an empty
-scan and distinguish a match at index zero.
+For the canonical runtime scan the zero-trip guard remains in place.
+Lengths 1 through 3 use individual loads. For lengths 4 through 15 the
+short path examines complete groups of four from the end, stopping on a
+match and checking any remaining leading elements separately. It never
+reads beyond the input. Full vector groups stream forward, retaining the
+mask, count and base of the last nonempty group. Only that mask needs
+the prefix calculation at loop exit.
 
-Recognized scans with other input widths, computed bounds or an explicit
-LMUL limit below four stay scalar under this policy. Unrelated loops keep
-their usual vectorization decisions. The explicit methods also support
-`llvm.experimental.vector.extract.last.active` for fixed vectors.
+At VF 16 the native sequence uses `e32,m4` even with a 64-bit result.
+Only the local position is narrow. The lowering checks induction order
+for both unsigned maximum with a separate match mask and signed maximum
+with a minimum-value sentinel. It preserves the fallback on empty scans
+and distinguishes a match at index zero. Use
+`-Rpass-missed=riscv-c906-vlast` to diagnose missed selected reductions.
+
+The automatic width policy keeps recognized scans scalar for comparisons
+with an invariant key, simple bit tests, computed bounds, other input widths,
+size optimization or an explicit LMUL cap below four. For functions with
+a selected scan, the optional auto-LMUL policy skips vector epilogues to
+avoid resuming the reduction at an unsupported offset. Explicit methods
+also support `llvm.experimental.vector.extract.last.active` for fixed vectors.
 
 | Clang option | Last-lane implementation |
 | --- | --- |
@@ -127,9 +137,9 @@ ignores LMUL. The algorithms follow Think In Geek's
 [proof](https://thinkingeek.com/2026/05/30/compute-vlast-part-2/) and
 [mask-undisturbed reduction](https://thinkingeek.com/2026/06/06/compute-vlast-part-3/).
 
-For a workload dominated by arrays shorter than 16 elements, compare
-`off` against `auto` on the device. Even when the vector loop is skipped,
-dispatch adds overhead. The explicit `reduce` and `prefix` modes leave
+For size-sensitive code or workloads dominated by very small arrays,
+compare `off` against `auto` on the device. Dispatch and tracking the
+last nonempty group both have a fixed cost. The explicit `reduce` and `prefix` modes leave
 width selection to LLVM or the caller. The last-lane option does not
 control masked arithmetic.
 

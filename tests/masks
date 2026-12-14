@@ -107,10 +107,15 @@ for level in 2 3; do
   "$emu" -cpu c906fdv "./scan$level"
   echo "C906 auto last-index O$level PASS"
 done
-"$bin/clang" "${flags[@]}" -O3 -DTEST_AUTO -flto=thin -c "$d/masked.c" -o scan.bc
-"$bin/ld.lld" -r --lto-O3 -mllvm=-mattr=+f,+d -mllvm=-verify-machineinstrs \
-  scan.bc -o scan-lto.o
-check_prefix scan-lto.o
+for mode in thin full; do
+  "$bin/clang" "${flags[@]}" -O3 -DTEST_AUTO -flto=$mode -c "$d/masked.c" -o scan.bc
+  "$bin/ld.lld" -r --lto-O3 -mllvm=-mattr=+f,+d -mllvm=-verify-machineinstrs \
+    scan.bc -o "scan-$mode.o"
+  check_prefix "scan-$mode.o"
+  "$bin/ld.lld" -static start.o auto-ref.o "scan-$mode.o" generic.o -o "scan-$mode"
+  "$emu" -cpu c906fdv "./scan-$mode"
+  echo "C906 $mode LTO last-index PASS"
+done
 
 # Scalarized vector IR also lacks vector opcodes. Compare actual function bytes.
 for kind in control off limited novec; do
@@ -132,4 +137,4 @@ for fn in last last32 lastSigned lastZero last8 last16 disabled computedBound; d
     if [[ $kind != control ]]; then cmp control.bin "$kind.bin"; fi
   done
 done
-echo "C906 ThinLTO and scalar scan controls PASS"
+echo "C906 scalar scan controls PASS"
