@@ -176,7 +176,7 @@ for level in 2 3; do
     fi
   done
 done
-# Indexed table loads are opt-in. A full-width unsigned index can wrap in a
+# Force the wider indexed policy. A full-width unsigned index can wrap in a
 # signed SEW-sized byte offset. Dynamic masks must stay predicated or scalar.
 (
   xt+=(-mllvm -riscv-c906-index-loads)

@@ -1,0 +1,127 @@
+diff --git a/llvm/lib/Target/RISCV/RISCVTargetTransformInfo.cpp b/llvm/lib/Target/RISCV/RISCVTargetTransformInfo.cpp
+index acd9c62..f92040d 100644
+--- a/llvm/lib/Target/RISCV/RISCVTargetTransformInfo.cpp
++++ b/llvm/lib/Target/RISCV/RISCVTargetTransformInfo.cpp
+@@ -1338,13 +1338,13 @@ InstructionCost RISCVTTIImpl::getInterleavedMemoryOpCost(
+ static unsigned c906LookupGroup(const MemIntrinsicCostAttributes &MICA) {
+   auto *L = dyn_cast_or_null<LoadInst>(MICA.getInst());
+   auto *VT = dyn_cast<FixedVectorType>(MICA.getDataType());
+-  if (!L || !VT || MICA.getVariableMask() || !L->isSimple() ||
++  if (!L || !VT || !L->getType()->isIntegerTy() || MICA.getVariableMask() || !L->isSimple() ||
+       L->getType() != VT->getElementType() || !L->hasOneUse())
+     return 0;
+   unsigned Bytes = L->getType()->getIntegerBitWidth() / 8;
+   auto *G = dyn_cast<GetElementPtrInst>(L->getPointerOperand());
+   if (!G || G->getNumIndices() != 1 || G->getPointerAddressSpace() ||
+-      L->getModule()->getDataLayout().getTypeAllocSize(
++      !allowC906Index(*G) || L->getModule()->getDataLayout().getTypeAllocSize(
+           G->getSourceElementType()) != TypeSize::getFixed(Bytes))
+     return 0;
+   const Value *Index = G->getOperand(1);
+@@ -1383,7 +1383,7 @@ RISCVTTIImpl::getGatherScatterOpCost(const MemIntrinsicCostAttributes &MICA,
+   unsigned Opcode = IsLoad ? Instruction::Load : Instruction::Store;
+   Type *DataTy = MICA.getDataType();
+   Align Alignment = MICA.getAlignment();
+-  if (IsLoad && useC906V071(*ST) && enableC906IndexedLoads()) {
++  if (IsLoad && useC906V071(*ST) && enableC906IndexedLoads(*C906Fn)) {
+     if (MICA.getID() == Intrinsic::masked_gather &&
+         CostKind == TTI::TCK_RecipThroughput &&
+         isLegalMaskedGather(DataTy, Alignment)) {
+diff --git a/llvm/lib/Target/RISCV/RISCVTargetTransformInfo.h b/llvm/lib/Target/RISCV/RISCVTargetTransformInfo.h
+index c6271c0..08eb56b 100644
+--- a/llvm/lib/Target/RISCV/RISCVTargetTransformInfo.h
++++ b/llvm/lib/Target/RISCV/RISCVTargetTransformInfo.h
+@@ -34,7 +34,8 @@ unsigned chooseC906LMUL(const Function &F);
+ unsigned autoC906Width(const Function &F);
+ bool c906UseShortTail(const Function &F);
+ bool useC906V071(const RISCVSubtarget &ST);
+-bool enableC906IndexedLoads();
++bool enableC906IndexedLoads(const Function &F);
++bool allowC906Index(const GetElementPtrInst &G);
+ bool forceC906Segments();
+ 
+ class RISCVTTIImpl final : public BasicTTIImplBase<RISCVTTIImpl> {
+@@ -361,7 +362,7 @@ public:
+   }
+ 
+   bool isLegalMaskedGather(Type *DataType, Align Alignment) const override {
+-    if (useC906V071(*ST) && enableC906IndexedLoads() &&
++    if (useC906V071(*ST) && enableC906IndexedLoads(*C906Fn) &&
+         isa<FixedVectorType>(DataType) &&
+         DataType->getScalarType()->isIntegerTy() &&
+         is_contained({8u, 16u, 32u}, DataType->getScalarSizeInBits()) &&
+diff --git a/llvm/lib/Target/RISCV/RISCVXTheadVector071.h b/llvm/lib/Target/RISCV/RISCVXTheadVector071.h
+index 7770ef6..3bc3b33 100644
+--- a/llvm/lib/Target/RISCV/RISCVXTheadVector071.h
++++ b/llvm/lib/Target/RISCV/RISCVXTheadVector071.h
+@@ -68,7 +68,33 @@ bool isC906HalfBinary(const Instruction *I) {
+          Op->getOpcode() == Instruction::FMul ||
+          Op->getOpcode() == Instruction::FDiv;
+ }
+-bool enableC906IndexedLoads() { return C906Indexed; }
++// Only an unsigned byte index into a fixed base proves a footprint of
++// at most 256 entries (1 KiB for words). Keep this proof local to the
++// particular lookup, even when another lookup in the function qualifies.
++bool allowC906Index(const GetElementPtrInst &G) {
++  if (C906Indexed.getNumOccurrences())
++    return C906Indexed;
++  if (G.getNumIndices() != 1 ||
++      !isa<Argument, GlobalVariable>(G.getPointerOperand()))
++    return false;
++  auto *Z = dyn_cast<ZExtInst>(G.getOperand(1));
++  return Z && Z->getSrcTy()->getScalarType()->isIntegerTy(8) &&
++         isa<LoadInst>(Z->getOperand(0));
++}
++bool enableC906IndexedLoads(const Function &F) {
++  if (C906Indexed.getNumOccurrences())
++    return C906Indexed;
++  if (F.hasOptSize())
++    return false;
++  // isLegalMaskedGather has no instruction argument. Only expose the
++  // option in functions with a candidate, then check each GEP again.
++  for (const auto &BB : F)
++    for (const auto &I : BB)
++      if (auto *G = dyn_cast<GetElementPtrInst>(&I))
++        if (allowC906Index(*G))
++          return true;
++  return false;
++}
+ bool fitsC906Index(unsigned Bits, unsigned Shift, bool Zero, unsigned SEW) {
+   return is_contained({8u, 16u, 32u, 64u}, Bits) && Bits <= SEW &&
+          (SEW == 64 || Bits + Shift + unsigned(Zero) <= SEW);
+@@ -919,14 +945,24 @@ private:
+   // Indexed memory uses signed byte offsets at the active SEW on SG2002.
+   // Never truncate an unconstrained unsigned index or speculate masked lanes.
+   unsigned indexed(IntrinsicInst *I) {
+-    if (!C906Indexed || !I || I->getIntrinsicID() != Intrinsic::masked_gather ||
++    if (!I || I->getIntrinsicID() != Intrinsic::masked_gather ||
+         I->getParent() != Store.getParent() || !I->comesBefore(&Store) ||
+         !I->hasOneUse() || !PatternMatch::match(I->getArgOperand(1), PatternMatch::m_AllOnes()))
+       return 0;
++    if (!C906Indexed.getNumOccurrences()) {
++      auto *S = dyn_cast<StoreInst>(&Store);
++      if (!S || I->getFunction()->hasOptSize())
++        return 0;
++      Value *Data = S->getValueOperand();
++      if (auto *Z = dyn_cast<ZExtInst>(Data))
++        Data = Z->getOperand(0);
++      if (Data != I)
++        return 0;
++    }
+     unsigned E = I->getType()->getScalarSizeInBits();
+     auto *G = dyn_cast<GetElementPtrInst>(I->getArgOperand(0));
+     if (!G || G->getNumIndices() != 1 || G->getPointerAddressSpace() ||
+-        !G->getPointerOperand()->getType()->isPointerTy() ||
++        !allowC906Index(*G) || !G->getPointerOperand()->getType()->isPointerTy() ||
+         I->getModule()->getDataLayout().getTypeAllocSize(
+             G->getSourceElementType()) != TypeSize::getFixed(E / 8) ||
+         !is_contained({8u, 16u, 32u}, E) || E > SEW ||
+@@ -2193,7 +2229,7 @@ struct C906GatherPass final : FunctionPass {
+   StringRef getPassName() const override { return "C906 indexed loads"; }
+   bool runOnFunction(Function &F) override {
+     const auto &ST = *TM.getSubtargetImpl(F);
+-    if (!C906Indexed || skipFunction(F) || !useC906V071(ST) ||
++    if (!enableC906IndexedLoads(F) || skipFunction(F) || !useC906V071(ST) ||
+         F.hasFnAttribute(Attribute::NoImplicitFloat) ||
+         F.hasFnAttribute(Attribute::StrictFP))
+       return false;
