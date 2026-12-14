@@ -247,6 +247,8 @@ the high byte of a 16-bit sum of unsigned byte products over two to four
 consecutive fields. For example, `(77*r + 150*g + 29*b) >> 8` on packed RGB
 can use a 16-pixel segment load, widening multiply-accumulate and a
 narrowing shift. It validates all lanes independently of the width hint.
+For two fields with a unit coefficient the compiler leaves width selection
+to LLVM because the packed expression can lose a multiply.
 The scheduling reference for explicit
 tuple pseudos remains a hot byte stream.
 

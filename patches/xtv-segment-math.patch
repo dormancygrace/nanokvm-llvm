@@ -11,10 +11,10 @@ index a787beb..b40ea16 100644
            FPM.addPass(C906LastPolicy(*this));
          }
 diff --git a/llvm/lib/Target/RISCV/RISCVXTVInterleave.h b/llvm/lib/Target/RISCV/RISCVXTVInterleave.h
-index c5613cf..b830bd9 100644
+index c5613cf..bcde209 100644
 --- a/llvm/lib/Target/RISCV/RISCVXTVInterleave.h
 +++ b/llvm/lib/Target/RISCV/RISCVXTVInterleave.h
-@@ -184,6 +184,232 @@ struct XTVSegment {
+@@ -184,6 +184,237 @@ struct XTVSegment {
    }
  };
  
@@ -236,6 +236,11 @@ index c5613cf..b830bd9 100644
 +      if (!Out || !Out->getValueOperand()->getType()->isIntegerTy(8) ||
 +          !M.match(*Out) || !M.contiguous(*L, *Out))
 +        continue;
++      // Unit weights can fold to a bare word, a masked low byte or a
++      // subtraction. None matches the two-multiply packedPair contract.
++      if (M.Terms.size() == 2 &&
++          (M.Terms[0].second == 1 || M.Terms[1].second == 1))
++        continue;
 +      addStringMetadataToLoop(L, "llvm.loop.vectorize.width", 16);
 +      addStringMetadataToLoop(L, "llvm.loop.interleave.count", 1);
 +      Changed = true;
@@ -247,7 +252,7 @@ index c5613cf..b830bd9 100644
  static bool lowerXTVSegments(Function &F) {
    bool Changed = false;
    for (auto &BB : F) {
-@@ -196,7 +422,7 @@ static bool lowerXTVSegments(Function &F) {
+@@ -196,7 +427,7 @@ static bool lowerXTVSegments(Function &F) {
        Changed |= XTVSegment::split(L);
      for (auto &I : make_early_inc_range(BB))
        if (auto *S = dyn_cast<StoreInst>(&I))
