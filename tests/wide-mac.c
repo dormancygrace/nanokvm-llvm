@@ -28,6 +28,7 @@ typedef unsigned long L;
 MAC(sv, int, int, a[i])
 MAC(uv, U, U, a[i])
 MAC(mv, int, U, a[i])
+MAC(vm, U, int, a[i])
 MAC(sx, int, int, k)
 MAC(ux, U, U, k)
 MAC(ms, int, U, k)
@@ -35,6 +36,6 @@ MAC(mu, U, int, k)
 #ifdef ORACLE
 int main(void) {
   return check_sv() || check_uv() || check_mv() || check_sx() ||
-         check_ux() || check_ms() || check_mu();
+         check_ux() || check_ms() || check_mu() || check_vm();
 }
 #endif

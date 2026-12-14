@@ -27,8 +27,13 @@ REDUCE(lo32, float, <, 32)
 REDUCE(hi32, float, >, -32)
 REDUCE(lo64, double, <, 32)
 REDUCE(hi64, double, >, -32)
+REDUCE(seedlo32, float, <, -100)
+REDUCE(seedhi32, float, >, 100)
+REDUCE(seedlo64, double, <, -100)
+REDUCE(seedhi64, double, >, 100)
 #ifdef ORACLE
 int main(void) {
-  return check_lo32() || check_hi32() || check_lo64() || check_hi64();
+  return check_lo32() || check_hi32() || check_lo64() || check_hi64() ||
+         check_seedlo32() || check_seedhi32() || check_seedlo64() || check_seedhi64();
 }
 #endif

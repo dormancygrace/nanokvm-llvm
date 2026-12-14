@@ -136,6 +136,7 @@ define i64 @direct(i64 %v) {
 IR
 grep -Fwq orc.b direct.s
 if grep -Ewq 'not|th\.tstnbz' direct.s; then exit 1; fi
+python3 "$d/scalar.py" "$tool/bin/llc"
 echo "Mixed Zbb and XTheadBb direct orc.b PASS"
 
 # Exercise the actual loop transform and compare every signedness combination
@@ -156,20 +157,42 @@ check_loop() {
 for level in 2 3; do
   for width in 4 8 16; do
     check_loop wide-mac "$level" "$width" vwmacc{,u,su}.vv vwmacc{,u,su,us}.vx
+    for fn in mv vm; do
+      sed -n "/<$fn>:/,/^$/p" wide-mac.dump >part.dump
+      grep -Fwq th.vwmaccsu.vv part.dump
+    done
   done
+  check_loop wide-mac "$level" 2
+  if grep -Fq th.vwmacc wide-mac.dump; then exit 1; fi
 done
 for level in 2 3; do
   for width in 8 16 32; do
     check_loop narrow "$level" "$width" vnsrl.vi vnsra.vx vnsrl.vv
+    if [[ $width == 16 ]]; then
+      sed -n '/<small>:/,/^$/p' narrow.dump >part.dump
+      grep -Fwq th.vnsra.vi part.dump
+      sed -n '/<large>:/,/^$/p' narrow.dump >part.dump
+      grep -Fwq th.vnsrl.vx part.dump
+    fi
   done
 done
 # Indexed table loads are opt-in. A full-width unsigned index can wrap in a
 # signed SEW-sized byte offset. Dynamic masks must stay predicated or scalar.
 (
   xt+=(-mllvm -riscv-c906-index-loads)
+  "$cc" "${isa[@]}" "${xt[@]}" -O3 -mllvm -force-vector-width=8 -S -emit-llvm \
+    "$d/indexed.c" -o indexed.ll
+  for fn in high masked zero8 full16; do
+    sed -n "/^define .*@$fn(/,/^}/p" indexed.ll >part.ll
+    grep -Fq 'store <8 x i' part.ll
+  done
   for level in 2 3; do
     check_loop indexed "$level" 8 vlxbu.v vlxhu.v vlxwu.v
-    for name in high masked; do
+    for name in zero16 sign16; do
+      sed -n "/<$name>:/,/^$/p" indexed.dump >part.dump
+      grep -Fwq th.vlxbu.v part.dump
+    done
+    for name in high masked zero8 full16; do
       sed -n "/<$name>:/,/^$/p" indexed.dump >indexed-negative.dump
       test -s indexed-negative.dump
       if grep -Fq 'th.vlx' indexed-negative.dump; then exit 1; fi
@@ -180,15 +203,32 @@ python3 "$d/segments.py"
 "$tool/bin/llc" -mtriple=riscv64-linux-gnu -mattr=+xtheadvector,+m,+a,+f,+d,+c -mtune=thead-c906 -verify-machineinstrs -filetype=obj segments.ll -o segments.o
 "$tool/bin/llvm-objdump" -d -M no-aliases segments.o >segments.asm
 for op in vl vs; do
- test "$(grep -Ec "th\.${op}seg[2-8]e\.v" segments.asm)" = 44
+ test "$(grep -Ec "th\.${op}seg[2-8]e\.v" segments.asm)" = 88
 done
 riscv64-linux-gnu-gcc -march=rv64gc -O2 -ffreestanding -c segments.c -o segref.o
 "$ld" -static start.o segref.o segments.o -o segments
 "$emu" -cpu c906fdv ./segments
-echo "44 segment tuples PASS"
+grep -Fwq th.vle.v segments.asm
+grep -Fwq th.vmv.v.v segments.asm
+echo "44 segment tuples, reversal, rotation and spills PASS"
 for level in 2 3; do
   for width in 4 8 16; do
     check_loop high-mul "$level" "$width" vmulh{,u,su}.{vv,vx}
+    if [[ $width == 16 ]]; then
+      for fn in e8 e16 e64; do
+        sed -n "/<$fn>:/,/^$/p" high-mul.dump >part.dump
+        grep -Fq th.vmulh part.dump
+      done
+      for fn in lo hi shorter truncated; do
+        sed -n "/<$fn>:/,/^$/p" high-mul.dump >part.dump
+        test -s part.dump
+        if grep -Fq th.vmulh part.dump; then exit 1; fi
+      done
+    fi
+    for fn in mv vm; do
+      sed -n "/<$fn>:/,/^$/p" high-mul.dump >part.dump
+      grep -Fwq th.vmulhsu.vv part.dump
+    done
   done
 done
 (
@@ -196,11 +236,28 @@ done
   for level in 2 3; do
     for width in 4 8; do
       check_loop fp-reduce "$level" "$width" vfredmin.vs vfredmax.vs
+      for fn in {,seed}{lo,hi}{32,64}; do
+        op=min
+        if [[ $fn == *hi* ]]; then op=max; fi
+        sed -n "/<$fn>:/,/^$/p" fp-reduce.dump >part.dump
+        grep -Fwq "th.vfred$op.vs" part.dump
+      done
     done
   done
 )
 "$cc" "${isa[@]}" "${xt[@]}" -O3 -mllvm -force-vector-width=4 -S "$d/fp-reduce.c" -o strict.s
 if grep -Eq 'th.vfred(m(in|ax))' strict.s; then exit 1; fi
+# Feed the same vectorized reductions to the backend, omitting one
+# required fast-math flag at a time.
+"$cc" "${isa[@]}" "${xt[@]}" -O3 -ffast-math -S -emit-llvm "$d/fp-reduce.c" -o fast.ll
+for flags in fast 'nnan ninf nsz arcp contract afn' 'reassoc ninf nsz arcp contract afn' 'reassoc nnan ninf arcp contract afn'; do
+  sed "s/call fast /call $flags /g" fast.ll >flags.ll
+  test "$(grep -c 'call .*@llvm.vector.reduce.fm' flags.ll)" = 8
+  "$tool/bin/llc" -mattr=+m,+a,+f,+d,+c,+xtheadvector -verify-machineinstrs flags.ll -o flags.s
+  if [[ $flags == fast ]]; then
+    test "$(grep -c 'th.vfredm' flags.s)" = 8
+  elif grep -Fq th.vfredm flags.s; then exit 1; fi
+done
 python3 "$d/compress.py"
 "$tool/bin/llc" -mtriple=riscv64-linux-gnu -mattr=+xtheadvector,+m,+a,+f,+d,+c -mtune=thead-c906 -verify-machineinstrs -filetype=obj compress.ll -o compress.o
 "$tool/bin/llvm-objdump" -d -M no-aliases compress.o >compress.asm
@@ -210,7 +267,7 @@ riscv64-linux-gnu-gcc -march=rv64gc -O2 -ffreestanding -c compress.c -o cpref.o
 "$emu" -cpu c906fdv ./compress
 echo "16 compress configurations x 17 mask patterns PASS"
 # A defined passthrough cannot be ignored by the native form.
-sed -n '1,/^}/p' compress.ll | sed 's/ poison)/ zeroinitializer)/' >defined.ll
+sed -n '1,/^}/p' compress.ll | sed 's/ undef)/ zeroinitializer)/' >defined.ll
 "$tool/bin/llc" -mtriple=riscv64-linux-gnu -mattr=+xtheadvector,+m,+a,+f,+d,+c -mtune=thead-c906 -verify-machineinstrs defined.ll -o defined.s
 if grep -Fq 'th.vcompress.vm' defined.s; then exit 1; fi
 python3 "$d/fixed.py"
@@ -218,4 +275,4 @@ python3 "$d/fixed.py"
 riscv64-linux-gnu-gcc -march=rv64gc -O2 -ffreestanding -c "$d/fixed.c" -o fxref.o
 "$ld" -static start.o fxref.o fixed.o -o fixed
 "$emu" -cpu c906fdv ./fixed
-echo "8 fixed-point forms x 65536 inputs, vxrm and vxsat PASS"
+echo "8 fixed-point forms x 65536 inputs, m2 clip and wider products, vxrm and vxsat PASS"

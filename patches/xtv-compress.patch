@@ -47,7 +47,7 @@
 +}
 --- a/llvm/lib/Target/RISCV/RISCVXTheadVector071.h
 +++ b/llvm/lib/Target/RISCV/RISCVXTheadVector071.h
-@@ -860,12 +860,31 @@
+@@ -865,12 +865,31 @@
             D, Base, Off);
      return D;
    }
@@ -56,7 +56,7 @@
 +  unsigned compress(IntrinsicInst *I) {
 +    auto *Cmp = dyn_cast<ICmpInst>(I->getArgOperand(1));
 +    if (!Cmp || !Cmp->isEquality() || !valid(Cmp->getOperand(0)->getType()) ||
-+        !isa<PoisonValue>(I->getArgOperand(2)))
++        !isa<UndefValue>(I->getArgOperand(2)))
 +      return 0;
 +    unsigned Data = emit(I->getArgOperand(0));
 +    unsigned A = emit(Cmp->getOperand(0)), B = emit(Cmp->getOperand(1));
