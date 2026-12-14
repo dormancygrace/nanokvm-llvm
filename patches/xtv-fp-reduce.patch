@@ -132,7 +132,7 @@
        // Preserve a vector recurrence until the unique exit. Only a full chunk
        // enters this block. Leave LLVM's scalar remainder completely intact.
 +      // Extrema are idempotent. Keep all lanes live until the sole exit
-+      // and use the original splat as the extra scalar seed. Reducing in
++      // and reuse the first lane as the scalar input. Reducing inside
 +      // the loop would serialize every group on the FP reduction latency.
 +      if (Extrema) {
 +        if (Red.getParent() == BB ||
