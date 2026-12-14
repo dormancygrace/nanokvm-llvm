@@ -136,8 +136,8 @@
      switch (IntNo) {
 -    case Intrinsic::riscv_orc_b:      Opc = RISCVISD::ORC_B;      break;
 +    case Intrinsic::riscv_orc_b:
-+      if (Subtarget.hasVendorXTHeadBb() && !Subtarget.hasStdExtZbb()) {
-+        // Expose the inversion before DAG combines so byte-zero tests
++      if (Subtarget.hasVendorXTHeadBb()) {
++        // Expose the inversion to later DAG combines so byte-zero tests
 +        // become a direct branch or comparison against zero.
 +        SDValue Z = DAG.getNode(RISCVISD::TH_TSTNBZ, DL, XLenVT,
 +                                Op.getOperand(1));
@@ -175,11 +175,14 @@
 
  def th_lwud : RVSDNode<"TH_LWUD", SDT_LoadPair,
                         [SDNPHasChain, SDNPMayLoad, SDNPMemOperand]>;
-@@ -585,6 +587,7 @@
+@@ -585,6 +587,10 @@
  def : Pat<(sext_inreg (XLenVT GPR:$rs1), i16), (TH_EXT GPR:$rs1, 15, 0)>;
  def : Pat<(sext_inreg (XLenVT GPR:$rs1), i8), (TH_EXT GPR:$rs1, 7, 0)>;
  def : Pat<(sext_inreg (XLenVT GPR:$rs1), i1), (TH_EXT GPR:$rs1, 0, 0)>;
 +def : PatGpr<th_tstnbz, TH_TSTNBZ>;
++// Keep a standalone orc.b a single instruction on mixed targets.
++let Predicates = [HasVendorXTHeadBb, HasStdExtZbb] in
++def : Pat<(XLenVT (xor (th_tstnbz GPR:$rs1), -1)), (ORC_B GPR:$rs1)>;
  def : PatGpr<ctlz, TH_FF1>;
  def : Pat<(XLenVT (ctlz (xor (XLenVT GPR:$rs1), -1))), (TH_FF0 GPR:$rs1)>;
  def : PatGpr<bswap, TH_REV>;
