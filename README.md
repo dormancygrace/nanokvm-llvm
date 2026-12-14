@@ -219,3 +219,9 @@ performance. Use hardware to qualify instruction choices and thresholds.
 
 LLVM patches and accompanying code use Apache-2.0 WITH LLVM-exception.
 See [LICENSE.TXT](LICENSE.TXT) for LLVM terms and third-party notices.
+
+The native IR interface includes full-group unit-stride `vlseg2e.v` through
+`vlseg8e.v` and the corresponding stores. See `tests/segments.py` for tuple
+signatures and legal groups (NF × LMUL ≤ 8). Selection requires an explicit
+intrinsic. The scheduler uses hot byte streams as its reference for each
+tuple. Five to eight fields were particularly expensive on SG2002.

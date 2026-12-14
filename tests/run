@@ -199,3 +199,15 @@ done
     done
   done
 )
+python3 "$d/segments.py"
+"$tool/bin/llc" -mtriple=riscv64-linux-gnu -mattr=+xtheadvector,+m,+a,+f,+d,+c -mtune=thead-c906 -verify-machineinstrs -filetype=obj segments.ll -o segments.o
+"$tool/bin/llvm-objdump" -d -M no-aliases segments.o >segments.asm
+for op in vl vs; do
+ test "$(grep -Ec "th\.${op}seg[2-8]e\.v" segments.asm)" = 88
+done
+riscv64-linux-gnu-gcc -march=rv64gc -O2 -ffreestanding -c segments.c -o segref.o
+"$ld" -static start.o segref.o segments.o -o segments
+"$emu" -cpu c906fdv ./segments
+grep -Fwq th.vle.v segments.asm
+grep -Fwq th.vmv.v.v segments.asm
+echo "44 segment tuples, reversal, rotation and spills PASS"

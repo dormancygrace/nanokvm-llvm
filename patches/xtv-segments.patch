@@ -1,0 +1,262 @@
+--- a/llvm/include/llvm/IR/IntrinsicsXTV.td
++++ b/llvm/include/llvm/IR/IntrinsicsXTV.td
+@@ -123,6 +123,17 @@
+   def int_xtheadvector_#op : Intrinsic<[llvm_anyvector_ty],
+       [llvm_ptr_ty, LLVMMatchType<0>, llvm_i64_ty],
+       [IntrHasSideEffects, ImmArg<ArgIndex<2>>, IntrArgMemOnly, IntrReadMem]>;
++// A segment is a tuple of equal full groups. The mode is an immediate.
++foreach nf = 2-8 in {
++  defvar Fields = !listconcat([llvm_anyvector_ty]<LLVMType>,
++                              !listsplat(!cast<LLVMType>(LLVMMatchType<0>), !sub(nf, 1)));
++  def int_xtheadvector_vlseg#nf#e_v : Intrinsic<Fields,
++      [llvm_ptr_ty, llvm_i64_ty],
++      [IntrHasSideEffects, ImmArg<ArgIndex<1>>, IntrArgMemOnly, IntrReadMem]>;
++  def int_xtheadvector_vsseg#nf#e_v : Intrinsic<[],
++      !listconcat(Fields, [llvm_ptr_ty, llvm_i64_ty]),
++      [IntrHasSideEffects, ImmArg<ArgIndex<!add(nf, 1)>>, IntrArgMemOnly, IntrWriteMem]>;
++}
+ def int_xtheadvector_vslidedown_vx : Intrinsic<[llvm_anyvector_ty],
+     [LLVMMatchType<0>, llvm_i64_ty, llvm_i64_ty],
+     [IntrHasSideEffects, ImmArg<ArgIndex<2>>]>;
+--- a/llvm/lib/Target/RISCV/RISCVISelDAGToDAG.cpp
++++ b/llvm/lib/Target/RISCV/RISCVISelDAGToDAG.cpp
+@@ -1123,6 +1123,82 @@
+       unsigned Type=Node->getConstantOperandVal(Last);
+       if (Type>15) report_fatal_error("invalid XTheadVector configuration");
+       unsigned Group = Type & 3;
++      // Keep a segment together until after register allocation. One
++      // field has the same scalable carrier as an ordinary full group.
++      unsigned NF = 0;
++      bool Store = false;
++      switch (ID) {
++#define XTV_FIELDS(N)                                                         \
++  case Intrinsic::xtheadvector_vsseg##N##e_v:                                 \
++    Store = true;                                                             \
++    [[fallthrough]];                                                          \
++  case Intrinsic::xtheadvector_vlseg##N##e_v:                                 \
++    NF = N;                                                                   \
++    break;
++        XTV_FIELDS(2)
++        XTV_FIELDS(3)
++        XTV_FIELDS(4)
++        XTV_FIELDS(5)
++        XTV_FIELDS(6)
++        XTV_FIELDS(7)
++        XTV_FIELDS(8)
++#undef XTV_FIELDS
++      }
++      if (NF) {
++        unsigned Opc, RC, Sub;
++        MVT Tuple, Field;
++        switch (NF * 16 + (1u << Group)) {
++#define XTV_SEG(N, G, B)                                                      \
++  case N * 16 + G:                                                            \
++    Opc = Store ? RISCV::PseudoXTV_VSSEG##N##E_V_M##G                         \
++                : RISCV::PseudoXTV_VLSEG##N##E_V_M##G;                        \
++    RC = RISCV::VRN##N##M##G##NoV0RegClassID;                                \
++    Sub = RISCV::sub_vrm##G##_0;                                              \
++    Tuple = MVT::riscv_nxv##B##i8x##N;                                        \
++    Field = MVT::nxv##B##i8;                                                  \
++    break;
++#include "RISCVXTVSegments.def"
++#undef XTV_SEG
++        default:
++          report_fatal_error("XTheadVector segment exceeds eight registers");
++        }
++        SmallVector<SDValue> Args;
++        if (Store)
++          Args.push_back(CurDAG->getTargetConstant(RC, DL, MVT::i32));
++        for (unsigned I = 0; I < NF; ++I) {
++          if ((Store ? Node->getOperand(I + 2).getValueType()
++                     : Node->getValueType(I)) != Field)
++            report_fatal_error("invalid XTheadVector segment group");
++          if (Store) {
++            Args.push_back(Node->getOperand(I + 2));
++            Args.push_back(CurDAG->getTargetConstant(Sub + I, DL, MVT::i32));
++          }
++        }
++        if (Store) {
++          auto *Seq = CurDAG->getMachineNode(TargetOpcode::REG_SEQUENCE, DL,
++                                             Tuple, Args);
++          Args.clear();
++          Args.push_back(SDValue(Seq, 0));
++        }
++        Args.push_back(Node->getOperand(Last - 1));
++        Args.push_back(CurDAG->getTargetConstant(Type, DL, XLenVT));
++        Args.push_back(Node->getOperand(0));
++        SDVTList VTs = Store ? CurDAG->getVTList(MVT::Other)
++                             : CurDAG->getVTList(Tuple, MVT::Other);
++        auto *Seg = CurDAG->getMachineNode(Opc, DL, VTs, Args);
++        if (auto *Mem = dyn_cast<MemSDNode>(Node))
++          CurDAG->setNodeMemRefs(Seg, {Mem->getMemOperand()});
++        if (Store)
++          ReplaceNode(Node, Seg);
++        else {
++          for (unsigned I = 0; I < NF; ++I)
++            ReplaceUses(SDValue(Node, I), CurDAG->getTargetExtractSubreg(
++                                              Sub + I, DL, Field, SDValue(Seg, 0)));
++          ReplaceUses(SDValue(Node, NF), SDValue(Seg, 1));
++          CurDAG->RemoveDeadNode(Node);
++        }
++        return;
++      }
+       unsigned Pseudo=0;
+       char Kind=0;
+       switch (ID) {
+--- a/llvm/lib/Target/RISCV/RISCVISelLowering.cpp
++++ b/llvm/lib/Target/RISCV/RISCVISelLowering.cpp
+@@ -229,6 +229,17 @@
+     addRegisterClass(MVT::nxv32i8, &RISCV::VRM4RegClass);
+     addRegisterClass(MVT::nxv64i8, &RISCV::VRM8RegClass);
+     addRegisterClass(MVT::nxv8i1, &RISCV::VRRegClass);
++    addRegisterClass(MVT::riscv_nxv8i8x2, &RISCV::VRN2M1RegClass);
++    addRegisterClass(MVT::riscv_nxv8i8x3, &RISCV::VRN3M1RegClass);
++    addRegisterClass(MVT::riscv_nxv8i8x4, &RISCV::VRN4M1RegClass);
++    addRegisterClass(MVT::riscv_nxv8i8x5, &RISCV::VRN5M1RegClass);
++    addRegisterClass(MVT::riscv_nxv8i8x6, &RISCV::VRN6M1RegClass);
++    addRegisterClass(MVT::riscv_nxv8i8x7, &RISCV::VRN7M1RegClass);
++    addRegisterClass(MVT::riscv_nxv8i8x8, &RISCV::VRN8M1RegClass);
++    addRegisterClass(MVT::riscv_nxv16i8x2, &RISCV::VRN2M2RegClass);
++    addRegisterClass(MVT::riscv_nxv16i8x3, &RISCV::VRN3M2RegClass);
++    addRegisterClass(MVT::riscv_nxv16i8x4, &RISCV::VRN4M2RegClass);
++    addRegisterClass(MVT::riscv_nxv32i8x2, &RISCV::VRN2M4RegClass);
+   }
+   if (Subtarget.hasVInstructions()) {
+     auto addRegClassForRVV = [this](MVT VT) {
+--- a/llvm/lib/Target/RISCV/RISCVSchedC906.td
++++ b/llvm/lib/Target/RISCV/RISCVSchedC906.td
+@@ -139,6 +139,21 @@
+   defvar cycles = !add(!mul(5,m),1);
+   def : C906Pipe<!cast<SchedWrite>("WriteVLDUX32_M"#m), cycles, C906Mem, cycles>;
+ }
++// Full byte segments, hot data. Five or more fields serialize by byte.
++foreach n = 2-8 in {
++  def : InstRW<[!cast<SchedWrite>("WriteVLSEG"#n#"e8_M1")],
++      (instrs !cast<Instruction>("TH_VLSEG"#n#"E_V"))>;
++  def : InstRW<[!cast<SchedWrite>("WriteVSSEG"#n#"e8_M1")],
++      (instrs !cast<Instruction>("TH_VSSEG"#n#"E_V"))>;
++}
++foreach m = [1, 2, 4] in
++  foreach n = NFList<m>.L in {
++    defvar lc = !mul(m, !cond(!eq(n,2): 8, !eq(n,3): 14,
++                              !eq(n,4): 16, true: !mul(16,n)));
++    defvar sc = !if(!eq(n,4), !mul(m,12), lc);
++    def : C906Pipe<!cast<SchedWrite>("WriteVLSEG"#n#"e8_M"#m), lc, C906Mem, lc>;
++    def : C906Pipe<!cast<SchedWrite>("WriteVSSEG"#n#"e8_M"#m), sc, C906Mem, sc>;
++  }
+ def : InstRW<[WriteVRGatherVV_M1_E32], (instrs
+     TH_VRGATHER_VV)>;
+ def : InstRW<[WriteVLD1R], (instrs TH_VLB_V, TH_VLBU_V, TH_VLH_V, TH_VLHU_V,
+--- a/llvm/lib/Target/RISCV/RISCVXTVExpand.h
++++ b/llvm/lib/Target/RISCV/RISCVXTVExpand.h
+@@ -395,6 +395,7 @@
+           }
+           continue;
+         }
++        unsigned SegmentSub = 0;
+         unsigned Real = 0;
+         bool Masked = false;
+         int WholeType = -1;
+@@ -416,6 +417,17 @@
+     break;
+ #include "RISCVXTV.def"
+ #undef XTV
++#define XTV_SEG(N, G, B)                                                      \
++  case RISCV::PseudoXTV_VLSEG##N##E_V_M##G:                                  \
++    Real = RISCV::TH_VLSEG##N##E_V;                                           \
++    SegmentSub = RISCV::sub_vrm##G##_0;                                       \
++    break;                                                                    \
++  case RISCV::PseudoXTV_VSSEG##N##E_V_M##G:                                  \
++    Real = RISCV::TH_VSSEG##N##E_V;                                           \
++    SegmentSub = RISCV::sub_vrm##G##_0;                                       \
++    break;
++#include "RISCVXTVSegments.def"
++#undef XTV_SEG
+ #define XTV_WIDTH(OP, E)                                                       \
+   case RISCV::PseudoXTV_##OP##_E##E##_M1:                                      \
+   case RISCV::PseudoXTV_##OP##_E##E##_M2:                                      \
+@@ -515,8 +527,15 @@
+           if (Masked && J == 1)
+             continue;
+           auto MO = MI.getOperand(J);
++          // The copy still points at MI. Never relink its register uses
++          // when rebasing tuples or LMUL groups to a physical V register.
++          MO.clearParent();
+           if (MO.isReg()) {
+             auto R = MO.getReg();
++            if (SegmentSub && J == 0) {
++              R = TRI.getSubReg(R, SegmentSub);
++              MO.setReg(R);
++            }
+             if (RISCV::VRM2RegClass.contains(R) ||
+                 RISCV::VRM4RegClass.contains(R) ||
+                 RISCV::VRM8RegClass.contains(R))
+@@ -528,6 +547,32 @@
+           MIB.addReg(RISCV::X0);
+         else if (N - Masked < TII.get(Real).getNumOperands())
+           MIB.addReg(0);
++        // Whole-register spills may implicitly use a partially defined
++        // tuple. Preserve that dependency and the full groups read or
++        // written by the spill, reload or copy after register allocation.
++        if (WholeType >= 0) {
++          for (const MachineOperand &MO : MI.implicit_operands())
++            MIB.add(MO);
++          for (unsigned J = 0; J < N; ++J) {
++            auto Group = MI.getOperand(J);
++            if (!Group.isReg() || !Group.getReg() ||
++                !(RISCV::VRM2RegClass.contains(Group.getReg()) ||
++                  RISCV::VRM4RegClass.contains(Group.getReg()) ||
++                  RISCV::VRM8RegClass.contains(Group.getReg())))
++              continue;
++            Group.clearParent();
++            Group.setImplicit();
++            MIB.add(Group);
++          }
++        }
++        // Encoding names only the first register. Keep the complete tuple
++        // live across any post-RA copies, including fields after the first.
++        if (SegmentSub) {
++          auto Tuple = MI.getOperand(0);
++          Tuple.clearParent();
++          Tuple.setImplicit();
++          MIB.add(Tuple);
++        }
+         MIB.cloneMemRefs(MI);
+         if (Sat || RTZ)
+           BuildMI(BB, MI, DL, TII.get(RISCV::CSRRW), RISCV::X0)
+--- a/llvm/lib/Target/RISCV/RISCVXTVPseudos.td
++++ b/llvm/lib/Target/RISCV/RISCVXTVPseudos.td
+@@ -1422,3 +1422,18 @@
+         (ins GPR:$base, RC:$indices, uimm5:$vtype), []>,
+         Sched<[!cast<SchedWrite>("WriteVLDUX32_M"#m)]>;
+ }
++
++// The tuple register class enforces contiguous and aligned fields.
++let hasSideEffects = 1 in
++foreach m = [1, 2, 4] in
++  foreach n = NFList<m>.L in {
++    defvar RC = !cast<RegisterClass>("VRN"#n#"M"#m#"NoV0");
++    let mayLoad = 1, mayStore = 0 in
++    def PseudoXTV_VLSEG#n#E_V_M#m : Pseudo<(outs RC:$dst),
++        (ins GPR:$base, uimm5:$vtype), []>,
++        Sched<[!cast<SchedWrite>("WriteVLSEG"#n#"e8_M"#m)]>;
++    let mayLoad = 0, mayStore = 1 in
++    def PseudoXTV_VSSEG#n#E_V_M#m : Pseudo<(outs),
++        (ins RC:$src, GPR:$base, uimm5:$vtype), []>,
++        Sched<[!cast<SchedWrite>("WriteVSSEG"#n#"e8_M"#m)]>;
++  }
+--- /dev/null
++++ b/llvm/lib/Target/RISCV/RISCVXTVSegments.def
+@@ -0,0 +1,12 @@
++// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
++XTV_SEG(2, 1, 8)
++XTV_SEG(3, 1, 8)
++XTV_SEG(4, 1, 8)
++XTV_SEG(5, 1, 8)
++XTV_SEG(6, 1, 8)
++XTV_SEG(7, 1, 8)
++XTV_SEG(8, 1, 8)
++XTV_SEG(2, 2, 16)
++XTV_SEG(3, 2, 16)
++XTV_SEG(4, 2, 16)
++XTV_SEG(2, 4, 32)
