@@ -374,3 +374,19 @@ for level in 2 3; do
   "$emu" -cpu c906fdv "./fixed-wide-$level"
   echo "Q15, Q31 and wide clips O$level PASS"
 done
+
+python3 "$d/product-tail.py" "$tool/bin/llc" "$cc" "${isa[@]}" "${xt[@]}"
+riscv64-linux-gnu-gcc -march=rv64gc -O2 -ffreestanding -DORACLE \
+  -c "$d/product-tail.c" -o product-ref.o
+for level in 2 3; do
+  for mode in normal thin; do
+    out="product-$level-$mode"
+    flags=()
+    if [[ $mode == thin ]]; then flags+=(-flto=thin); fi
+    "$cc" "${isa[@]}" "${xt[@]}" -O"$level" "${flags[@]}" -c "$d/product-tail.c" -o product.o
+    "$ld" --lto-O"$level" -mllvm -mattr=+m,+a,+f,+d,+c,+xtheadvector \
+      -mllvm -verify-machineinstrs -static start.o product-ref.o product.o -o "$out"
+    "$emu" -cpu c906fdv "./$out"
+  done
+done
+echo "Q7/Q15/Q31 dynamic tails and spills PASS"
