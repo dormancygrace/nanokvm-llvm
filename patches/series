@@ -9,3 +9,4 @@ xtv-correctness.patch
 xtv-masks.patch
 xtv-last-cost.patch
 xtv-mask-carry.patch
+xtv-scalar.patch

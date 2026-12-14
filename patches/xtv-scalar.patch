@@ -1,0 +1,243 @@
+--- a/llvm/include/llvm/IR/IntrinsicsXTV.td
++++ b/llvm/include/llvm/IR/IntrinsicsXTV.td
+@@ -91,6 +91,14 @@
+     [IntrHasSideEffects, ImmArg<ArgIndex<2>>]>;
+ def int_xtheadvector_viota_m : Intrinsic<[llvm_anyvector_ty],
+     [llvm_nxv8i1_ty, llvm_i64_ty], [IntrHasSideEffects, ImmArg<ArgIndex<1>>]>;
++foreach op = ["vadd_vx", "vsub_vx", "vand_vx", "vor_vx", "vxor_vx", "vsll_vx", "vsrl_vx", "vsra_vx", "vmul_vx", "vmin_vx", "vmax_vx", "vminu_vx", "vmaxu_vx"] in
++  def int_xtheadvector_#op : Intrinsic<[llvm_anyvector_ty],
++      [LLVMMatchType<0>, llvm_i64_ty, llvm_i64_ty],
++      [IntrHasSideEffects, ImmArg<ArgIndex<2>>]>;
++foreach op = ["vadd_vi", "vand_vi", "vor_vi", "vxor_vi", "vsll_vi", "vsrl_vi", "vsra_vi"] in
++  def int_xtheadvector_#op : Intrinsic<[llvm_anyvector_ty],
++      [LLVMMatchType<0>, llvm_i64_ty, llvm_i64_ty],
++      [IntrHasSideEffects, ImmArg<ArgIndex<1>>, ImmArg<ArgIndex<2>>]>;
+ def int_xtheadvector_vslidedown_vx : Intrinsic<[llvm_anyvector_ty],
+     [LLVMMatchType<0>, llvm_i64_ty, llvm_i64_ty],
+     [IntrHasSideEffects, ImmArg<ArgIndex<2>>]>;
+--- a/llvm/lib/Target/RISCV/RISCVISelDAGToDAG.cpp
++++ b/llvm/lib/Target/RISCV/RISCVISelDAGToDAG.cpp
+@@ -1116,7 +1116,7 @@
+
+   if (Opcode == ISD::INTRINSIC_W_CHAIN || Opcode == ISD::INTRINSIC_VOID) {
+     unsigned ID = Node->getConstantOperandVal(1);
+-    if (ID>=Intrinsic::xtheadvector_vadd_vv && ID<=Intrinsic::xtheadvector_vxor_vv) {
++    if (ID >= Intrinsic::xtheadvector_vadd_vi && ID <= Intrinsic::xtheadvector_vxor_vx) {
+       if (!Subtarget->is64Bit() || !useC906V071(*Subtarget))
+         report_fatal_error("XTheadVector instruction without RV64 XTheadVector");
+       unsigned Last=Node->getNumOperands()-1;
+@@ -1183,7 +1183,9 @@
+         if (Kind=='I' && I==3 && !isInt<5>(int64_t(Node->getConstantOperandVal(I))))
+           report_fatal_error("invalid XTheadVector signed immediate");
+         SDValue Arg=Node->getOperand(I);
+-        if (Kind=='I' && I==3) Arg=CurDAG->getTargetConstant(Node->getConstantOperandVal(I),DL,XLenVT);
++        if (Kind == 'Q' && I == 3 && !isUInt<5>(Node->getConstantOperandVal(I)))
++          report_fatal_error("invalid XTheadVector shift immediate");
++        if ((Kind=='I' || Kind=='Q') && I==3) Arg=CurDAG->getTargetConstant(Node->getConstantOperandVal(I),DL,XLenVT);
+         Ops.push_back(Arg);
+       }
+       Ops.push_back(CurDAG->getTargetConstant(Type,DL,XLenVT));
+--- a/llvm/lib/Target/RISCV/RISCVSubtarget.cpp
++++ b/llvm/lib/Target/RISCV/RISCVSubtarget.cpp
+@@ -316,6 +316,16 @@
+               C->getOperand(0).isReg() && C->getOperand(0).getReg() == D;
+   StringRef A = InstrInfo.getName(P->getOpcode());
+   StringRef B = InstrInfo.getName(C->getOpcode());
++  // The generic multiply scheduling class has no element width. The
++  // immediate on the pseudo still carries SEW and LMUL before expansion.
++  if (Dep.getKind() == SDep::Data &&
++      (A.starts_with("PseudoXTV_VMUL_VX_M") ||
++       A.starts_with("PseudoXTV_VMUL_VV_M")) && P->getOperand(3).isImm()) {
++    unsigned VType = P->getOperand(3).getImm();
++    unsigned M = 1u << (VType & 3);
++    unsigned SEW = 8u << ((VType >> 2) & 3);
++    Dep.setLatency(SEW == 64 ? 8 * M : std::max(2 * M, SEW == 32 ? 4u : 3u));
++  }
+   auto ALU = [](StringRef N) {
+     return N.starts_with("ADD") || N.starts_with("SUB") ||
+            N.starts_with("AND") || N.starts_with("XOR") || N.starts_with("OR") ||
+--- a/llvm/lib/Target/RISCV/RISCVXTV.def
++++ b/llvm/lib/Target/RISCV/RISCVXTV.def
+@@ -105,3 +105,23 @@
+ XTV_MU(VSRL_VV, vmu_srl_vv, M)
+ XTV_MU(VSRA_VV, vmu_sra_vv, M)
+ #undef XTV_MU
++XTV(VADD_VX, vadd_vx, H)
++XTV(VSUB_VX, vsub_vx, H)
++XTV(VAND_VX, vand_vx, H)
++XTV(VOR_VX, vor_vx, H)
++XTV(VXOR_VX, vxor_vx, H)
++XTV(VSLL_VX, vsll_vx, H)
++XTV(VSRL_VX, vsrl_vx, H)
++XTV(VSRA_VX, vsra_vx, H)
++XTV(VMUL_VX, vmul_vx, H)
++XTV(VMIN_VX, vmin_vx, H)
++XTV(VMAX_VX, vmax_vx, H)
++XTV(VMINU_VX, vminu_vx, H)
++XTV(VMAXU_VX, vmaxu_vx, H)
++XTV(VADD_VI, vadd_vi, I)
++XTV(VAND_VI, vand_vi, I)
++XTV(VOR_VI, vor_vi, I)
++XTV(VXOR_VI, vxor_vi, I)
++XTV(VSLL_VI, vsll_vi, Q)
++XTV(VSRL_VI, vsrl_vi, Q)
++XTV(VSRA_VI, vsra_vi, Q)
+--- a/llvm/lib/Target/RISCV/RISCVXTVPseudos.td
++++ b/llvm/lib/Target/RISCV/RISCVXTVPseudos.td
+@@ -1353,3 +1353,24 @@
+     }
+   }
+ }
++
++// Integer scalar operands use the group of the vector source.
++let hasSideEffects = 1, mayLoad = 0, mayStore = 0 in
++foreach m = [1, 2, 4, 8] in {
++  defvar RC = !cast<RegisterClass>(!if(!eq(m, 1), "VRNoV0", "VRM"#m#"NoV0"));
++  foreach op = ["ADD", "SUB", "AND", "OR", "XOR", "MIN", "MAX", "MINU",
++                "MAXU", "SLL", "SRL", "SRA", "MUL"] in {
++    defvar shift = !or(!eq(op, "SLL"), !eq(op, "SRL"), !eq(op, "SRA"));
++    defvar pipe = !cond(shift: "WriteVShift", !eq(op, "MUL"): "WriteVIMul",
++                         true: "WriteVIALU");
++    def PseudoXTV_V#op#_VX_M#m : Pseudo<(outs RC:$dst),
++        (ins RC:$src, GPR:$rs, uimm5:$vtype), []>,
++        Sched<[!cast<SchedWrite>(pipe#"X_M"#m)]>;
++    if !or(shift, !eq(op, "ADD"), !eq(op, "AND"), !eq(op, "OR"), !eq(op, "XOR")) then {
++      defvar Imm = !if(shift, uimm5, simm5);
++      def PseudoXTV_V#op#_VI_M#m : Pseudo<(outs RC:$dst),
++          (ins RC:$src, Imm:$imm, uimm5:$vtype), []>,
++          Sched<[!cast<SchedWrite>(pipe#"I_M"#m)]>;
++    }
++  }
++}
+--- a/llvm/lib/Target/RISCV/RISCVXTheadVector071.h
++++ b/llvm/lib/Target/RISCV/RISCVXTheadVector071.h
+@@ -623,6 +623,33 @@
+     Width = SEW;
+     return D;
+   }
++  // Fold scalar operands before emitting a broadcast. Canonicalize only
++  // commutative operations and interpret immediates at the original SEW.
++  unsigned scalarBinary(Instruction *I, unsigned VX, unsigned VI, bool Commute,
++                        bool Shift) {
++    Value *A = I->getOperand(0), *X = getSplatValue(I->getOperand(1));
++    if (!X && Commute) {
++      X = getSplatValue(A);
++      A = I->getOperand(1);
++    }
++    if (!X || isa<UndefValue>(X) || !X->getType()->isIntegerTy(SEW))
++      return 0;
++    unsigned L = emit(A);
++    if (!L)
++      return 0;
++    unsigned D = alloc();
++    if (auto *C = dyn_cast<ConstantInt>(X);
++        VI && C &&
++        (Shift ? isUInt<5>(C->getZExtValue()) : isInt<5>(C->getSExtValue()))) {
++      record(VI, D, L, unsigned(C->getSExtValue()));
++      return D;
++    }
++    unsigned S = input(X);
++    if (!S)
++      return 0;
++    record(VX, D, L, S);
++    return D;
++  }
+   unsigned build(Value *V) {
+     if (auto *LI = dyn_cast<LoadInst>(V))
+       return load(LI);
+@@ -770,7 +797,8 @@
+         if (!C906Rotate || I->getOperand(0) != I->getOperand(1) ||
+             I->getType() != Ty || !Ty->getScalarType()->isIntegerTy())
+           return 0;
+-        auto *Shift = dyn_cast_or_null<ConstantInt>(getSplatValue(I->getOperand(2)));
++        auto *Shift =
++            dyn_cast_or_null<ConstantInt>(getSplatValue(I->getOperand(2)));
+         if (!Shift)
+           return 0;
+         unsigned L = Shift->getZExtValue() % SEW;
+@@ -781,7 +809,8 @@
+           L = SEW - L;
+         auto splat = [&](unsigned N) {
+           unsigned X = input(ConstantInt::get(Ty->getScalarType(), N));
+-          if (!X) return 0u;
++          if (!X)
++            return 0u;
+           unsigned V = alloc();
+           scalarOp(87, 4, 47, V, X);
+           return V;
+@@ -790,9 +819,9 @@
+         if (!Left || !Right)
+           return 0;
+         unsigned Lo = alloc(), Hi = alloc(), D = alloc();
+-        vv(Lo,A,Left,37);
+-        vv(Hi,A,Right,40);
+-        vv(D,Lo,Hi,10);
++        vv(Lo, A, Left, 37);
++        vv(Hi, A, Right, 40);
++        vv(D, Lo, Hi, 10);
+         return D;
+       }
+       case Intrinsic::umin:
+@@ -857,6 +886,48 @@
+       break;
+     default:
+       return 0;
++    }
++    if (I->getType()->getScalarType()->isIntegerTy() && !Unary && !FMA &&
++        (getSplatValue(I->getOperand(1)) ||
++         (I->isCommutative() && getSplatValue(I->getOperand(0))))) {
++      switch (G * 64 + F) {
++      case 0:
++        return scalarBinary(I, Intrinsic::xtheadvector_vadd_vx,
++                            Intrinsic::xtheadvector_vadd_vi, true, false);
++      case 2:
++        return scalarBinary(I, Intrinsic::xtheadvector_vsub_vx, 0, false,
++                            false);
++      case 9:
++        return scalarBinary(I, Intrinsic::xtheadvector_vand_vx,
++                            Intrinsic::xtheadvector_vand_vi, true, false);
++      case 10:
++        return scalarBinary(I, Intrinsic::xtheadvector_vor_vx,
++                            Intrinsic::xtheadvector_vor_vi, true, false);
++      case 11:
++        return scalarBinary(I, Intrinsic::xtheadvector_vxor_vx,
++                            Intrinsic::xtheadvector_vxor_vi, true, false);
++      case 37:
++        return scalarBinary(I, Intrinsic::xtheadvector_vsll_vx,
++                            Intrinsic::xtheadvector_vsll_vi, false, true);
++      case 40:
++        return scalarBinary(I, Intrinsic::xtheadvector_vsrl_vx,
++                            Intrinsic::xtheadvector_vsrl_vi, false, true);
++      case 41:
++        return scalarBinary(I, Intrinsic::xtheadvector_vsra_vx,
++                            Intrinsic::xtheadvector_vsra_vi, false, true);
++      case 165:
++        return scalarBinary(I, Intrinsic::xtheadvector_vmul_vx, 0, true, false);
++      case 5:
++        return scalarBinary(I, Intrinsic::xtheadvector_vmin_vx, 0, true, false);
++      case 7:
++        return scalarBinary(I, Intrinsic::xtheadvector_vmax_vx, 0, true, false);
++      case 4:
++        return scalarBinary(I, Intrinsic::xtheadvector_vminu_vx, 0, true,
++                            false);
++      case 6:
++        return scalarBinary(I, Intrinsic::xtheadvector_vmaxu_vx, 0, true,
++                            false);
++      }
+     }
+     unsigned A = emit(I->getOperand(0)), B = Unary ? A : emit(I->getOperand(1));
+     if (!A || !B)
+@@ -915,8 +986,12 @@
+         break;
+       case 'Z':
+         break;
++      case 'H':
++        Args.append({Values[O.A], B.CreateZExtOrTrunc(Inputs[O.B - 1], B.getInt64Ty())});
++        break;
++      case 'Q':
+       case 'I':
+-        Args.append({Values[O.A], B.getInt64(O.B)});
++        Args.append({Values[O.A], B.getInt64(int64_t(int32_t(O.B)))});
+         break;
+       case 'M':
+         Args.append({Values[O.A], Values[O.B], Values[O.C], Values[0]});

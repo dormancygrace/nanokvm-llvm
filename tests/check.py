@@ -43,7 +43,13 @@ for line in sp.check_output(['riscv64-linux-gnu-objdump','-d',p],text=True).spli
   asm.append(f'th.vmv.v.x v{vd},x{x1}')
  else:
   assert sequence
-  asm.append(f'th.v{expected.pop(0)}.vv v{vd},v{v2},v{x1}')
+  name=expected.pop(0)
+  form={0:'vv',2:'vv',3:'vi',4:'vx',6:'vx'}[(x>>12)&7]
+  if kind in ('shl','shr','sar'):assert form=='vi'
+  elif kind=='mask' or (kind=='mix' and name=='add'):assert form=='vx'
+  else:assert form=='vv'
+  rhs={'vv':f'v{x1}','vi':str(x1),'vx':f'x{x1}'}[form]
+  asm.append(f'th.v{name}.{form} v{vd},v{v2},{rhs}')
 assert not sequence
 if sys.argv[2]=='kernel':assert seen=={'xor8'}
 else:assert seen=={name+str(width) for name in names for width in (8,16,32)},seen
