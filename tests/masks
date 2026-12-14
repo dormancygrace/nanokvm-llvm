@@ -12,6 +12,9 @@ for method in reduce prefix off; do
   "$bin/llc" -mtriple=riscv64-linux-gnu -mattr=+xtheadvector,+m,+a,+f,+d,+c \
     -mtune=thead-c906 -verify-machineinstrs -riscv-c906-vlast=$method \
     -filetype=obj "$d/extract.ll" -o extract.o
+  "$bin/llvm-objdump" -d -M no-aliases --disassemble-symbols=wrap extract.o >wrap.dump
+  grep -q '<wrap>:' wrap.dump
+  if grep -Eq 'th\.(vmpopc|viota|vid|vmfirst)\.' wrap.dump; then exit 1; fi
   for level in 2 3; do
     for width in 4 16; do
       "$bin/clang" "${flags[@]}" -O$level -mllvm -force-vector-width=$width \
@@ -22,16 +25,21 @@ for method in reduce prefix off; do
       done
       test "$(grep -c 'th.vmerge.vvm' masked.dump)" = 2
       if [[ $method != off ]]; then
+        grep -q 'th.vlbu.v' masked.dump
+        grep -q 'th.vlhu.v' masked.dump
+        grep -Eq 'th.vmsne.vx.*zero' masked.dump
         test "$(grep -c 'th.vslidedown.vx' masked.dump)" = 2
-        test "$(grep -c 'th.vmpopc.m' masked.dump)" = 4
+        test "$(grep -c 'th.vmpopc.m' masked.dump)" = 6
       fi
       case "$method" in
         reduce)
-          test "$(grep -c 'th.vid.v.*v0.t' masked.dump)" = 4
-          test "$(grep -c 'th.vredmaxu.vs' masked.dump)" = 4 ;;
+          test "$(grep -c 'th.vid.v.*v0.t' masked.dump)" = 6
+          test "$(grep -c 'th.vredmaxu.vs' masked.dump)" = 6 ;;
         prefix)
-          for op in viota.m vmseq.vx vmfirst.m; do
-            test "$(grep -c "th.$op" masked.dump)" = 4
+          if grep -q 'th.vmv.v.x' <(sed -n '/<last>:/,/<last32>:/p' masked.dump); then exit 1; fi
+          test "$(grep -c 'th.vmseq.vx' masked.dump)" = 7
+          for op in viota.m vmfirst.m; do
+            test "$(grep -c "th.$op" masked.dump)" = 6
           done ;;
         off)
           if grep -Eq 'th\.(vmpopc|viota|vid|vmfirst)\.' masked.dump; then exit 1; fi ;;
@@ -43,8 +51,11 @@ for method in reduce prefix off; do
   done
 done
 
-# Check default target settings and the vectorizer's own width choice.
+# Check the default and an explicit reduction at the vectorizer's own width.
 "$bin/clang" "${flags[@]}" -O3 -c "$d/masked.c" -o auto.o
 "$bin/llvm-objdump" -d -M no-aliases auto.o >auto.dump
-test "$(grep -c 'th.vid.v.*v0.t' auto.dump)" = 2
-test "$(grep -c 'th.vredmaxu.vs' auto.dump)" = 2
+if grep -Eq 'th\.(vmpopc|viota|vid|vmfirst)\.' auto.dump; then exit 1; fi
+"$bin/clang" "${flags[@]}" -O3 -mllvm -riscv-c906-vlast=reduce -c "$d/masked.c" -o auto.o
+"$bin/llvm-objdump" -d -M no-aliases auto.o >auto.dump
+test "$(grep -c 'th.vid.v.*v0.t' auto.dump)" = 4
+test "$(grep -c 'th.vredmaxu.vs' auto.dump)" = 4

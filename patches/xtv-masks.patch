@@ -1,6 +1,6 @@
 --- a/llvm/include/llvm/IR/IntrinsicsXTV.td
 +++ b/llvm/include/llvm/IR/IntrinsicsXTV.td
-@@ -82,4 +82,23 @@
+@@ -82,4 +82,24 @@
  def int_xtheadvector_vredmaxu_vs : Intrinsic<[llvm_anyvector_ty], [LLVMMatchType<0>, LLVMMatchType<0>, llvm_i64_ty], [IntrHasSideEffects, ImmArg<ArgIndex<2>>]>;
  def int_xtheadvector_vredmax_vs : Intrinsic<[llvm_anyvector_ty], [LLVMMatchType<0>, LLVMMatchType<0>, llvm_i64_ty], [IntrHasSideEffects, ImmArg<ArgIndex<2>>]>;
  def int_xtheadvector_vfredsum_vs : Intrinsic<[llvm_anyvector_ty], [LLVMMatchType<0>, LLVMMatchType<0>, llvm_i64_ty], [IntrHasSideEffects, ImmArg<ArgIndex<2>>]>;
@@ -13,9 +13,10 @@
 +def int_xtheadvector_vslidedown_vx : Intrinsic<[llvm_anyvector_ty],
 +    [LLVMMatchType<0>, llvm_i64_ty, llvm_i64_ty],
 +    [IntrHasSideEffects, ImmArg<ArgIndex<2>>]>;
-+def int_xtheadvector_vmseq_vx : Intrinsic<[llvm_nxv8i1_ty],
-+    [llvm_anyvector_ty, llvm_i64_ty, llvm_i64_ty],
-+    [IntrHasSideEffects, ImmArg<ArgIndex<2>>]>;
++foreach op = ["vmseq_vx", "vmsne_vx"] in
++  def int_xtheadvector_#op : Intrinsic<[llvm_nxv8i1_ty],
++      [llvm_anyvector_ty, llvm_i64_ty, llvm_i64_ty],
++      [IntrHasSideEffects, ImmArg<ArgIndex<2>>]>;
 +def int_xtheadvector_vmu_id_v : Intrinsic<[llvm_anyvector_ty],
 +    [LLVMMatchType<0>, llvm_nxv8i1_ty, llvm_i64_ty],
 +    [IntrHasSideEffects, ImmArg<ArgIndex<2>>]>;
@@ -47,7 +48,7 @@
            report_fatal_error("invalid XTheadVector signed immediate");
 --- a/llvm/lib/Target/RISCV/RISCVXTV.def
 +++ b/llvm/lib/Target/RISCV/RISCVXTV.def
-@@ -81,3 +81,25 @@
+@@ -81,3 +81,26 @@
  XTV(VREDMAXU_VS, vredmaxu_vs, R)
  XTV(VREDMAX_VS, vredmax_vs, R)
  XTV(VFREDSUM_VS, vfredsum_vs, R)
@@ -57,6 +58,7 @@
 +XTV(VIOTA_M, viota_m, J)
 +XTV(VSLIDEDOWN_VX, vslidedown_vx, H)
 +XTV(VMSEQ_VX, vmseq_vx, Y)
++XTV(VMSNE_VX, vmsne_vx, Y)
 +
 +// Mask-undisturbed operations have a tied passthrough on the pseudo.
 +#ifndef XTV_MU
@@ -119,13 +121,13 @@
          if (Sat || RTZ)
 --- /dev/null
 +++ b/llvm/lib/Target/RISCV/RISCVXTVLast.h
-@@ -0,0 +1,268 @@
+@@ -0,0 +1,290 @@
 +// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 +// Included in the C906 lowering pass's anonymous namespace.
 +
 +enum class LastMethod { Off, Reduce, Prefix };
 +static cl::opt<LastMethod> C906Last(
-+    "riscv-c906-vlast", cl::Hidden, cl::init(LastMethod::Reduce),
++    "riscv-c906-vlast", cl::Hidden, cl::init(LastMethod::Off),
 +    cl::desc("Find the last active XTheadVector lane"),
 +    cl::values(clEnumValN(LastMethod::Off, "off", "Use generic lowering"),
 +               clEnumValN(LastMethod::Reduce, "reduce",
@@ -173,12 +175,10 @@
 +            : W == 16 ? xtheadvector_vlhu_v
 +                      : xtheadvector_vlwu_v;
 +  Value *Data = B.CreateIntrinsic(ID, {T}, {Load->getPointerOperand(), Mode});
-+  Value *Zero =
-+      B.CreateIntrinsic(xtheadvector_vmv_v_x, {T}, {B.getInt64(0), Mode});
 +  Value *Mask = B.CreateIntrinsic(Cmp->getPredicate() == ICmpInst::ICMP_EQ
-+                                      ? xtheadvector_vmseq_vv
-+                                      : xtheadvector_vmsne_vv,
-+                                  {T}, {Data, Zero, Mode});
++                                      ? xtheadvector_vmseq_vx
++                                      : xtheadvector_vmsne_vx,
++                                  {T}, {Data, B.getInt64(0), Mode});
 +  Value *Count = B.CreateIntrinsic(xtheadvector_vmpopc_m, {}, {Mask, Mode});
 +  Value *Any = B.CreateIsNotNull(Count);
 +  Value *Index;
@@ -193,6 +193,8 @@
 +    Index = B.CreateSub(Past, B.getInt64(1));
 +  } else {
 +    // RVV 0.7.1 keeps masked-off elements of the old destination.
++    Value *Zero =
++        B.CreateIntrinsic(xtheadvector_vmv_v_x, {T}, {B.getInt64(0), Mode});
 +    Value *IDs =
 +        B.CreateIntrinsic(xtheadvector_vmu_id_v, {T}, {Zero, Mask, Mode});
 +    // Lane zero is zero whether masked or active. Reuse it as the seed so
@@ -244,10 +246,36 @@
 +  return true;
 +}
 +
++// Build once, and only if a candidate needs a trip-count proof. Finish
++// all such queries before rewriting IR so cached SCEVs never go stale.
++struct LastAnalyses {
++  DominatorTree DT;
++  LoopInfo LI;
++  AssumptionCache AC;
++  ScalarEvolution SE;
++  LastAnalyses(Function &F, TargetLibraryInfo &TLI)
++      : DT(F), LI(DT), AC(F), SE(F, TLI, AC, DT, LI) {}
++};
++
 +// Recognize the two closed recurrences produced for "if (a[i]) last = i".
 +// An unsigned max of the final per-lane indices represents the last match
 +// only while the index sequence is increasing. Check even hand-written IR.
-+static bool increasingIndices(PHINode &IV, unsigned K, unsigned N) {
++static bool increasingIndices(IntrinsicInst &Red, TargetLibraryInfo &TLI,
++                              std::optional<LastAnalyses> &Analyses) {
++  auto *Select = dyn_cast<SelectInst>(Red.getArgOperand(0));
++  if (!Select || !Select->hasNUses(2))
++    return false;
++  auto *Phi = dyn_cast<PHINode>(Select->getTrueValue());
++  auto *VT = dyn_cast<FixedVectorType>(Select->getType());
++  if (!Phi || !VT || Phi->getParent() != Select->getParent() ||
++      Phi->getNumIncomingValues() != 2)
++    return false;
++  PHINode &IV = *Phi;
++  int K = IV.getBasicBlockIndex(IV.getParent());
++  unsigned N = VT->getNumElements(), E = VT->getScalarSizeInBits();
++  if (K < 0 || !is_contained({32u, 64u}, E) || N > 1024 / E ||
++      !isPowerOf2_32(N))
++    return false;
 +  auto *Start = dyn_cast<Constant>(IV.getIncomingValue(1 - K));
 +  auto *Next = dyn_cast<BinaryOperator>(IV.getIncomingValue(K));
 +  if (!Start || !Next || !IV.hasNUses(2) || !Next->hasOneUse() ||
@@ -265,18 +293,13 @@
 +    return true;
 +
 +  // A narrow vector induction can lack nuw despite a bounded scalar count.
-+  Function &F = *IV.getFunction();
-+  DominatorTree DT(F);
-+  LoopInfo LI(DT);
-+  Loop *L = LI.getLoopFor(IV.getParent());
++  if (!Analyses)
++    Analyses.emplace(*IV.getFunction(), TLI);
++  Loop *L = Analyses->LI.getLoopFor(IV.getParent());
 +  if (!L || L->getHeader() != IV.getParent() || L->getNumBlocks() != 1)
 +    return false;
-+  AssumptionCache AC(F);
-+  TargetLibraryInfoImpl Impl(F.getParent()->getTargetTriple());
-+  TargetLibraryInfo TLI(Impl, &F);
-+  ScalarEvolution SE(F, TLI, AC, DT, LI);
 +  auto *Backedges =
-+      dyn_cast<SCEVConstant>(SE.getConstantMaxBackedgeTakenCount(L));
++      dyn_cast<SCEVConstant>(Analyses->SE.getConstantMaxBackedgeTakenCount(L));
 +  return Backedges && Backedges->getAPInt().getActiveBits() + Log2_32(N) <=
 +                          IV.getType()->getScalarSizeInBits();
 +}
@@ -329,8 +352,7 @@
 +  auto *Test = dyn_cast<ICmpInst>(*Bits->user_begin());
 +  unsigned N = VT->getNumElements(), E = VT->getScalarSizeInBits();
 +  if (!Test || Test->getParent() != Exit || !Test->isEquality() ||
-+      !match(Test->getOperand(1), m_Zero()) || !is_contained({32u, 64u}, E) ||
-+      N > 1024 / E || !increasingIndices(*IV, K, N))
++      !match(Test->getOperand(1), m_Zero()))
 +    return false;
 +
 +  LastLane L = emitLast(*Step, Cmp, E, ST);
@@ -366,17 +388,19 @@
 +  return true;
 +}
 +
-+static bool lowerC906Last(Function &F, const RISCVSubtarget &ST) {
-+  if (C906Last == LastMethod::Off)
-+    return false;
-+  SmallVector<WeakTrackingVH> Work;
++static bool lowerC906Last(Function &F, const RISCVSubtarget &ST,
++                          TargetLibraryInfo &TLI) {
++  SmallVector<WeakVH> Work;
++  std::optional<LastAnalyses> Analyses;
 +  for (auto &BB : F)
 +    for (auto &I : BB)
 +      if (auto *II = dyn_cast<IntrinsicInst>(&I))
 +        if (II->getIntrinsicID() ==
 +                Intrinsic::experimental_vector_extract_last_active ||
-+            II->getIntrinsicID() == Intrinsic::vector_reduce_umax)
++            (II->getIntrinsicID() == Intrinsic::vector_reduce_umax &&
++             increasingIndices(*II, TLI, Analyses)))
 +          Work.emplace_back(II);
++  Analyses.reset();
 +  bool Changed = false;
 +  for (auto &Handle : Work)
 +    if (auto *I = dyn_cast_if_present<IntrinsicInst>(Handle)) {
@@ -390,7 +414,7 @@
 +}
 --- a/llvm/lib/Target/RISCV/RISCVXTVPseudos.td
 +++ b/llvm/lib/Target/RISCV/RISCVXTVPseudos.td
-@@ -1315,3 +1315,33 @@
+@@ -1315,3 +1315,35 @@
  def PseudoXTV_VFREDSUM_VS_M8 : Pseudo<(outs VRM8NoV0:$dst), (ins VRM8NoV0:$s0, VRM8NoV0:$s1, uimm5:$vtype), []>, Sched<[WriteVIRedV_From_M8_E32]> {
    let hasSideEffects = 1; let mayLoad = 0; let mayStore = 0;
  }
@@ -407,8 +431,10 @@
 +  def PseudoXTV_VSLIDEDOWN_VX_M#m : Pseudo<(outs RC:$dst),
 +      (ins RC:$src, GPR:$offset, uimm5:$vtype), []>,
 +      Sched<[!cast<SchedWrite>("WriteVSlideDownX_M"#m)]>;
-+  def PseudoXTV_VMSEQ_VX_M#m : Pseudo<(outs VMV0:$dst),
-+      (ins RC:$src, GPR:$rs, uimm5:$vtype), []>, Sched<[!cast<SchedWrite>("WriteVICmpX_M"#m)]>;
++  foreach op = ["VMSEQ", "VMSNE"] in
++    def PseudoXTV_#op#_VX_M#m : Pseudo<(outs VMV0:$dst),
++        (ins RC:$src, GPR:$rs, uimm5:$vtype), []>,
++        Sched<[!cast<SchedWrite>("WriteVICmpX_M"#m)]>;
 +
 +  let Constraints = "$dst = $old" in {
 +    def PseudoXTV_VID_V_MU_M#m : Pseudo<(outs RC:$dst),
@@ -508,15 +534,33 @@
      auto *C = dyn_cast<CmpInst>(I->getCondition());
      if (!C || !C->getType()->isVectorTy())
        return 0;
-@@ -467,6 +519,20 @@
+@@ -466,7 +518,43 @@
+     default:
        return 0;
      }
++    size_t Start = Ops.size();
      unsigned A = emit(C->getOperand(Swap)), B = emit(C->getOperand(!Swap));
 +    // Emit all subtrees before defining v0. Nested selects may use it too.
 +    auto *Op = Outer ? Outer : dyn_cast<BinaryOperator>(I->getTrueValue());
 +    if (Op && (Outer || Op->hasOneUse()) && isa<ICmpInst>(C) &&
 +        maskedOp(Op->getOpcode()) && valid(Op->getType())) {
++      size_t End = Ops.size();
 +      unsigned Old = emit(Outer ? Op->getOperand(!Side) : I->getFalseValue());
++      // Fill the m1 splat-to-use delay in the predicate with the independent
++      // passthrough splat. Only move a new scalar broadcast of the same type.
++      if (M == 1 && Ops.size() == End + 1 &&
++          Ops.back().ID == Intrinsic::xtheadvector_vmv_v_x) {
++        for (size_t J = Start + 1; J < End; ++J) {
++          const Operation &Splat = Ops[J - 1], &Use = Ops[J];
++          if (Splat.ID == Intrinsic::xtheadvector_vmv_v_x &&
++              Splat.M == Ops.back().M && Splat.E == Ops.back().E &&
++              (Use.D == A || Use.D == B) &&
++              (Use.A == Splat.D || Use.B == Splat.D)) {
++            std::rotate(Ops.begin() + J, Ops.begin() + End, Ops.end());
++            break;
++          }
++        }
++      }
 +      unsigned LHS = Outer ? Old : emit(Op->getOperand(0));
 +      unsigned RHS = emit(Outer ? I->getTrueValue() : Op->getOperand(1));
 +      if (!A || !B || !Old || !LHS || !RHS)
@@ -526,10 +570,15 @@
 +      record(maskedOp(Op->getOpcode()), D, Old, LHS, RHS);
 +      return D;
 +    }
++    // The caller is building the entire outer expression. Returning a
++    // plain merge would silently drop the binary operation. Reject the
++    // whole plan on failure and leave the original IR to LLVM.
++    if (Outer)
++      return 0;
      unsigned T = emit(I->getOperand(Inv ? 2 : 1)),
               N = emit(I->getOperand(Inv ? 1 : 2));
      if (!A || !B || !T || !N)
-@@ -545,6 +611,12 @@
+@@ -545,6 +633,12 @@
      auto *I = dyn_cast<Instruction>(V);
      if (!I || I->getParent() != Store.getParent())
        return 0;
@@ -542,7 +591,7 @@
      if (M >= 2 &&
          (I->getOpcode() == Instruction::Mul ||
           I->getOpcode() == Instruction::Add ||
-@@ -817,6 +889,9 @@
+@@ -817,6 +911,9 @@
          break;
        case 'I':
          Args.append({Values[O.A], B.getInt64(O.B)});
@@ -552,20 +601,34 @@
          break;
        case 'A':
        case 'G':
-@@ -1512,6 +1587,8 @@
+@@ -1519,13 +1616,19 @@
+     return true;
+   }
  };
- } // namespace
-
-+#include "RISCVXTVLast.h"
+-} // namespace
++} // namespace (C906Strip)
 +
++#include "RISCVXTVLast.h"
+
  struct C906V071Pass final : FunctionPass {
    static char ID;
    RISCVTargetMachine &TM;
-@@ -1541,6 +1618,7 @@
+   explicit C906V071Pass(RISCVTargetMachine &TM) : FunctionPass(ID), TM(TM) {}
+   StringRef getPassName() const override { return "C906 XTheadVector 0.7.1"; }
++  void getAnalysisUsage(AnalysisUsage &AU) const override {
++    if (C906Last != LastMethod::Off)
++      AU.addRequired<TargetLibraryInfoWrapperPass>();
++  }
+   bool runOnFunction(Function &F) override {
+     const RISCVSubtarget &ST = *TM.getSubtargetImpl(F);
+     if (ST.hasVendorXTHeadVector() && ST.hasVInstructions()) {
+@@ -1550,6 +1653,9 @@
      bool Changed = false;
      for (StoreInst *S : Stores)
        Changed |= C906Tree(*S, ST).lower(*S);
-+    Changed |= lowerC906Last(F, ST);
++    if (C906Last != LastMethod::Off)
++      Changed |= lowerC906Last(
++          F, ST, getAnalysis<TargetLibraryInfoWrapperPass>().getTLI(F));
      SmallVector<IntrinsicInst *> Reds;
      for (auto &BB : F)
        for (auto &I : BB)

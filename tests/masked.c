@@ -17,6 +17,22 @@ int last32(const U *a, U n) {
   return last;
 }
 
+int last8(const unsigned char *a, U n) {
+  int last = -1;
+  for (U i = 0; i < n; ++i)
+    if (a[i])
+      last = i;
+  return last;
+}
+
+int last16(const unsigned short *a, U n) {
+  int last = -1;
+  for (U i = 0; i < n; ++i)
+    if (a[i])
+      last = i;
+  return last;
+}
+
 #define TEST(name, expr, old)                                                  \
   void name(U *restrict d, const U *a, const U *b, U n) {                      \
     for (U i = 0; i < n; ++i)                                                  \

@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 typedef unsigned U;
 extern long last(const U *, unsigned long);
+extern int last8(const unsigned char *, U);
+extern int last16(const unsigned short *, U);
 extern int last32(const U *, U);
 extern int extract(const U *, const U *, int);
 extern int extract16(const U *, const U *, int);
@@ -8,11 +10,17 @@ extern int before_store(U *, const U *, int);
 static U a[100], b[100], d[100];
 
 static int check(U n) {
+  static unsigned char x[100];
+  static unsigned short y[100];
   int want = -1;
-  for (U i = 0; i < n; ++i)
+  for (U i = 0; i < n; ++i) {
+    x[i] = a[i] ? 0x80 : 0;
+    y[i] = a[i] ? 0x8000 : 0;
     if (a[i])
       want = i;
-  return last(a, n) != want || last32(a, n) != want;
+  }
+  return last(a, n) != want || last32(a, n) != want ||
+         last8(x, n) != want || last16(y, n) != want;
 }
 
 int main(void) {

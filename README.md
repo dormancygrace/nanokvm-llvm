@@ -56,7 +56,7 @@ authentication or nonce management.
 | sched | LMUL selection, VL reuse and scalar scheduling |
 | stride | Strided vector load and store intrinsics and pseudos |
 | five | Optional grouped loops, instruction balance and epilogue generation |
-| xtv-correctness | Nonzero XOR seeds, register overlap diagnostics and vendor CSR names |
+| xtv-correctness | Repeated XOR and sum seeds, register overlap diagnostics and vendor CSR names |
 | xtv-masks | Mask-undisturbed integer operations and last-active-lane lowering |
 
 The grouped pass is disabled by default. Set `-mllvm -riscv-c906-group-blocks=4`
@@ -76,8 +76,9 @@ and shifts. A conditional operand can fold when its inactive value is
 neutral for that operation and operand order. Conditional memory accesses
 stay subject to the normal LLVM legality checks.
 
-For a vectorized loop such as the following, the pass can compute the last
-matching index per full group and carry the last successful result forward.
+With last-lane lowering enabled, the pass can compute the last
+matching index per full group in vectorized loops like this one. It carries
+the last successful result forward across empty groups.
 
 ```c
 long last(const unsigned *a, unsigned long n) {
@@ -99,9 +100,9 @@ Unsupported shapes keep generic lowering.
 
 | Clang option | Last-lane implementation |
 | --- | --- |
-| `-mllvm -riscv-c906-vlast=reduce` (default) | Zero the destination, issue masked `th.vid.v` and reduce with unsigned maximum |
+| `-mllvm -riscv-c906-vlast=reduce` | Zero the destination, issue masked `th.vid.v` and reduce with unsigned maximum |
 | `-mllvm -riscv-c906-vlast=prefix` | Find the first exclusive prefix equal to the population count, using VL when no such prefix exists |
-| `-mllvm -riscv-c906-vlast=off` | Keep generic last-lane lowering |
+| `-mllvm -riscv-c906-vlast=off` (default) | Keep generic last-lane lowering |
 
 These are instruction sequences. RVV 0.7.1 has no dedicated `vlast.m`.
 For a directly loaded integer data vector the pass slides the selected
@@ -111,7 +112,11 @@ ignores LMUL. The algorithms follow Think In Geek's
 [discussion of prefix counts](https://thinkingeek.com/2026/05/28/compute-vlast-part-1/),
 [proof](https://thinkingeek.com/2026/05/30/compute-vlast-part-2/) and
 [mask-undisturbed reduction](https://thinkingeek.com/2026/06/06/compute-vlast-part-3/).
-The default is an implementation choice pending comparison on hardware.
+On NanoKVM PCIe the default width of two 64-bit lanes made both methods
+slower than generic lowering in the loop above. Both improved throughput
+at 16 lanes. For a hot loop, try `#pragma clang loop vectorize_width(16)`
+immediately before the loop with each method and measure the result on
+representative inputs. The last-lane flag does not control masked arithmetic.
 
 ## Validation
 

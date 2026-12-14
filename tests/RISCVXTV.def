@@ -87,6 +87,7 @@ XTV(VMFIRST_M, vmfirst_m, P)
 XTV(VIOTA_M, viota_m, J)
 XTV(VSLIDEDOWN_VX, vslidedown_vx, H)
 XTV(VMSEQ_VX, vmseq_vx, Y)
+XTV(VMSNE_VX, vmsne_vx, Y)
 
 // Mask-undisturbed operations have a tied passthrough on the pseudo.
 #ifndef XTV_MU
