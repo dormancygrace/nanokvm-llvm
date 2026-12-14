@@ -2,7 +2,7 @@
 import re, subprocess as sp, sys
 from pathlib import Path
 ops=re.findall(r'^XTV(?:_MU)?\((\w+), (\w+), (\w+)\)', Path(__file__).with_name('RISCVXTV.def').read_text(), re.M)
-assert len(ops)==143
+assert len(ops)==144
 mask='<vscale x 8 x i1>'
 def group(m):return f'<vscale x {8*m} x i8>'
 def suffix(m):return f'nxv{8*m}i8'

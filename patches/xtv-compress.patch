@@ -1,0 +1,82 @@
+--- a/llvm/include/llvm/IR/IntrinsicsXTV.td
++++ b/llvm/include/llvm/IR/IntrinsicsXTV.td
+@@ -148,6 +148,10 @@
+ def int_xtheadvector_vfredmax_vs : Intrinsic<[llvm_anyvector_ty],
+     [LLVMMatchType<0>, LLVMMatchType<0>, llvm_i64_ty],
+     [IntrHasSideEffects, ImmArg<ArgIndex<2>>]>;
++// The packed prefix is defined. Remaining lanes are unspecified.
++def int_xtheadvector_vcompress_vm : Intrinsic<[llvm_anyvector_ty],
++    [LLVMMatchType<0>, llvm_nxv8i1_ty, llvm_i64_ty],
++    [IntrHasSideEffects, ImmArg<ArgIndex<2>>]>;
+ def int_xtheadvector_vslidedown_vx : Intrinsic<[llvm_anyvector_ty],
+     [LLVMMatchType<0>, llvm_i64_ty, llvm_i64_ty],
+     [IntrHasSideEffects, ImmArg<ArgIndex<2>>]>;
+--- a/llvm/lib/Target/RISCV/RISCVSchedC906.td
++++ b/llvm/lib/Target/RISCV/RISCVSchedC906.td
+@@ -172,6 +172,8 @@
+     def : C906Pipe<!cast<SchedWrite>("WriteVFRedMinMaxV_From_M"#m#"_E"#e),
+                    !add(c,3), C906VA, c>;
+   }
++// Measured full masks at all SEWs. 3, 10, 36, 136 cycles for m1..m8.
++def : InstRW<[WriteVCompressV_M1_E32], (instrs TH_VCOMPRESS_VM)>;
+ def : InstRW<[WriteVFDivV_M1_E32], (instrs TH_VFDIV_VV, TH_VFSQRT_V)>;
+ foreach m = [1,2,4,8] in {
+   defvar mx = "_M"#m;
+--- a/llvm/lib/Target/RISCV/RISCVXTV.def
++++ b/llvm/lib/Target/RISCV/RISCVXTV.def
+@@ -149,3 +149,4 @@
+ XTV(VMULHSU_VX, vmulhsu_vx, H)
+ XTV(VFREDMIN_VS, vfredmin_vs, R)
+ XTV(VFREDMAX_VS, vfredmax_vs, R)
++XTV(VCOMPRESS_VM, vcompress_vm, D)
+--- a/llvm/lib/Target/RISCV/RISCVXTVPseudos.td
++++ b/llvm/lib/Target/RISCV/RISCVXTVPseudos.td
+@@ -1462,3 +1462,13 @@
+           Sched<[!cast<SchedWrite>("WriteVFRedMinMaxV_From_M"#m#"_E"#e)]>;
+   }
+ }
++
++// The destination must not overlap the source group or the mask.
++let hasSideEffects = 1, mayLoad = 0, mayStore = 0,
++    Constraints = "@earlyclobber $dst" in
++foreach m = [1, 2, 4, 8] in {
++  defvar RC = !cast<RegisterClass>(!if(!eq(m, 1), "VRNoV0", "VRM"#m#"NoV0"));
++  def PseudoXTV_VCOMPRESS_VM_M#m : Pseudo<(outs RC:$dst),
++      (ins RC:$src, VMV0:$mask, uimm5:$vtype), []>,
++      Sched<[!cast<SchedWrite>("WriteVCompressV_M"#m#"_E32")]>;
++}
+--- a/llvm/lib/Target/RISCV/RISCVXTheadVector071.h
++++ b/llvm/lib/Target/RISCV/RISCVXTheadVector071.h
+@@ -865,12 +865,31 @@
+            D, Base, Off);
+     return D;
+   }
++  // Only the packed prefix has defined values in the machine operation.
++  // Leave a defined passthrough, including zero fill, to generic lowering.
++  unsigned compress(IntrinsicInst *I) {
++    auto *Cmp = dyn_cast<ICmpInst>(I->getArgOperand(1));
++    if (!Cmp || !Cmp->isEquality() || !valid(Cmp->getOperand(0)->getType()) ||
++        !isa<UndefValue>(I->getArgOperand(2)))
++      return 0;
++    unsigned Data = emit(I->getArgOperand(0));
++    unsigned A = emit(Cmp->getOperand(0)), B = emit(Cmp->getOperand(1));
++    if (!Data || !A || !B)
++      return 0;
++    vv(0, A, B, Cmp->getPredicate() == ICmpInst::ICMP_EQ ? 24 : 25);
++    unsigned D = alloc();
++    record(Intrinsic::xtheadvector_vcompress_vm, D, Data, 0);
++    return D;
++  }
+   unsigned build(Value *V) {
+     if (auto *LI = dyn_cast<LoadInst>(V))
+       return load(LI);
+-    if (auto *II = dyn_cast<IntrinsicInst>(V))
++    if (auto *II = dyn_cast<IntrinsicInst>(V)) {
+       if (II->getIntrinsicID() == Intrinsic::masked_gather)
+         return indexed(II);
++      if (II->getIntrinsicID() == Intrinsic::experimental_vector_compress)
++        return compress(II);
++    }
+     if (auto *Z = dyn_cast<ZExtInst>(V))
+       if (auto *II = dyn_cast<IntrinsicInst>(Z->getOperand(0)))
+         return indexed(II);

@@ -235,3 +235,8 @@ Floating extrema reductions require reassociation, no NaNs and no signed
 zeros on both the loop step and reduction. Supported loops carry vector
 min/max values and reduce once at the exit. Strict FP code stays on the
 existing path.
+
+`llvm.experimental.vector.compress` can use `th.vcompress.vm` for same-width
+integer equality masks and a poison or undef passthrough. Only the packed prefix is
+defined. An explicit fill value stays on the generic path. The measured
+cost grows from 3 to 136 cycles between m1 and m8.
