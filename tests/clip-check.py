@@ -36,11 +36,13 @@ for key, value in [('vectorize.width', 16), ('interleave.count', 1)]:
     for loop in loops:
         assert re.search(rf'^{loop} = distinct .*{tag}\b', dump, re.M)
 
-# Exercise hoistSat independently of the vectorizer. A call or a second
-# saturating instruction must keep each CSR pair next to its operation.
+# A call prevents hoisting. Two operations with identical rounding can
+# share state outside the loop, unless a barrier separates them.
 v, w = '<vscale x 8 x i8>', '<vscale x 16 x i8>'
 op = f'call {v} @llvm.xtheadvector.vnclip.vi.nxv8i8.nxv16i8({w} %x, i64 3, i64 0)'
-for extra, count in [('call void @barrier()', 1), ('%other = ' + op, 2)]:
+for extra, count, share in [('call void @barrier()', 1, False),
+                            ('%other = ' + op, 2, True),
+                            ('call void @barrier()\n  %other = ' + op, 2, False)]:
     ir = f"""declare void @barrier()
 define void @loop(ptr %a, i64 %n) {{
 entry:
@@ -59,8 +61,12 @@ exit:
     asm = sp.check_output([llc, '-mtriple=riscv64', '-mattr=+xtheadvector,+m,+a,+f,+d,+c',
                            '-mtune=thead-c906', '-verify-machineinstrs', '-o', '-'],
                           input=ir, text=True)
-    assert asm.count('th.vxsat') == asm.count('th.vxrm') == 2 * count, asm
+    assert asm.count('th.vxsat') == asm.count('th.vxrm') == (2 if share else 2 * count), asm
     assert asm.count('th.vnclip.vi') == count, asm
+    if share:
+        assert asm.index('csrrwi') < asm.index('.LBB', asm.index('csrrwi')) < asm.index('th.vnclip.vi')
+        assert asm.rindex('th.vnclip.vi') < asm.index('csrw\tth.vxrm')
+        continue
     assert len(re.findall(r'csrrwi[^\n]+\s+th\.vnclip\.vi[^\n]+\s+csrw\s+th.vxrm,', asm)) == count, asm
 
 # A wrapping 2E bias cannot be replaced by a rounded clip.

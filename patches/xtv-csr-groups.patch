@@ -1,0 +1,132 @@
+diff --git a/llvm/lib/Target/RISCV/RISCVXTVExpand.h b/llvm/lib/Target/RISCV/RISCVXTVExpand.h
+index 6f23c10..a21323e 100644
+--- a/llvm/lib/Target/RISCV/RISCVXTVExpand.h
++++ b/llvm/lib/Target/RISCV/RISCVXTVExpand.h
+@@ -11,7 +11,7 @@ namespace llvm {
+ namespace {
+ static cl::opt<cl::boolOrDefault> C906VL(
+     "riscv-c906-reuse-vl", cl::Hidden, cl::init(cl::boolOrDefault::BOU_UNSET),
+-    cl::desc("Reuse full-length XTheadVector configurations (default: scans only)"));
++    cl::desc("Reuse full-length XTheadVector configurations (default: scans and shared saturation loops)"));
+ static cl::opt<bool>
+     C906Mix("riscv-c906-mix", cl::Hidden, cl::init(false),
+             cl::desc("Fill XTheadVector dependency gaps with GPR operations"));
+@@ -38,9 +38,11 @@ class XTVExpand : public MachineFunctionPass {
+   // two CSR saves and matching restores. Reuse those saves
+   // only through a single-entry self loop with a private exit and dead
+   // scratch registers. Unrecognized instruction sequences stay local.
+-  static void hoistSat(MachineInstr &Op, bool RNU,
+-                       const TargetRegisterInfo &TRI) {
+-    auto &BB = *Op.getParent();
++  using SatOp = std::pair<MachineInstr *, bool>;
++  static void hoistSat(ArrayRef<SatOp> Ops, const TargetRegisterInfo &TRI,
++                       SmallPtrSetImpl<MachineBasicBlock *> &Shared) {
++    auto [Op, RNU] = Ops.front();
++    auto &BB = *Op->getParent();
+     auto Unsafe = [](const MachineBasicBlock &B) {
+       return B.isEHPad() || B.hasAddressTaken() ||
+              B.isInlineAsmBrIndirectTarget() || &B == &B.getParent()->front();
+@@ -65,13 +67,20 @@ class XTVExpand : public MachineFunctionPass {
+     for (auto R : Scratch)
+       if (BB.isLiveIn(R) || Exit->isLiveIn(R))
+         return;
+-    auto It = Op.getIterator();
+     unsigned Count = RNU ? 2 : 1;
+-    auto Save = std::prev(It, Count), Restore = std::next(It);
++    // Inspect only bundles created in this expansion. A common RNU
++    // contract makes sticky saturation unobservable between operations.
++    SmallPtrSet<MachineInstr *, 16> Members;
++    for (auto [MI, Round] : Ops) {
++      if (Round != RNU)
++        return;
++      auto It = MI->getIterator();
++      for (auto J = std::prev(It, Count), E = std::next(It, Count + 1);
++           J != E; ++J)
++        Members.insert(&*J);
++    }
+     for (auto &I : BB) {
+-      if (&I == &Op || &I == &*Save || &I == &*Restore ||
+-          (RNU && (&I == &*std::next(Save) || &I == &*std::next(Restore))) ||
+-          I.isDebugInstr())
++      if (Members.contains(&I) || I.isDebugInstr())
+         continue;
+       if (I.isBundled() || I.isInlineAsm() || I.isCall())
+         return;
+@@ -86,6 +95,19 @@ class XTVExpand : public MachineFunctionPass {
+           !I.isUnconditionalBranch())
+         return;
+     }
++    if (Ops.size() > 1)
++      Shared.insert(&BB);
++    // Validation is complete. Remove later pairs and move the first
++    // save/restore to the unique entry and exit of the loop.
++    for (auto [MI, Round] : Ops.drop_front()) {
++      auto It = MI->getIterator();
++      for (unsigned I = 0; I < Count; ++I) {
++        std::prev(It)->eraseFromParent();
++        std::next(It)->eraseFromParent();
++      }
++    }
++    auto It = Op->getIterator();
++    auto Save = std::prev(It, Count), Restore = std::next(It);
+     Pre->splice(Pre->end(), &BB, Save, It);
+     Exit->splice(Exit->begin(), &BB, Restore, std::next(Restore, Count));
+     for (auto *Block : {&BB, Exit}) {
+@@ -94,11 +116,13 @@ class XTVExpand : public MachineFunctionPass {
+       Block->sortUniqueLiveIns();
+     }
+   }
+-  static bool hoistSelfLoops(MachineFunction &MF, const TargetRegisterInfo &TRI) {
++  static bool hoistSelfLoops(MachineFunction &MF, const TargetRegisterInfo &TRI,
++                             const SmallPtrSetImpl<MachineBasicBlock *> &Shared) {
+     bool Changed = false;
+     for (auto &BB : MF) {
+-      if (BB.isEHPad() || BB.hasAddressTaken() || BB.pred_empty() ||
+-          &BB == &MF.front() || BB.empty())
++      if (BB.isEHPad() || BB.isEHScopeEntry() ||
++          BB.isInlineAsmBrIndirectTarget() || BB.hasAddressTaken() ||
++          BB.pred_empty() || &BB == &MF.front() || BB.empty())
+         continue;
+       auto It = BB.begin();
+       while (It != BB.end() && It->isDebugInstr())
+@@ -117,6 +141,10 @@ class XTVExpand : public MachineFunctionPass {
+       if (Pre == &BB || Pre->succ_size() != 1 || !Pre->isLayoutSuccessor(&BB) ||
+           Pre->getFirstTerminator() != Pre->end())
+         continue;
++      // Shortening ordinary streams or a single vsmul can cost cycles
++      // on PCIe. By default only move VL together with a shared CSR scope.
++      if (C906VL == cl::boolOrDefault::BOU_UNSET && !Shared.contains(&BB))
++        continue;
+       bool Stable = true;
+       for (auto J = std::next(It); J != BB.end(); ++J)
+         if (barrier(*J, TRI)) {
+@@ -166,7 +194,7 @@ class XTVExpand : public MachineFunctionPass {
+   static bool simplifyVL(MachineFunction &MF, const TargetRegisterInfo &TRI,
+                          const SmallPtrSetImpl<MachineInstr *> &MaskConfigs) {
+     bool General = C906VL == cl::boolOrDefault::BOU_TRUE;
+-    bool Changed = General && hoistSelfLoops(MF, TRI);
++    bool Changed = false;
+     SmallVector<MachineInstr *, 8> Erase;
+     // Meet on full-length modes. -2 means not yet reached, -1 means
+     // unknown/conflicting. A block with no local definition is transparent.
+@@ -691,8 +719,18 @@ public:
+       }
+     }
+     if (!BeforeRA && Changed) {
+-      for (auto [Op, RNU] : Saturating)
+-        hoistSat(*Op, RNU, TRI);
++      SmallPtrSet<MachineBasicBlock *, 4> Shared;
++      ArrayRef<SatOp> Pending(Saturating);
++      while (!Pending.empty()) {
++        auto *BB = Pending.front().first->getParent();
++        auto Group = Pending.take_while(
++            [BB](const SatOp &O) { return O.first->getParent() == BB; });
++        hoistSat(Group, TRI, Shared);
++        Pending = Pending.drop_front(Group.size());
++      }
++      if (C906VL == cl::boolOrDefault::BOU_TRUE ||
++          (C906VL == cl::boolOrDefault::BOU_UNSET && !Shared.empty()))
++        hoistSelfLoops(MF, TRI, Shared);
+       if (C906VL == cl::boolOrDefault::BOU_TRUE || !MaskConfigs.empty())
+         simplifyVL(MF, TRI, MaskConfigs);
+       if (C906Mix)
