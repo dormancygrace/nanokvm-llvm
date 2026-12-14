@@ -174,12 +174,13 @@ done
 echo "C906 scalar scan controls PASS"
 # The setup may move only across an unconditional jump with a stable backedge.
 # The CSR case is verifier input only. No CSR write runs on the device.
-for shape in jump csr fallthrough; do
+for shape in jump csr conflict fallthrough; do
   entry='PseudoBR %bb.1'
   latch=''
   expected=0
   case $shape in
     csr) latch='$x0 = CSRRW 3105, $x0'; expected=1 ;;
+    conflict) latch='$x11 = PseudoXTV_VMPOPC_M_M2 $v0, 9'; expected=1 ;;
     fallthrough) entry=''; expected=1 ;;
   esac
   cat >setup.mir <<MIR
@@ -205,4 +206,5 @@ MIR
     /TH_VSETVLI/ && !seen++ { ok = block == "bb." want ":" }
     END { exit !ok }
   ' setup.out || { echo "$shape" >&2; cat setup.out >&2; exit 1; }
+  echo "C906 scan setup $shape PASS"
 done
