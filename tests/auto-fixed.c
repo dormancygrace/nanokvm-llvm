@@ -6,6 +6,12 @@ typedef unsigned short W;
 typedef unsigned N;
 #define SAT(x) ((x) < -128 ? -128 : (x) > 127 ? 127 : (x))
 #define USAT(x) ((x) > 255 ? 255 : (x))
+#ifdef TWO_LOOPS
+void twice(S *restrict d, const short *a, S *restrict e, const short *b, N n) {
+  for (N i = 0; i < n; ++i) d[i] = SAT((a[i] + 4) >> 3);
+  for (N i = 0; i < n; ++i) e[i] = SAT((b[i] + 4) >> 3);
+}
+#else
 #ifdef ORACLE
 #define CHECK(name, T, V, expr)                                                \
   extern void name(T *, const V *, const S *, S, N);                           \
@@ -70,4 +76,5 @@ int main(void) {
          check_clipu() || check_high() || check_plain() || check_add() ||
          check_sub() || check_bias() || check_wrap() || check_bound();
 }
+#endif
 #endif

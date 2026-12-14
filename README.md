@@ -276,6 +276,12 @@ truncation keeps its original lowering. A zero shift needs no rounding
 mode change. Unsigned saturation without a shift keeps the existing
 default vector width because widening it penalizes short inputs.
 
+For a single eligible loop, the `c906-clip-tail` function attribute selects
+LMUL 2 and permits a four-lane epilogue. It applies to all cost queries in
+that function, including straight-line SLP, and persists in emitted IR and
+LTO bitcode. With several loops, only eligible loops get width and
+interleave hints.
+
 The backend preserves `vxrm` and sticky `vxsat`. In simple single-block
 loops with one such instruction, a dedicated entry and exit, and free
 scratch registers, save and restore surround the loop. This also applies
