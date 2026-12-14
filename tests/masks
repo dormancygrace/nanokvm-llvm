@@ -97,7 +97,7 @@ check_prefix() {
   for fn in "$@"; do
     "$bin/llvm-objdump" -d -M no-aliases --disassemble-symbols="$fn" "$obj" >scan.dump
     grep -Eq "th\.vsetvli.*e32, m$lmul" scan.dump
-    for op in vmpopc.m viota.m vmfirst.m; do
+    for op in vmpopc.m vmand.mm viota.m vmfirst.m; do
       test "$(grep -Fc "th.$op" scan.dump)" = 1
     done
   done
@@ -131,6 +131,11 @@ for level in 2 3; do
     grep -Fq "specialized C906 short scan in $fn " short.log
   done
   check_prefix auto.o 4 "${scans[@]}"
+  for fn in "${scans[@]}"; do
+    "$bin/llvm-objdump" -d -M no-aliases --disassemble-symbols="$fn" auto.o >scan.dump
+    test "$(grep -Fc 'th.vsetvli' scan.dump)" = 1
+    if grep -Fq 'th.vmv.v.v' scan.dump; then exit 1; fi
+  done
   "$bin/ld.lld" -static start.o auto-ref.o auto.o generic.o -o "scan$level"
   "$emu" -cpu c906fdv "./scan$level"
   echo "C906 auto last-index O$level PASS"

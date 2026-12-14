@@ -52,6 +52,14 @@ int main(void) {
     if (check(16))
       return 2;
 #ifdef TEST_AUTO
+    // Length 16 now takes the short path. Exercise each mask in a full
+    // vector scan too, followed by an empty group for each polarity.
+    for (U fill = 0; fill <= 1; ++fill) {
+      for (U i = 16; i < 32; ++i)
+        a[i] = fill;
+      if (check(32))
+        return 18;
+    }
     // At each shorter length, visit every low-n-bit mask exactly once.
     for (U n = 15; n && bits < (1u << n); --n)
       if (check(n))
