@@ -8,7 +8,7 @@
  #include "llvm/IR/IRBuilder.h"
  #include "llvm/IR/IntrinsicsXTV.h"
  #include "llvm/IR/PatternMatch.h"
-@@ -58,6 +59,8 @@
+@@ -61,6 +62,8 @@
      C906Auto("riscv-c906-auto-lmul", cl::Hidden, cl::init(false),
               cl::desc("Estimate C906 fixed vector width from IR"));
  unsigned chooseC906LMUL(const Function &F) {
@@ -17,7 +17,7 @@
    if (!C906Auto)
      return getC906LMUL();
    // TTI's register width is queried per function. Estimate the busiest block,
-@@ -111,6 +114,8 @@
+@@ -114,6 +117,8 @@
    return C906Auto ? 128 * chooseC906LMUL(F) : 128;
  }
  bool c906UseShortTail(const Function &F) {
@@ -26,7 +26,7 @@
    if (!C906Auto || F.hasOptSize() || chooseC906LMUL(F) == 1)
      return false;
    // A resumed FindIV epilogue no longer starts at lane zero. The TTI
-@@ -140,6 +145,7 @@
+@@ -143,6 +148,7 @@
  }
 
  namespace {
@@ -34,7 +34,7 @@
  class C906Tree {
    Instruction &Store;
    const RISCVSubtarget &ST;
-@@ -1479,6 +1485,49 @@
+@@ -1482,6 +1488,49 @@
        return false;
      return lower(S);
    }
@@ -84,7 +84,7 @@
    bool lower(StoreInst &S) {
      Value *Old = S.getValueOperand(), *Root = Old;
      // Only directly loaded half operands of these four operations are
-@@ -1497,10 +1546,13 @@
+@@ -1500,10 +1549,13 @@
      unsigned E = Old->getType()->getScalarSizeInBits();
      Value *X = nullptr, *Y = nullptr;
      Intrinsic::ID High = Intrinsic::not_intrinsic;
@@ -99,7 +99,7 @@
          Root = Tr->getOperand(0);
      }
      if (!S.isSimple() || S.getPointerAddressSpace() ||
-@@ -1508,7 +1560,9 @@
+@@ -1511,7 +1563,9 @@
          !setup(Root->getType()))
        return false;
      unsigned R;

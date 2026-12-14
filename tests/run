@@ -242,6 +242,24 @@ for level in 2 3; do
     done
   done
 done
+# The cost hook cannot distinguish arithmetic consumers from direct stores.
+# At the default VF keep the original RGB arithmetic plan (8 pixels).
+segcc() { "$cc" "${isa[@]}" "${xt[@]}" -O3 -S "$d/auto-segments.c" "$@"; }
+segcc -o segment-default.s
+for pair in split:3 pair16:2 quad32:4 five8:5; do
+  sed -n "/^${pair%:*}:/,/^\.Lfunc_end/p" segment-default.s >part.s
+  grep -Fq "th.vlseg${pair#*:}e.v" part.s
+done
+for name in pair64 five32 eight8; do
+  sed -n "/^$name:/,/^\.Lfunc_end/p" segment-default.s >part.s
+  test -s part.s
+  if grep -Eq 'th\.v[ls]seg' part.s; then exit 1; fi
+done
+segcc -mllvm -riscv-c906-segments=false -o segment-off.s
+if grep -Eq 'th\.v[ls]seg' segment-off.s; then exit 1; fi
+segcc -emit-llvm -o segment-default.ll
+sed -n '/^define .*@gray(/,/^}/p' segment-default.ll >gray.ll
+grep -Fq 'load <24 x i8>' gray.ll
 for level in 2 3; do
   for width in 16 32; do
     check_loop auto-fixed "$level" "$width" vsmul.vv vsmul.vx vnclip{,u}.v{i,x,v} vsadd.vv vssub.vv

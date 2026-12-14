@@ -1,13 +1,16 @@
 --- a/llvm/lib/Target/RISCV/RISCVXTheadVector071.h
 +++ b/llvm/lib/Target/RISCV/RISCVXTheadVector071.h
-@@ -33,6 +33,15 @@
+@@ -33,6 +33,18 @@
  static cl::opt<bool> C906VectorHalf(
      "riscv-c906-vector-half", cl::Hidden, cl::init(false),
      cl::desc("Allow C906 vector half arithmetic without scalar Zfh"));
 +static cl::opt<cl::boolOrDefault> C906Segments(
 +    "riscv-c906-segments", cl::Hidden, cl::init(cl::boolOrDefault::BOU_UNSET),
 +    cl::desc("Select C906 segment operations beyond the measured default"));
-+bool allowC906Segments(unsigned SEW, unsigned NF) {
++bool forceC906Segments() {
++  return C906Segments == cl::boolOrDefault::BOU_TRUE;
++}
++static bool allowC906Segments(unsigned SEW, unsigned NF) {
 +  if (C906Segments != cl::boolOrDefault::BOU_UNSET)
 +    return C906Segments == cl::boolOrDefault::BOU_TRUE;
 +  // On short hot streams e64 and high-field e32 can lose to scalar code.
@@ -16,7 +19,7 @@
  static cl::opt<bool> C906Indexed(
      "riscv-c906-index-loads", cl::Hidden, cl::init(false),
      cl::desc("Select indexed loads for cache-resident C906 tables"));
-@@ -2042,6 +2051,7 @@
+@@ -2042,6 +2054,7 @@
    }
  };
 
@@ -24,7 +27,7 @@
  #include "RISCVXTVLast.h"
  } // namespace
 
-@@ -2093,13 +2103,13 @@
+@@ -2093,13 +2106,13 @@
          if (C906Strip::run(F, &BB))
            return true;
      }
@@ -246,14 +249,18 @@
 +}
 --- a/llvm/lib/Target/RISCV/RISCVTargetTransformInfo.cpp
 +++ b/llvm/lib/Target/RISCV/RISCVTargetTransformInfo.cpp
-@@ -1163,6 +1163,34 @@
+@@ -1163,6 +1163,38 @@
      unsigned Opcode, Type *VecTy, unsigned Factor, ArrayRef<unsigned> Indices,
      Align Alignment, unsigned AddressSpace, TTI::TargetCostKind CostKind,
      bool UseMaskForCond, bool UseMaskForGaps) const {
 +
++  // This hook cannot see the field consumers. Discounting an arithmetic
++  // consumer that still needs scalar legalization regresses RGB conversion.
++  // Keep normal shuffle pricing unless the user forces segment costs.
 +  // PCIe SG2002, hot unit-stride groups. Five or more fields issue at
 +  // one element per cycle. The loop vectorizer charges each group once.
-+  if (useC906V071(*ST) && !AddressSpace && !UseMaskForCond && !UseMaskForGaps &&
++  if (useC906V071(*ST) && forceC906Segments() && !AddressSpace &&
++      !UseMaskForCond && !UseMaskForGaps &&
 +      Factor >= 2 && Factor <= 8 && Indices.size() == Factor &&
 +      isa<FixedVectorType>(VecTy) && VecTy->getScalarType()->isIntegerTy()) {
 +    unsigned Lanes = cast<FixedVectorType>(VecTy)->getNumElements();
@@ -262,7 +269,7 @@
 +        is_contained({8u, 16u, 32u, 64u}, E)) {
 +      unsigned M = c906Group(FixedVectorType::get(VecTy->getScalarType(),
 +                                                  Lanes / Factor));
-+      if (M && Factor * M <= 8 && allowC906Segments(E, Factor)) {
++      if (M && Factor * M <= 8) {
 +        if (CostKind == TTI::TCK_CodeSize)
 +          return 1;
 +        switch (Factor) {
@@ -287,7 +294,7 @@
  bool c906UseShortTail(const Function &F);
  bool useC906V071(const RISCVSubtarget &ST);
  bool enableC906IndexedLoads();
-+bool allowC906Segments(unsigned SEW, unsigned NF);
++bool forceC906Segments();
 
  class RISCVTTIImpl final : public BasicTTIImplBase<RISCVTTIImpl> {
    using BaseT = BasicTTIImplBase<RISCVTTIImpl>;
