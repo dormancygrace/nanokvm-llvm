@@ -1,0 +1,81 @@
+#!/bin/bash
+set -euo pipefail
+d=$(cd "$(dirname "$0")" && pwd)
+bin=$(realpath "$1")/bin
+emu=$(realpath "$2")
+cd "$3"
+flags=(--target=riscv64-linux-gnu -march=rv64gc_xtheadvector -mtune=thead-c906
+       -mabi=lp64d -ffreestanding -fno-unroll-loops -mllvm -verify-machineinstrs)
+riscv64-linux-gnu-gcc -march=rv64gc -mabi=lp64d -O2 -ffreestanding -fno-tree-vectorize \
+  -c "$d/masked-ref.c" -o masked-ref.o
+for method in reduce prefix off; do
+  "$bin/llc" -mtriple=riscv64-linux-gnu -mattr=+xtheadvector,+m,+a,+f,+d,+c \
+    -mtune=thead-c906 -verify-machineinstrs -riscv-c906-vlast=$method \
+    -filetype=obj "$d/extract.ll" -o extract.o
+  "$bin/llvm-objdump" -d -M no-aliases --disassemble-symbols=wrap extract.o >wrap.dump
+  grep -q '<wrap>:' wrap.dump
+  if grep -Eq 'th\.(vmpopc|viota|vid|vmfirst)\.' wrap.dump; then exit 1; fi
+  for level in 2 3; do
+    for width in 4 16; do
+      "$bin/clang" "${flags[@]}" -O$level -mllvm -force-vector-width=$width \
+        -mllvm -riscv-c906-vlast=$method -c "$d/masked.c" -o masked.o
+      "$bin/llvm-objdump" -d -M no-aliases masked.o extract.o >masked.dump
+      if [[ $width == 4 ]]; then
+        # In sub, the independent old-destination broadcast fills the gap
+        # between the predicate's broadcast and its first use by vand.
+        "$bin/llvm-objdump" -d --no-show-raw-insn -M no-aliases \
+          --disassemble-symbols=sub masked.o >sub.dump
+        awk '
+          { gsub(/,/, "") }
+          $2 == "th.vmv.v.x" { splat[$3] = NR }
+          $2 == "th.vand.vv" {
+            pred = splat[$4] ? splat[$4] : splat[$5]
+            use = NR
+          }
+          $2 == "th.vmsltu.vv" && $3 == "v0" { cmp = NR }
+          $2 == "th.vsub.vv" && $6 == "v0.t" {
+            old = splat[$3]
+            if (pred && pred < old && old < use && use < cmp) ok = 1
+          }
+          END { exit !ok }
+        ' sub.dump || { cat sub.dump >&2; exit 1; }
+      fi
+      for op in add mul sub and or xor sll srl sra; do
+        grep -Eq "th\.v$op\.vv.*v0\.t" masked.dump
+      done
+      test "$(grep -c 'th.vmerge.vvm' masked.dump)" = 2
+      if [[ $method != off ]]; then
+        grep -q 'th.vlbu.v' masked.dump
+        grep -q 'th.vlhu.v' masked.dump
+        grep -Eq 'th.vmsne.vx.*zero' masked.dump
+        test "$(grep -c 'th.vslidedown.vx' masked.dump)" = 2
+        test "$(grep -c 'th.vmpopc.m' masked.dump)" = 6
+      fi
+      case "$method" in
+        reduce)
+          test "$(grep -c 'th.vid.v.*v0.t' masked.dump)" = 6
+          test "$(grep -c 'th.vredmaxu.vs' masked.dump)" = 6 ;;
+        prefix)
+          if grep -q 'th.vmv.v.x' <(sed -n '/<last>:/,/<last32>:/p' masked.dump); then exit 1; fi
+          test "$(grep -c 'th.vmseq.vx' masked.dump)" = 7
+          for op in viota.m vmfirst.m; do
+            test "$(grep -c "th.$op" masked.dump)" = 6
+          done ;;
+        off)
+          if grep -Eq 'th\.(vmpopc|viota|vid|vmfirst)\.' masked.dump; then exit 1; fi ;;
+      esac
+      "$bin/ld.lld" -static start.o masked-ref.o masked.o extract.o -o masked
+      "$emu" -cpu c906fdv ./masked
+      echo "Masked arithmetic and vlast $method O$level VF=$width PASS"
+    done
+  done
+done
+
+# Check the default and an explicit reduction at the vectorizer's own width.
+"$bin/clang" "${flags[@]}" -O3 -c "$d/masked.c" -o auto.o
+"$bin/llvm-objdump" -d -M no-aliases auto.o >auto.dump
+if grep -Eq 'th\.(vmpopc|viota|vid|vmfirst)\.' auto.dump; then exit 1; fi
+"$bin/clang" "${flags[@]}" -O3 -mllvm -riscv-c906-vlast=reduce -c "$d/masked.c" -o auto.o
+"$bin/llvm-objdump" -d -M no-aliases auto.o >auto.dump
+test "$(grep -c 'th.vid.v.*v0.t' auto.dump)" = 4
+test "$(grep -c 'th.vredmaxu.vs' auto.dump)" = 4

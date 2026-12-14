@@ -44,6 +44,16 @@ bad=['th.vdot.vv v8,v16,v24','th.vdotu.vv v8,v16,v24','th.vfdot.vv v8,v16,v24','
  'th.vsetvli zero,zero,e32,m1,d2','th.vsetvli zero,zero,e128,m1','th.vsetvli zero,zero,e8,m3','th.vadd.vv v4,a1,v3',
  'th.vadd.vv v1,v3,v4,v1.t','th.vadd.vi v8,v16,16','th.vadd.vi v8,v16,-17','th.vsll.vi v8,v16,-1','th.vle.v v1,(fa0)',
  'th.vmsge.vx v0,v8,a0,v0.t','th.vlseg8e.v v31,(a0)','th.vsetvli zero,zero,e8,m1,d4','th.vadd.vv v0,v1,v2,foo']
+bad += [
+ 'th.vnsrl.vv v8,v8,v16',
+ 'th.vnsrl.vv v9,v8,v16',
+ 'th.vfncvt.f.f.v v8,v8',
+ 'th.vmadc.vvm v8,v8,v16,v0',
+ 'th.vmsbc.vxm v8,v8,a0,v0',
+ 'th.vmadc.vvm v16,v8,v16,v0',
+ 'th.vnclip.vi v8,v8,2',
+ 'th.vncvt.x.x.v v9,v8',
+]
 Path('negative.s').write_text('\n'.join(bad)+'\n')
 p=sp.run(clang+xt+['negative.s','-o','bad.o'],text=True,capture_output=True)
 assert p.returncode and set(map(int,re.findall('negative.s:([0-9]+):[0-9]+: error:',p.stderr)))==set(range(1,len(bad)+1)),p.stderr
@@ -51,3 +61,18 @@ for flags in [[],xt+['-march=rv64gcv_xtheadvector'],xt+['-march=rv64gc_zve32x_xt
  p=sp.run(clang+flags+['-x','assembler','-','-o','bad.o'],text=True,input='th.vadd.vv v8,v16,v24\n',capture_output=True)
  assert p.returncode and 'error:' in p.stderr
 print(len(bad)+3,'negative assembly tests PASS')
+
+# Verify the vendor CSR spellings, gating and the underlying 12-bit numbers.
+csrs = {'vstart':8,'vxsat':9,'vxrm':10,'vl':0xc20,'vtype':0xc21,'vlenb':0xc22}
+source = ''.join(f'csrr a0,th.{reg}\n' for reg in csrs)
+for flags in [[],xt]:
+ p=sp.run(clang+flags+['-x','assembler','-','-o','csr.o'],text=True,input=source,capture_output=True)
+ if not flags:
+  assert p.returncode and p.stderr.count('error:')==len(csrs),p.stderr
+  continue
+ assert not p.returncode,p.stderr
+ sp.run(['riscv64-linux-gnu-objcopy','-O','binary','-j','.text','csr.o','csr.bin'],check=True)
+ assert Path('csr.bin').read_bytes()==b''.join(((n<<20)|0x2573).to_bytes(4,'little') for n in csrs.values())
+ dump=sp.check_output([Path(sys.argv[1]).with_name('llvm-objdump'),'-d','csr.o'],text=True)
+ assert re.findall(r'csrr\s+a0, th\.(\w+)',dump)==list(csrs),dump
+print('Six XTheadVector CSR aliases PASS')

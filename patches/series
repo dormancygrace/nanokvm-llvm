@@ -4,3 +4,5 @@ carry.patch
 sched.patch
 stride.patch
 five.patch
+xtv-correctness.patch
+xtv-masks.patch

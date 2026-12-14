@@ -1,8 +1,8 @@
 """Exercise the real IR -> DAG -> MC path independently of vectorizer heuristics."""
 import re, subprocess as sp, sys
 from pathlib import Path
-ops=re.findall(r'^XTV\((\w+), (\w+), (\w+)\)', Path(__file__).with_name('RISCVXTV.def').read_text(), re.M)
-assert len(ops)==80
+ops=re.findall(r'^XTV(?:_MU)?\((\w+), (\w+), (\w+)\)', Path(__file__).with_name('RISCVXTV.def').read_text(), re.M)
+assert len(ops)==98
 mask='<vscale x 8 x i1>'
 def group(m):return f'<vscale x {8*m} x i8>'
 def suffix(m):return f'nxv{8*m}i8'
@@ -12,21 +12,25 @@ with open('matrix.ll','w') as out:
   for cfg in range(16):
    sew,m=8<<(cfg>>2),1<<(cfg&3)
    if k=='W' and (sew==64 or m==8): continue
-   if sew==8 and op.startswith(('vf','vmf')): continue
+   if sew==8 and k!='P' and op.startswith(('vf','vmf')): continue
    if sew<32 and op in ('vlw_v','vlwu_v','vsw_v'):continue
    if sew<16 and op in ('vlh_v','vlhu_v','vsh_v'):continue
    ty=group(m)
-   ret={'S':'void','E':'i64','C':mask,'W':group(2*m)}.get(k,ty)
+   ret={'S':'void','E':'i64','C':mask,'Y':mask,'P':'i64','W':group(2*m)}.get(k,ty)
    suf=(suffix(2*m)+'.' if k=='W' else '')+suffix(m)
    a=ty+' %a'
    b=ty+' %b'
    args={'L':['ptr %p'],'S':[a,'ptr %p'],'E':[a],'U':[a],'I':[a,'i64 7'],'Z':[],'X':['i64 7'],'G':[a,b,mask+' %mask'],'A':[a,b,a]}.get(k,[a,b])
-   call=f'call {ret} @llvm.xtheadvector.{op.replace("_",".")}.{suf}('+', '.join(args+[f'i64 {cfg}'])+')'
+   pred=mask+' %mask'
+   args={'P':[pred],'J':[pred],'D':[a,pred],'M':[a,a,b,pred],'Y':[a,'i64 1'],'H':[a,'i64 1']}.get(k,args)
+   suf='' if k=='P' else '.'+suf
+   if op in ('vlse_v','vsse_v'):args.append('i64 64')
+   call=f'call {ret} @llvm.xtheadvector.{op.replace("_",".")}{suf}('+', '.join(args+[f'i64 {cfg}'])+')'
    print(f'define void @{op}_{cfg}(ptr %p,ptr %q) {{',file=out)
    if k not in ('Z','L','X'):
     print(f'%a = call {ty} @llvm.xtheadvector.vle.v.{suffix(m)}(ptr %p,i64 {cfg})',file=out)
     print(f'%b = call {ty} @llvm.xtheadvector.vle.v.{suffix(m)}(ptr %q,i64 {cfg})',file=out)
-   if k=='G':print(f'%mask = call {mask} @llvm.xtheadvector.vmseq.vv.{suffix(m)}({a},{b},i64 {cfg})',file=out)
+   if k in 'GPJDM':print(f'%mask = call {mask} @llvm.xtheadvector.vmseq.vv.{suffix(m)}({a},{b},i64 {cfg})',file=out)
    print(call if k=='S' else '%result = '+call,file=out)
    print('ret void\n}',file=out)
    count+=1
@@ -38,5 +42,5 @@ assert '<unknown>' not in asm
 groups=re.split(r'^[0-9a-f]+ <(\w+)_\d+>:\n',asm,flags=re.M)
 assert (len(groups)-1)//2==count,(len(groups),count)
 for op,body in zip(groups[1::2],groups[2::2]):
- assert 'th.'+op.replace('_','.')+'\t' in body,(op,body)
+ assert 'th.'+op.replace('vmu_', 'v').replace('_','.')+'\t' in body,(op,body)
 print(len(ops),'native intrinsic families,',count,'SEW/LMUL codegen cases PASS')

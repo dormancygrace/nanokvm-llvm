@@ -1,0 +1,99 @@
+--- a/llvm/lib/Target/RISCV/RISCVXTheadVector071.h
++++ b/llvm/lib/Target/RISCV/RISCVXTheadVector071.h
+@@ -836,7 +836,7 @@
+ public:
+   C906Tree(Instruction &S, const RISCVSubtarget &Sub) : Store(S), ST(Sub) {}
+   // Reduce each full chunk with a scalar carry. Only fold a single, closed
+-  // recurrence with an exact neutral splat; keep the vectorizer's epilogue.
++  // recurrence with a constant splat. Keep the vectorizer's epilogue.
+   bool reduce(IntrinsicInst &Red) {
+     unsigned F, Op = Instruction::Call;
+     Intrinsic::ID MinMax = Intrinsic::not_intrinsic;
+@@ -905,13 +905,24 @@
+       auto *Init =
+           dyn_cast_or_null<Constant>(getSplatValue(P->getIncomingValue(1 - K)));
+       if (!Init || isa<UndefValue>(Init) ||
+-          (FP && !PatternMatch::match(Init, PatternMatch::m_AnyZeroFP())) ||
+-          (!FP && F == 0 && !Init->isNullValue()))
++          (FP && !PatternMatch::match(Init, PatternMatch::m_AnyZeroFP())))
+         return false;
+       C906Tree Seq(*Step, ST);
+
+       if (!Seq.setup(P->getType()))
+         return false;
++      // A scalar carry represents the reduction of all initial lanes.
++      // Full C906 groups have an even number of lanes. XOR cancels, and
++      // addition repeats the seed once per lane with element-width wrap.
++      if (!FP && (F == 0 || F == 3) && !Init->isNullValue()) {
++        auto *Seed = dyn_cast<ConstantInt>(Init);
++        if (!Seed)
++          return false;
++        unsigned Lanes = cast<FixedVectorType>(P->getType())->getNumElements();
++        Init = F == 3 ? Constant::getNullValue(Init->getType())
++                      : ConstantInt::get(Init->getType(),
++                                         Seed->getValue() * Lanes);
++      }
+       unsigned Data = Seq.emit(Step->getOperand(1 - N)), D = Seq.alloc();
+       if (!Data || !D || Seq.Inputs.size() >= 8)
+         return false;
+--- a/llvm/lib/Target/RISCV/AsmParser/RISCVAsmParser.cpp
++++ b/llvm/lib/Target/RISCV/AsmParser/RISCVAsmParser.cpp
+@@ -2160,7 +2160,12 @@
+     if (getParser().parseIdentifier(Identifier))
+       return ParseStatus::Failure;
+
+-    const auto *SysReg = RISCVSysReg::lookupSysRegByName(Identifier);
++    StringRef Key = Identifier;
++    if (getSTI().hasFeature(RISCV::FeatureVendorXTHeadVector) &&
++        (Key == "th.vstart" || Key == "th.vxsat" || Key == "th.vxrm" ||
++         Key == "th.vl" || Key == "th.vtype" || Key == "th.vlenb"))
++      Key = Key.drop_front(3);
++    const auto *SysReg = RISCVSysReg::lookupSysRegByName(Key);
+
+     if (SysReg) {
+       if (SysReg->IsDeprecatedName) {
+@@ -4228,6 +4233,27 @@
+   unsigned Opcode = Inst.getOpcode();
+
+   StringRef Name = MII.getName(Opcode);
++  // Unlike standard V, XTheadVector forbids even low-half overlap for
++  // narrowing. Only reject conflicts provable without knowing runtime LMUL.
++  bool Narrow = Name.starts_with("TH_VNSRL_") ||
++                Name.starts_with("TH_VNSRA_") ||
++                Name.starts_with("TH_VNCLIP_") ||
++                Name.starts_with("TH_VNCLIPU_") ||
++                Name.starts_with("TH_VFNCVT_");
++  bool CarryOut = Name.starts_with("TH_VMADC_") ||
++                  Name.starts_with("TH_VMSBC_");
++  if (Narrow || CarryOut) {
++    const auto *Info = getContext().getRegisterInfo();
++    MCRegister Dst = Inst.getOperand(0).getReg();
++    unsigned D = Info->getEncodingValue(Dst);
++    unsigned S = Info->getEncodingValue(Inst.getOperand(1).getReg());
++    bool OverlapVS1 = (Opcode == RISCV::TH_VMADC_VVM ||
++                       Opcode == RISCV::TH_VMSBC_VVM) &&
++                      Dst == Inst.getOperand(2).getReg();
++    if (D == S || (Narrow && D == S + 1) || OverlapVS1)
++      return Error(Operands[1]->getStartLoc(),
++                   "XTheadVector destination overlaps a source group");
++  }
+   if (Name.starts_with("TH_V") && Name.contains("SEG")) {
+     unsigned NF = Name[Name.find("SEG") + 3] - '0';
+     if (NF >= 2 && NF <= 8 &&
+--- a/llvm/lib/Target/RISCV/MCTargetDesc/RISCVInstPrinter.cpp
++++ b/llvm/lib/Target/RISCV/MCTargetDesc/RISCVInstPrinter.cpp
+@@ -137,7 +137,13 @@
+     if (Reg.IsAltName || Reg.IsDeprecatedName)
+       continue;
+     if (Reg.haveRequiredFeatures(STI.getFeatureBits())) {
+-      markup(O, Markup::Register) << RISCVSysReg::getSysRegStr(Reg.Name);
++      StringRef Name = RISCVSysReg::getSysRegStr(Reg.Name);
++      auto RegStream = markup(O, Markup::Register);
++      if (STI.hasFeature(RISCV::FeatureVendorXTHeadVector) &&
++          (Name == "vstart" || Name == "vxsat" || Name == "vxrm" ||
++           Name == "vl" || Name == "vtype" || Name == "vlenb"))
++        RegStream << "th.";
++      RegStream << Name;
+       return;
+     }
+   }

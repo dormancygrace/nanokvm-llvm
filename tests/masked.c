@@ -1,0 +1,53 @@
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+typedef unsigned U;
+
+long last(const U *a, unsigned long n) {
+  long last = -1;
+  for (unsigned long i = 0; i < n; ++i)
+    if (a[i])
+      last = i;
+  return last;
+}
+
+int last32(const U *a, U n) {
+  int last = -1;
+  for (U i = 0; i < n; ++i)
+    if (a[i])
+      last = i;
+  return last;
+}
+
+int last8(const unsigned char *a, U n) {
+  int last = -1;
+  for (U i = 0; i < n; ++i)
+    if (a[i])
+      last = i;
+  return last;
+}
+
+int last16(const unsigned short *a, U n) {
+  int last = -1;
+  for (U i = 0; i < n; ++i)
+    if (a[i])
+      last = i;
+  return last;
+}
+
+#define TEST(name, expr, old)                                                  \
+  void name(U *restrict d, const U *a, const U *b, U n) {                      \
+    for (U i = 0; i < n; ++i)                                                  \
+      d[i] = (a[i] & 31u) < b[i] ? (expr) : (old);                             \
+  }
+TEST(add, a[i] + b[i], a[i])
+TEST(mul, a[i] * b[i], a[i])
+TEST(sub, a[i] - b[i], 0xa551038fu)
+TEST(and_bits, a[i] & b[i], 0xa551038fu)
+TEST(or_bits, a[i] | b[i], 0xa551038fu)
+TEST(xor_bits, a[i] ^ b[i], 0xa551038fu)
+TEST(shl, a[i] << b[i], 0xa551038fu)
+TEST(shr, a[i] >> b[i], 0xa551038fu)
+TEST(sar, (int)a[i] >> b[i], 0xa551038fu)
+// Non-neutral operand and reversed subtraction must not become masked
+// adds/subs.
+TEST(nonzero, a[i] + b[i], a[i] + 3)
+TEST(reversed, b[i] - a[i], 0u - a[i])
