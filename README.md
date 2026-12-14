@@ -63,6 +63,7 @@ authentication or nonce management.
 | xtv-mask-carry | C906 mask copies, vector configuration reuse and scan threshold |
 | xtv-scalar | Integer vector-scalar and immediate operands, SEW-aware multiply latency |
 | xtv-wide-mac | Widening multiply-add on loaded accumulators with signed, unsigned or mixed factors |
+| xtv-index-load | Opt-in indexed loads for cache-resident tables |
 | xtv-narrow | Narrowing shifts inside integer vector expressions |
 
 The grouped pass is disabled by default. Set `-mllvm -riscv-c906-group-blocks=4`
@@ -71,6 +72,20 @@ the I/O optimizations. See [build/check](build/check) for ThinLTO linker
 flags and general-purpose loop examples. Keep vector instructions out of
 unprotected kernel code. Kernel vector objects require separate LP64 builds
 and kernel-managed vector context.
+
+### Indexed table loads
+
+Use `-mllvm -riscv-c906-index-loads` for small resident tables. A full
+gather from a scalar base and a loaded vector of offsets can use
+`th.vlxbu.v`, `th.vlxhu.v` or `th.vlxwu.v`. The SG2002 sign-extends
+byte offsets. The unsigned suffix describes the loaded element. An
+unconstrained unsigned 32-bit index needs more than 32 signed bits.
+Partial masks and unsupported address expressions go through the LLVM
+scalarizer. The pinned emulator differs on negative sub-XLEN indices.
+
+This option is off by default. On PCIe at VF 8 a byte table with 8-bit
+indices took 2.43 cycles per lookup versus 3.45 in the control. With
+16-bit indices spanning 64 KiB it took 28.04 versus 21.77 cycles.
 
 ### Scalar zero-byte tests
 

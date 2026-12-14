@@ -2,7 +2,7 @@
 import re, subprocess as sp, sys
 from pathlib import Path
 ops=re.findall(r'^XTV(?:_MU)?\((\w+), (\w+), (\w+)\)', Path(__file__).with_name('RISCVXTV.def').read_text(), re.M)
-assert len(ops)==132
+assert len(ops)==135
 mask='<vscale x 8 x i1>'
 def group(m):return f'<vscale x {8*m} x i8>'
 def suffix(m):return f'nxv{8*m}i8'
@@ -13,14 +13,14 @@ with open('matrix.ll','w') as out:
    sew,m=8<<(cfg>>2),1<<(cfg&3)
    if k in 'WFTNnr' and (sew==64 or m==8): continue
    if sew==8 and k!='P' and op.startswith(('vf','vmf')): continue
-   if sew<32 and op in ('vlw_v','vlwu_v','vsw_v'):continue
-   if sew<16 and op in ('vlh_v','vlhu_v','vsh_v'):continue
+   if sew<32 and op in ('vlw_v','vlwu_v','vlxwu_v','vsw_v'):continue
+   if sew<16 and op in ('vlh_v','vlhu_v','vlxhu_v','vsh_v'):continue
    ty=group(m)
    ret={'S':'void','E':'i64','C':mask,'Y':mask,'K':mask,'P':'i64','W':group(2*m),'F':group(2*m),'T':group(2*m)}.get(k,ty)
    suf=(suffix(2*m)+'.' if k in 'WFT' else '')+suffix(m)
    a=ty+' %a'
    b=ty+' %b'
-   args={'L':['ptr %p'],'S':[a,'ptr %p'],'E':[a],'U':[a],'I':[a,'i64 7'],'Z':[],'X':['i64 7'],'G':[a,b,mask+' %mask'],'A':[a,b,a]}.get(k,[a,b])
+   args={'g':['ptr %p',a],'L':['ptr %p'],'S':[a,'ptr %p'],'E':[a],'U':[a],'I':[a,'i64 7'],'Z':[],'X':['i64 7'],'G':[a,b,mask+' %mask'],'A':[a,b,a]}.get(k,[a,b])
    pred=mask+' %mask'
    args={'P':[pred],'J':[pred],'K':[pred,pred],'D':[a,pred],'M':[a,a,b,pred],'Y':[a,'i64 1'],'H':[a,'i64 1'],'Q':[a,'i64 3']}.get(k,args)
    suf='' if k in 'PK' else '.'+suf

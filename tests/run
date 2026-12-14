@@ -163,3 +163,16 @@ for level in 2 3; do
     check_loop narrow "$level" "$width" vnsrl.vi vnsra.vx vnsrl.vv
   done
 done
+# Indexed table loads are opt-in. A full-width unsigned index can wrap in a
+# signed SEW-sized byte offset. Dynamic masks must stay predicated or scalar.
+(
+  xt+=(-mllvm -riscv-c906-index-loads)
+  for level in 2 3; do
+    check_loop indexed "$level" 8 vlxbu.v vlxhu.v vlxwu.v
+    for name in high masked; do
+      sed -n "/<$name>:/,/^$/p" indexed.dump >indexed-negative.dump
+      test -s indexed-negative.dump
+      if grep -Fq 'th.vlx' indexed-negative.dump; then exit 1; fi
+    done
+  done
+)
