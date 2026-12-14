@@ -43,7 +43,7 @@
  XTV(VMSEQ_VX, vmseq_vx, Y)
 --- a/llvm/lib/Target/RISCV/RISCVXTVExpand.h
 +++ b/llvm/lib/Target/RISCV/RISCVXTVExpand.h
-@@ -4,6 +4,7 @@
+@@ -4,13 +4,14 @@
  #ifndef LLVM_LIB_TARGET_RISCV_XTVEXPAND_H
  #define LLVM_LIB_TARGET_RISCV_XTVEXPAND_H
  #include "RISCVInstrInfo.h"
@@ -51,6 +51,16 @@
  #include "llvm/CodeGen/MachineFunctionPass.h"
  #include "llvm/CodeGen/MachineInstrBuilder.h"
  namespace llvm {
+ namespace {
+-static cl::opt<bool>
+-    C906VL("riscv-c906-reuse-vl", cl::Hidden, cl::init(false),
+-           cl::desc("Reuse full-length XTheadVector configurations"));
++static cl::opt<cl::boolOrDefault> C906VL(
++    "riscv-c906-reuse-vl", cl::Hidden, cl::init(cl::boolOrDefault::BOU_UNSET),
++    cl::desc("Reuse full-length XTheadVector configurations (default: scans only)"));
+ static cl::opt<bool>
+     C906Mix("riscv-c906-mix", cl::Hidden, cl::init(false),
+             cl::desc("Fill XTheadVector dependency gaps with GPR operations"));
 @@ -33,9 +34,8 @@
             I.getOpcode() == RISCV::CSRRS || I.getOpcode() == RISCV::CSRRSI ||
             I.getOpcode() == RISCV::CSRRC || I.getOpcode() == RISCV::CSRRCI;
@@ -62,7 +72,7 @@
      for (auto &BB : MF) {
        if (BB.isEHPad() || BB.hasAddressTaken() || BB.pred_empty() ||
            &BB == &MF.front() || BB.empty())
-@@ -68,6 +68,45 @@
+@@ -68,6 +68,46 @@
          Changed = true;
        }
      }
@@ -103,31 +113,43 @@
 +
 +  static bool simplifyVL(MachineFunction &MF, const TargetRegisterInfo &TRI,
 +                         const SmallPtrSetImpl<MachineInstr *> &MaskConfigs) {
-+    bool Changed = C906VL && hoistSelfLoops(MF, TRI);
++    bool General = C906VL == cl::boolOrDefault::BOU_TRUE;
++    bool Changed = General && hoistSelfLoops(MF, TRI);
 +    SmallVector<MachineInstr *, 8> Erase;
      // Meet on full-length modes. -2 means not yet reached, -1 means
      // unknown/conflicting. A block with no local definition is transparent.
      DenseMap<MachineBasicBlock *, int> In, Out, Last;
-@@ -105,7 +144,7 @@
+@@ -105,7 +145,7 @@
        for (auto &I : BB) {
          int Config = mode(I);
          if (Config >= 0) {
 -          if (State == Config)
-+          if (State == Config && (C906VL || MaskConfigs.contains(&I)))
++          if (State == Config && (General || MaskConfigs.contains(&I)))
              Erase.push_back(&I);
            State = Config;
          } else if (barrier(I, TRI))
-@@ -114,6 +153,9 @@
+@@ -114,6 +154,11 @@
      }
      for (auto *I : Erase)
        I->eraseFromParent();
++    // MaskConfigs restricts erasure. Setup considers every block with
++    // vmpopc in this function, independently proving each incoming mode.
 +    if (!MaskConfigs.empty())
 +      for (auto &BB : MF)
 +        Changed |= setupScan(BB, Out);
      return Changed || !Erase.empty();
    }
    // Only move pure GPR operations. Keep vector memory order intact.
-@@ -333,6 +375,7 @@
+@@ -321,7 +366,7 @@
+
+ public:
+   static char ID;
+-  explicit XTVExpand(bool Before) : MachineFunctionPass(ID), BeforeRA(Before) {}
++  explicit XTVExpand(bool Before = false) : MachineFunctionPass(ID), BeforeRA(Before) {}
+   StringRef getPassName() const override {
+     return BeforeRA ? "XTheadVector scratch lifetimes"
+                     : "XTheadVector VL and instruction expansion";
+@@ -333,6 +378,7 @@
      const auto &TII = *ST.getInstrInfo();
      const auto &TRI = *ST.getRegisterInfo();
      bool Strip = MF.getFunction().hasFnAttribute("c906-strip-e32");
@@ -135,7 +157,7 @@
      bool Changed = BeforeRA && Strip && fuseMAC(MF, TII);
      for (auto &BB : MF) {
        int Current = -1;
-@@ -445,9 +488,14 @@
+@@ -445,9 +491,14 @@
          unsigned N = MI.getNumExplicitOperands() - (WholeType < 0);
          unsigned Type = WholeType < 0 ? MI.getOperand(N).getImm() : WholeType;
          if (Current != int(Type)) {
@@ -147,23 +169,33 @@
 +                         .addImm(Type);
 +          // Enable local mask reuse and scan setup by default. Explicit
 +          // -riscv-c906-reuse-vl=false disables both optimizations.
-+          if ((C906VL || !C906VL.getNumOccurrences()) &&
++          if (C906VL != cl::boolOrDefault::BOU_FALSE &&
 +              (Real == RISCV::TH_VMAND_MM || Real == RISCV::TH_VIOTA_M))
 +            MaskConfigs.insert(Set.getInstr());
            Current = Type;
          }
          if (Sat)
-@@ -487,8 +535,8 @@
+@@ -487,8 +538,8 @@
        }
      }
      if (!BeforeRA && Changed) {
 -      if (C906VL)
 -        simplifyVL(MF, TRI);
-+      if (C906VL || !MaskConfigs.empty())
++      if (C906VL == cl::boolOrDefault::BOU_TRUE || !MaskConfigs.empty())
 +        simplifyVL(MF, TRI, MaskConfigs);
        if (C906Mix)
          for (auto &BB : MF) {
            mix(BB, TRI);
+@@ -500,6 +551,9 @@
+   }
+ };
+ char XTVExpand::ID = 0;
++static RegisterPass<XTVExpand> XTVExpandPass(
++    "riscv-xtv-expand", "Expand XTheadVector groups after allocation", false,
++    false);
+ } // namespace
+ } // namespace llvm
+ #endif
 --- a/llvm/lib/Target/RISCV/RISCVXTVLast.h
 +++ b/llvm/lib/Target/RISCV/RISCVXTVLast.h
 @@ -98,7 +98,8 @@

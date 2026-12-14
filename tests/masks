@@ -172,3 +172,37 @@ for fn in "${scans[@]}" "${scalar[@]}"; do
   done
 done
 echo "C906 scalar scan controls PASS"
+# The setup may move only across an unconditional jump with a stable backedge.
+# The CSR case is verifier input only. No CSR write runs on the device.
+for shape in jump csr fallthrough; do
+  entry='PseudoBR %bb.1'
+  latch=''
+  expected=0
+  case $shape in
+    csr) latch='$x0 = CSRRW 3105, $x0'; expected=1 ;;
+    fallthrough) entry=''; expected=1 ;;
+  esac
+  cat >setup.mir <<MIR
+---
+name: scan
+body: |
+  bb.0:
+    $entry
+  bb.1:
+    \$x10 = PseudoXTV_VMPOPC_M_M4 \$v0, 10
+  bb.2:
+    $latch
+    BNE \$x10, \$x0, %bb.1
+  bb.3:
+    \$v8 = PseudoXTV_VMAND_MM_M4 \$v0, \$v0, 10
+    PseudoRET
+...
+MIR
+  "$bin/llc" -mtriple=riscv64-linux-gnu -mattr=+xtheadvector -mtune=thead-c906 \
+    -run-pass=riscv-xtv-expand -verify-machineinstrs setup.mir -o setup.out
+  awk -v want="$expected" '
+    /^  bb\.[0-9]+:/ { block = $1 }
+    /TH_VSETVLI/ && !seen++ { ok = block == "bb." want ":" }
+    END { exit !ok }
+  ' setup.out || { echo "$shape" >&2; cat setup.out >&2; exit 1; }
+done
