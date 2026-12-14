@@ -409,10 +409,15 @@ castcc() {
 castcc -O3 -ffp-model=strict -S -o casts-strict.s
 if grep -Fq 'th.vf' casts-strict.s; then exit 1; fi
 castcc -O3 -S -emit-llvm -o casts.ll
-for name in reverse strided; do
+for name in reverse strided reverse_neg; do
   sed -n "/^define .*@$name(/,/^}/p" casts.ll >part.ll
-  grep -Fq 'sitofp i16' part.ll
-  if grep -Fq 'sitofp <' part.ll; then exit 1; fi
+  if [[ $name == reverse_neg ]]; then
+    grep -Fq 'fneg half' part.ll
+    if grep -Fq 'fneg <' part.ll; then exit 1; fi
+  else
+    grep -Fq 'sitofp i16' part.ll
+    if grep -Fq 'sitofp <' part.ll; then exit 1; fi
+  fi
 done
 for vf in auto 8 16 32; do
   flags=()

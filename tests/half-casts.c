@@ -88,17 +88,27 @@ int main(void) {
   static const U input[] = {0x3f801000, 0x3f803000, 0x477fefff,
                             0x477ff000, 0x33000000, 0x33000001,
                             0xb3000000, 0x33800000, 0x7f800001};
-  static const U16 expected[] = {0x3c00, 0x3c02, 0x7bff, 0x7c00,
-                                 0,      1,      0x8000, 1};
+  static const U16 expected[2][8] = {
+      {0x3c00, 0x3c02, 0x7bff, 0x7c00, 0, 1, 0x8000, 1}, // RNE
+      {0x3c00, 0x3c01, 0x7bff, 0x7bff, 0, 0, 0x8000, 1}, // RTZ
+  };
   for (U i = 0; i < 288; ++i)
     wide.u[i] = input[i % 9];
-  narrow(d.h, wide.f, 0, 288);
-  for (U i = 0; i < 288; ++i)
-    if (i % 9 == 8 ? (d.u[i] & 0x7e00) != 0x7e00 : d.u[i] != expected[i % 9])
-      return 7;
+  U frm;
+  for (U mode = 0; mode < 2; ++mode) {
+    // Probe the dynamic rounding mode of the emitted vfncvt on full groups.
+    asm volatile("fsrm %0" : : "r"(mode) : "memory");
+    narrow(d.h, wide.f, 0, 288);
+    asm volatile("frrm %0; fsrmi 0" : "=r"(frm) : : "memory");
+    if (frm != mode)
+      return 12;
+    for (U i = 0; i < 288; ++i)
+      if (i % 9 == 8 ? (d.u[i] & 0x7e00) != 0x7e00
+                     : d.u[i] != expected[mode][i % 9])
+        return mode ? 13 : 7;
+  }
   for (U i = 0; i < 32; ++i)
     a.u[i] = i % 2 ? 0xbf00 : 0x3f00; // +/-1.75
-  U frm;
   asm volatile("fsrmi 3" ::: "memory");
   to_s(d.s, a.h, 0, 32);
   asm volatile("frrm %0" : "=r"(frm)::"memory");
