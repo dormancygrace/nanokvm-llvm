@@ -51,22 +51,81 @@
    if (getOptLevel() == CodeGenOptLevel::Aggressive && EnableSelectOpt)
 --- a/llvm/lib/Target/RISCV/RISCVTargetTransformInfo.cpp
 +++ b/llvm/lib/Target/RISCV/RISCVTargetTransformInfo.cpp
-@@ -1293,6 +1293,12 @@
+@@ -1284,6 +1284,48 @@
+   return MemCost + ShuffleCost;
+ }
+
++// Only price a gather as VLX when the scalar loop has the direct
++// lookup (optionally zero extended) -> store shape handled by lowerGather.
++// Unknown contexts, including SLP address bundles, keep the generic cost.
++static unsigned c906LookupGroup(const MemIntrinsicCostAttributes &MICA) {
++  auto *L = dyn_cast_or_null<LoadInst>(MICA.getInst());
++  auto *VT = dyn_cast<FixedVectorType>(MICA.getDataType());
++  if (!L || !VT || MICA.getVariableMask() || !L->isSimple() ||
++      L->getType() != VT->getElementType() || !L->hasOneUse())
++    return 0;
++  unsigned Bytes = L->getType()->getIntegerBitWidth() / 8;
++  auto *G = dyn_cast<GetElementPtrInst>(L->getPointerOperand());
++  if (!G || G->getNumIndices() != 1 || G->getPointerAddressSpace() ||
++      L->getModule()->getDataLayout().getTypeAllocSize(
++          G->getSourceElementType()) != TypeSize::getFixed(Bytes))
++    return 0;
++  const Value *Index = G->getOperand(1);
++  bool Zero = isa<ZExtInst>(Index);
++  if (Zero || isa<SExtInst>(Index))
++    Index = cast<CastInst>(Index)->getOperand(0);
++  auto *Idx = dyn_cast<LoadInst>(Index);
++  if (!Idx || !Idx->isSimple() || Idx->getPointerAddressSpace() ||
++      Idx->getParent() != L->getParent())
++    return 0;
++  const Value *V = L;
++  if (auto *Z = dyn_cast<ZExtInst>(*L->user_begin())) {
++    if (!Z->hasOneUse())
++      return 0;
++    V = Z;
++  }
++  auto *S = dyn_cast<StoreInst>(*V->user_begin());
++  unsigned SEW = V->getType()->getIntegerBitWidth();
++  unsigned Bits = Idx->getType()->getIntegerBitWidth();
++  unsigned Shift = Log2_32(Bytes);
++  if (!is_contained({8u, 16u, 32u, 64u}, SEW) ||
++      !S || !S->isSimple() || S->getValueOperand() != V ||
++      S->getPointerAddressSpace() || S->getParent() != L->getParent() ||
++      S->getAlign().value() * 8 < SEW || Idx->getAlign().value() * 8 < Bits ||
++      !fitsC906Index(Bits, Shift, Zero, SEW))
++    return 0;
++  return c906Group(FixedVectorType::get(V->getType(), VT->getNumElements()));
++}
++
+ InstructionCost
+ RISCVTTIImpl::getGatherScatterOpCost(const MemIntrinsicCostAttributes &MICA,
+                                      TTI::TargetCostKind CostKind) const {
+@@ -1293,6 +1335,17 @@
    unsigned Opcode = IsLoad ? Instruction::Load : Instruction::Store;
    Type *DataTy = MICA.getDataType();
    Align Alignment = MICA.getAlignment();
-+  if (IsLoad && useC906V071(*ST) && isLegalMaskedGather(DataTy, Alignment) &&
-+      CostKind == TTI::TCK_RecipThroughput) {
-+    unsigned Lanes = cast<FixedVectorType>(DataTy)->getNumElements();
-+    unsigned M = c906Group(DataTy);
-+    return M && DataTy->getScalarSizeInBits() == 32 ? 5 * M + 1 : Lanes + 2;
++  if (IsLoad && useC906V071(*ST) && enableC906IndexedLoads()) {
++    if (MICA.getID() == Intrinsic::masked_gather &&
++        CostKind == TTI::TCK_RecipThroughput &&
++        isLegalMaskedGather(DataTy, Alignment)) {
++      if (unsigned M = c906LookupGroup(MICA)) {
++        unsigned Lanes = cast<FixedVectorType>(DataTy)->getNumElements();
++        return Lanes == 4 * M ? 5 * M + 1 : Lanes + 2;
++      }
++    }
++    return BaseT::getMemIntrinsicInstrCost(MICA, CostKind);
 +  }
    if (CostKind != TTI::TCK_RecipThroughput)
      return BaseT::getMemIntrinsicInstrCost(MICA, CostKind);
 
 --- a/llvm/lib/Target/RISCV/RISCVTargetTransformInfo.h
 +++ b/llvm/lib/Target/RISCV/RISCVTargetTransformInfo.h
-@@ -30,6 +30,7 @@
+@@ -26,10 +26,12 @@
+ namespace llvm {
+
+ unsigned getC906LMUL();
++bool fitsC906Index(unsigned Bits, unsigned Shift, bool Zero, unsigned SEW);
+ unsigned chooseC906LMUL(const Function &F);
  unsigned autoC906Width(const Function &F);
  bool c906UseShortTail(const Function &F);
  bool useC906V071(const RISCVSubtarget &ST);
@@ -74,7 +133,7 @@
 
  class RISCVTTIImpl final : public BasicTTIImplBase<RISCVTTIImpl> {
    using BaseT = BasicTTIImplBase<RISCVTTIImpl>;
-@@ -353,6 +354,12 @@
+@@ -353,6 +355,12 @@
    }
 
    bool isLegalMaskedGather(Type *DataType, Align Alignment) const override {
@@ -115,7 +174,7 @@
 +}
 --- a/llvm/lib/Target/RISCV/RISCVXTheadVector071.h
 +++ b/llvm/lib/Target/RISCV/RISCVXTheadVector071.h
-@@ -30,6 +30,10 @@
+@@ -30,6 +30,14 @@
 
  static cl::opt<bool> C906Rotate("riscv-c906-rotate", cl::Hidden, cl::init(false), cl::desc("Lower integer rotates to XTheadVector shifts"));
  static cl::opt<bool> C906Carry("riscv-c906-vector-carry", cl::Hidden, cl::init(false), cl::desc("Keep integer reductions in XTheadVector registers"));
@@ -123,10 +182,14 @@
 +    "riscv-c906-index-loads", cl::Hidden, cl::init(false),
 +    cl::desc("Select indexed loads for cache-resident C906 tables"));
 +bool enableC906IndexedLoads() { return C906Indexed; }
++bool fitsC906Index(unsigned Bits, unsigned Shift, bool Zero, unsigned SEW) {
++  return is_contained({8u, 16u, 32u, 64u}, Bits) && Bits <= SEW &&
++         (SEW == 64 || Bits + Shift + unsigned(Zero) <= SEW);
++}
  static cl::opt<unsigned> C906LMUL(
      "riscv-c906-lmul", cl::Hidden, cl::init(1),
      cl::desc("Maximum C906 vector group for loop vectorization (1,2,4,8)"));
-@@ -378,13 +382,15 @@
+@@ -378,13 +386,15 @@
    // Move loads only within the same block. Do not cross stores, fences,
    // potentially throwing calls, volatile operations or lifetime boundaries.
  public:
@@ -143,7 +206,7 @@
        if (++Scan > 96 || I->mayHaveSideEffects() || I->isAtomic() ||
            isa<FenceInst>(I))
          return false;
-@@ -425,8 +431,9 @@
+@@ -425,8 +435,9 @@
    unsigned memWidth(unsigned E) const {
      return E == SEW ? 7 : E == 8 ? 0 : E == 16 ? 5 : 6;
    }
@@ -155,7 +218,7 @@
        return 0;
      unsigned E = LI->getType()->getScalarSizeInBits();
      if (!is_contained({8u, 16u, 32u, 64u}, E) || E > SEW)
-@@ -762,9 +769,62 @@
+@@ -764,9 +775,61 @@
      record(Op, D, Wide, Amount);
      return D;
    }
@@ -187,8 +250,7 @@
 +    unsigned Shift = Log2_32(E / 8);
 +    unsigned Bits = Index->getType()->getScalarSizeInBits();
 +    if (!isa<FixedVectorType>(Index->getType()) ||
-+        !is_contained({8u, 16u, 32u, 64u}, Bits) ||
-+        (SEW != 64 && Bits + Shift + unsigned(Zero) > SEW) || Bits > SEW)
++        !fitsC906Index(Bits, Shift, Zero, SEW))
 +      return 0;
 +    unsigned Base = input(G->getPointerOperand());
 +    unsigned Off = load(dyn_cast<LoadInst>(Index), !Zero, I);
@@ -218,7 +280,7 @@
      if (Value *Scalar = getSplatValue(V)) {
        if (isa<UndefValue>(Scalar) ||
            Scalar->getType() != V->getType()->getScalarType())
-@@ -1088,6 +1148,9 @@
+@@ -1090,6 +1153,9 @@
          Types.push_back(ScalableVectorType::get(B.getInt8Ty(), O.M * 16));
        SmallVector<Value *> Args;
        switch (Shape) {
@@ -228,7 +290,7 @@
        case 'L':
          Args.push_back(Inputs[O.A - 1]);
          break;
-@@ -1284,6 +1347,15 @@
+@@ -1286,6 +1352,15 @@
        return true;
      }
      return false;
@@ -244,7 +306,7 @@
    }
    bool lower(StoreInst &S) {
      Value *Old = S.getValueOperand(), *Root = Old;
-@@ -1830,6 +1902,30 @@
+@@ -1832,6 +1907,30 @@
  #include "RISCVXTVLast.h"
  } // namespace
 
