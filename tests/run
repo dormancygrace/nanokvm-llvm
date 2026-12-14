@@ -242,3 +242,13 @@ for level in 2 3; do
     done
   done
 done
+for level in 2 3; do
+  for width in 16 32; do
+    check_loop auto-fixed "$level" "$width" vsmul.vv vsmul.vx vnclip{,u}.v{i,x,v} vsadd.vv vssub.vv
+    for name in bias wrap bound offbyone; do
+      sed -n "/<$name>:/,/^$/p" auto-fixed.dump >part.dump
+      test -s part.dump
+      if grep -Eq 'th\.v(nclip|smul)' part.dump; then exit 1; fi
+    done
+  done
+done

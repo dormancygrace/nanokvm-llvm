@@ -243,10 +243,34 @@ integer equality masks and a poison passthrough. Only the packed prefix is
 defined. An explicit fill value stays on the generic path. The measured
 cost grows from 3 to 136 cycles between m1 and m8.
 
-The explicit `vsmul` and `vnclip[u]` intrinsics use RNU (nearest, ties
-toward positive infinity). Expansion saves and restores both `vxrm` and
-`vxsat`. These forms are for an explicit rounding contract. Ordinary
-truncation still uses a non-rounding shift or a narrow store.
+### Saturating arithmetic
+
+The C906 pass recognizes signed fractional products and signed or unsigned
+saturating narrowing in vectorized C loops. For example, a Q15 product
+can be written with a wide intermediate and an explicit upper clamp.
+
+```c
+void q15(short *restrict d, const short *a, const short *b, unsigned n) {
+  for (unsigned i = 0; i < n; ++i) {
+    int x = (a[i] * b[i] + 16384) >> 15;
+    d[i] = x > 32767 ? 32767 : x;
+  }
+}
+```
+
+`vsmul` and `vnclip[u]` use RNU (nearest, ties toward positive infinity).
+The matcher requires the corresponding rounding bias and saturation
+bounds. A dynamic shift can use `(x + (1 << k)) >> (k + 1)` when the shift
+range is provable and the addition cannot wrap. Ordinary non-rounding
+truncation keeps its original lowering. A zero shift needs no rounding
+mode change. Unsigned saturation without a shift keeps the existing
+default vector width because widening it penalizes short inputs.
+
+The backend preserves `vxrm` and sticky `vxsat`. In simple single-block
+loops with one such instruction, a dedicated entry and exit, and free
+scratch registers, save and restore surround the loop. This also applies
+to saturating additions and subtractions. Small inputs can still be
+slower when setup or a scalar tail dominates.
 
 ### Optional C906 vector half arithmetic
 

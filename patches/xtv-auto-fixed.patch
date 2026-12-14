@@ -1,0 +1,465 @@
+--- a/llvm/lib/Target/RISCV/RISCVXTheadVector071.h
++++ b/llvm/lib/Target/RISCV/RISCVXTheadVector071.h
+@@ -19,6 +19,7 @@
+ #include "llvm/Analysis/TargetLibraryInfo.h"
+ #include "llvm/IR/Dominators.h"
+ #include "llvm/Analysis/VectorUtils.h"
++#include "llvm/Analysis/ValueTracking.h"
+ #include "llvm/IR/IRBuilder.h"
+ #include "llvm/IR/IntrinsicsXTV.h"
+ #include "llvm/IR/PatternMatch.h"
+@@ -58,6 +59,8 @@
+     C906Auto("riscv-c906-auto-lmul", cl::Hidden, cl::init(false),
+              cl::desc("Estimate C906 fixed vector width from IR"));
+ unsigned chooseC906LMUL(const Function &F) {
++  if (F.hasFnAttribute("c906-clip-tail"))
++    return 2;
+   if (!C906Auto)
+     return getC906LMUL();
+   // TTI's register width is queried per function. Estimate the busiest block,
+@@ -111,6 +114,8 @@
+   return C906Auto ? 128 * chooseC906LMUL(F) : 128;
+ }
+ bool c906UseShortTail(const Function &F) {
++  if (F.hasFnAttribute("c906-clip-tail"))
++    return true;
+   if (!C906Auto || F.hasOptSize() || chooseC906LMUL(F) == 1)
+     return false;
+   // A resumed FindIV epilogue no longer starts at lane zero. The TTI
+@@ -140,6 +145,7 @@
+ }
+
+ namespace {
++#include "RISCVXTVFixed.h"
+ class C906Tree {
+   Instruction &Store;
+   const RISCVSubtarget &ST;
+@@ -1479,6 +1485,49 @@
+       return false;
+     return lower(S);
+   }
++  unsigned fixedPoint(const XTVFixed &P) {
++    using namespace Intrinsic;
++    if (P.Factor) {
++      unsigned A = load(P.Data);
++      bool Vector = P.Factor->getType()->isVectorTy();
++      unsigned B = Vector ? load(cast<LoadInst>(P.Factor)) : input(P.Factor);
++      if (!A || !B)
++        return 0;
++      unsigned D = alloc();
++      record(Vector ? xtheadvector_vsmul_vv : xtheadvector_vsmul_vx, D, A, B);
++      return D;
++    }
++    if (!canSink(P.Data) || M > 4)
++      return 0;
++    unsigned Ptr = input(P.Data->getPointerOperand());
++    if (!Ptr)
++      return 0;
++    ID Op = P.Unsigned ? xtheadvector_vnclipu_vi : xtheadvector_vnclip_vi;
++    unsigned Amount = P.Shift;
++    if (P.Amount) {
++      if (P.Amount->getType()->isVectorTy()) {
++        unsigned K = emit(P.Amount);
++        if (!K)
++          return 0;
++        Amount = alloc();
++        record(xtheadvector_vadd_vi, Amount, K, 1);
++        Op = P.Unsigned ? xtheadvector_vnclipu_vv : xtheadvector_vnclip_vv;
++      } else {
++        Amount = input(P.Amount);
++        if (!Amount)
++          return 0;
++        Op = P.Unsigned ? xtheadvector_vnclipu_vx : xtheadvector_vnclip_vx;
++      }
++    }
++    unsigned Wide = alloc(), D = alloc();
++    Width = 2 * SEW;
++    Group = 2 * M;
++    scalarOp(7, 7, 1, Wide, Ptr);
++    Width = SEW;
++    Group = M;
++    record(Op, D, Wide, Amount);
++    return D;
++  }
+   bool lower(StoreInst &S) {
+     Value *Old = S.getValueOperand(), *Root = Old;
+     // Only directly loaded half operands of these four operations are
+@@ -1497,10 +1546,13 @@
+     unsigned E = Old->getType()->getScalarSizeInBits();
+     Value *X = nullptr, *Y = nullptr;
+     Intrinsic::ID High = Intrinsic::not_intrinsic;
++    auto Fixed = XTVFixed::match(S);
++    if (Fixed && (!setup(Old->getType()) || (!Fixed->Factor && M > 4)))
++      Fixed.reset();
+     if (auto *Tr = dyn_cast<TruncInst>(Old)) {
+       if (isa<FixedVectorType>(Old->getType()) && setup(Old->getType()))
+         High = highProduct(Tr, X, Y);
+-      if (!High)
++      if (!High && !Fixed)
+         Root = Tr->getOperand(0);
+     }
+     if (!S.isSimple() || S.getPointerAddressSpace() ||
+@@ -1508,7 +1560,9 @@
+         !setup(Root->getType()))
+       return false;
+     unsigned R;
+-    if (High) {
++    if (Fixed) {
++      R = fixedPoint(*Fixed);
++    } else if (High) {
+       unsigned A = emit(X);
+       unsigned B = Y->getType()->isVectorTy() ? emit(Y) : input(Y);
+       if (!A || !B)
+--- a/llvm/lib/Target/RISCV/RISCVTargetMachine.cpp
++++ b/llvm/lib/Target/RISCV/RISCVTargetMachine.cpp
+@@ -693,8 +693,10 @@
+
+   PB.registerVectorizerStartEPCallback(
+       [this](FunctionPassManager &FPM, OptimizationLevel Level) {
+-        if (Level >= OptimizationLevel::O2)
++        if (Level >= OptimizationLevel::O2) {
++          FPM.addPass(C906ClipWidth(*this));
+           FPM.addPass(C906LastPolicy(*this));
++        }
+       });
+
+   PB.registerLateLoopOptimizationsEPCallback([=](LoopPassManager &LPM,
+--- /dev/null
++++ b/llvm/lib/Target/RISCV/RISCVXTVFixed.h
+@@ -0,0 +1,218 @@
++// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
++// Match the same saturation contract before and after LoopVectorize.
++// RNU adds half a unit before shifting. A wrapping add, a different bias
++// or a near-miss bound is not a saturating rounded operation.
++struct XTVFixed {
++  LoadInst *Data;
++  Value *Factor;
++  unsigned Shift;
++  bool Unsigned;
++  // Either an invariant shift or a narrow vector of shift-minus-one.
++  Value *Amount = nullptr;
++
++  static ConstantInt *constant(Value *V) {
++    if (V->getType()->isVectorTy())
++      V = getSplatValue(V);
++    return dyn_cast_or_null<ConstantInt>(V);
++  }
++
++  static bool peel(Value *&V, Intrinsic::ID ID, int64_t Bound) {
++    auto *I = dyn_cast<IntrinsicInst>(V);
++    if (!I || I->getIntrinsicID() != ID)
++      return false;
++    for (unsigned J = 0; J != 2; ++J)
++      if (auto *C = constant(I->getArgOperand(J)))
++        if (C->getValue().isSignedIntN(64) && C->getSExtValue() == Bound) {
++          V = I->getArgOperand(1 - J);
++          return true;
++        }
++    return false;
++  }
++
++  static std::optional<XTVFixed> match(StoreInst &S) {
++    using namespace Intrinsic;
++    auto *Tr = dyn_cast<TruncInst>(S.getValueOperand());
++    if (!Tr || !S.isSimple() || S.getPointerAddressSpace())
++      return std::nullopt;
++    unsigned E = Tr->getType()->getScalarSizeInBits();
++    if (!is_contained({8u, 16u, 32u}, E) || S.getAlign().value() * 8 < E)
++      return std::nullopt;
++    Value *V = Tr->getOperand(0);
++    unsigned W = V->getType()->getScalarSizeInBits();
++    if (W < 2 * E)
++      return std::nullopt;
++    int64_t Sign = int64_t(1) << (E - 1);
++    bool U = peel(V, umin, 2 * Sign - 1);
++    bool Lower = false;
++    if (!U) {
++      Lower = peel(V, smax, -Sign);
++      if (!peel(V, smin, Sign - 1))
++        return std::nullopt;
++      if (!Lower)
++        Lower = peel(V, smax, -Sign);
++    }
++
++    unsigned Shift = 0;
++    Value *Dynamic = nullptr;
++    if (auto *Shr = dyn_cast<BinaryOperator>(V)) {
++      if (Shr->getOpcode() != (U ? Instruction::LShr : Instruction::AShr))
++        return std::nullopt;
++      auto *Add = dyn_cast<BinaryOperator>(Shr->getOperand(0));
++      if (!Add || Add->getOpcode() != Instruction::Add)
++        return std::nullopt;
++      Value *Count = Shr->getOperand(1);
++      if (auto *Amount = constant(Count)) {
++        if (!Amount->getValue().isIntN(6) || Amount->isZero())
++          return std::nullopt;
++        Shift = Amount->getZExtValue();
++        if (Shift >= 2 * E)
++          return std::nullopt;
++        auto *Bias = constant(Add->getOperand(1));
++        if (!Bias || Bias->getValue() != (uint64_t(1) << (Shift - 1)))
++          return std::nullopt;
++        V = Add->getOperand(0);
++        if (Shift > 31)
++          Dynamic = Amount;
++      } else {
++        // Match (x + (1 << k)) >> (k + 1). The hardware masks the
++        // shift to log2(2*SEW) low bits, so prove that no bits are lost.
++        auto scalarOrSelf = [](Value *X) {
++          if (X->getType()->isVectorTy())
++            if (Value *Splat = getSplatValue(X))
++              return Splat;
++          return X;
++        };
++        auto *Plus = dyn_cast<BinaryOperator>(scalarOrSelf(Count));
++        if (!Plus || Plus->getOpcode() != Instruction::Add ||
++            !PatternMatch::match(Plus->getOperand(1), PatternMatch::m_One()))
++          return std::nullopt;
++        Value *K = Plus->getOperand(0);
++        if (!computeKnownBits(K, S.getModule()->getDataLayout())
++                 .getMaxValue()
++                 .ult(2 * E - 1))
++          return std::nullopt;
++        V = nullptr;
++        for (unsigned J = 0; J != 2; ++J) {
++          auto *Bias =
++              dyn_cast<BinaryOperator>(scalarOrSelf(Add->getOperand(J)));
++          if (Bias && Bias->getOpcode() == Instruction::Shl &&
++              PatternMatch::match(Bias->getOperand(0), PatternMatch::m_One()) &&
++              Bias->getOperand(1) == K)
++            V = Add->getOperand(1 - J);
++        }
++        if (!V)
++          return std::nullopt;
++        Dynamic = Plus;
++        if (Plus->getType()->isVectorTy()) {
++          auto *Z = dyn_cast<ZExtInst>(K);
++          if (!Z || Z->getSrcTy() != Tr->getType())
++            return std::nullopt;
++          Dynamic = Z->getOperand(0);
++        }
++      }
++      if (auto *Mul = dyn_cast<BinaryOperator>(V)) {
++        // Two signed E-bit factors, the rounding bias and the product
++        // all fit in 2E bits. Only MIN * MIN can saturate.
++        if (U || Shift != E - 1 || Mul->getOpcode() != Instruction::Mul)
++          return std::nullopt;
++        auto factor = [&](Value *X) -> Value * {
++          if (auto *Ext = dyn_cast<SExtInst>(X))
++            if (Ext->getSrcTy() == Tr->getType() &&
++                isa<LoadInst>(Ext->getOperand(0)))
++              return Ext->getOperand(0);
++          Value *K = X->getType()->isVectorTy() ? getSplatValue(X) : X;
++          if (K &&
++              ComputeNumSignBits(K, S.getModule()->getDataLayout()) > W - E)
++            return K;
++          return nullptr;
++        };
++        Value *A = factor(Mul->getOperand(0)), *B = factor(Mul->getOperand(1));
++        if (!A || !B)
++          return std::nullopt;
++        if (!A->getType()->isVectorTy())
++          std::swap(A, B);
++        if (!A->getType()->isVectorTy() || !isa<LoadInst>(A))
++          return std::nullopt;
++        return XTVFixed{cast<LoadInst>(A), B, Shift, false};
++      }
++      // A 2E-bit input plus the bias must not wrap before the shift.
++      if (W == 2 * E &&
++          !(U ? Add->hasNoUnsignedWrap() : Add->hasNoSignedWrap()))
++        return std::nullopt;
++    }
++    if (!U && !Lower && Shift < E)
++      return std::nullopt;
++    if (W != 2 * E) {
++      auto *Ext = dyn_cast<CastInst>(V);
++      if (!Ext ||
++          Ext->getOpcode() != (U ? Instruction::ZExt : Instruction::SExt))
++        return std::nullopt;
++      V = Ext->getOperand(0);
++    }
++    auto *L = dyn_cast<LoadInst>(V);
++    if (!L || !L->isSimple() || L->getPointerAddressSpace() ||
++        L->getAlign().value() * 8 < 2 * E ||
++        V->getType()->getScalarSizeInBits() != 2 * E)
++      return std::nullopt;
++    return XTVFixed{L, nullptr, Shift, U, Dynamic};
++  }
++};
++
++// Default VF follows the wide load. A narrowed result needs a complete
++// register, so request one destination group only on simple clip loops.
++struct C906ClipWidth : OptionalPassInfoMixin<C906ClipWidth> {
++  const RISCVTargetMachine &TM;
++  explicit C906ClipWidth(const RISCVTargetMachine &TM) : TM(TM) {}
++  PreservedAnalyses run(Function &F, FunctionAnalysisManager &AM) {
++    if (!useC906V071(*TM.getSubtargetImpl(F)) || F.hasOptSize() ||
++        F.hasFnAttribute(Attribute::NoImplicitFloat) ||
++        F.hasFnAttribute(Attribute::StrictFP) ||
++        VectorizerParams::VectorizationFactor.getKnownMinValue() ||
++        VectorizerParams::isInterleaveForced() || C906Auto ||
++        C906LMUL.getNumOccurrences())
++      return PreservedAnalyses::all();
++    bool Changed = false;
++    for (Loop *L : AM.getResult<LoopAnalysis>(F).getLoopsInPreorder()) {
++      if (L->getNumBlocks() != 1 ||
++          hasVectorizeTransformation(L) != TM_Unspecified ||
++          hasDisableAllTransformsHint(L) ||
++          findOptionMDForLoop(L, "llvm.loop.vectorize.width") ||
++          findOptionMDForLoop(L, "llvm.loop.interleave.count") ||
++          findOptionMDForLoop(L, "llvm.loop.isvectorized"))
++        continue;
++      StoreInst *S = nullptr;
++      unsigned Loads = 0;
++      for (Instruction &I : *L->getHeader()) {
++        if (isa<LoadInst>(I))
++          ++Loads;
++        else if (I.mayHaveSideEffects()) {
++          if (S || !isa<StoreInst>(I)) {
++            S = nullptr;
++            break;
++          }
++          S = cast<StoreInst>(&I);
++        }
++      }
++      if (!S || !Loads || Loads > 2 ||
++          !S->getValueOperand()->getType()->isIntegerTy())
++        continue;
++      auto P = XTVFixed::match(*S);
++      if (!P || P->Factor || !L->contains(P->Data) ||
++          (Loads > 1 && !P->Amount) || (!P->Amount && !P->Shift && P->Unsigned))
++        continue;
++      unsigned E = S->getValueOperand()->getType()->getIntegerBitWidth();
++      if (AM.getResult<LoopAnalysis>(F).getLoopsInPreorder().size() == 1)
++        F.addFnAttr("c906-clip-tail");
++      else {
++        addStringMetadataToLoop(L, "llvm.loop.vectorize.width", 128 / E);
++        addStringMetadataToLoop(L, "llvm.loop.interleave.count", 1);
++      }
++      Changed = true;
++    }
++    if (!Changed)
++      return PreservedAnalyses::all();
++    PreservedAnalyses PA;
++    PA.preserveSet<CFGAnalyses>();
++    return PA;
++  }
++};
+--- a/llvm/lib/Target/RISCV/RISCVXTVExpand.h
++++ b/llvm/lib/Target/RISCV/RISCVXTVExpand.h
+@@ -33,6 +33,66 @@
+            I.getOpcode() == RISCV::CSRRW || I.getOpcode() == RISCV::CSRRWI ||
+            I.getOpcode() == RISCV::CSRRS || I.getOpcode() == RISCV::CSRRSI ||
+            I.getOpcode() == RISCV::CSRRC || I.getOpcode() == RISCV::CSRRCI;
++  }
++  // Immediately after expansion, each recorded operation has one or
++  // two CSR saves and matching restores. Reuse those saves
++  // only through a single-entry self loop with a private exit and dead
++  // scratch registers. Unrecognized instruction sequences stay local.
++  static void hoistSat(MachineInstr &Op, bool RNU,
++                       const TargetRegisterInfo &TRI) {
++    auto &BB = *Op.getParent();
++    auto Unsafe = [](const MachineBasicBlock &B) {
++      return B.isEHPad() || B.hasAddressTaken() ||
++             B.isInlineAsmBrIndirectTarget() || &B == &B.getParent()->front();
++    };
++    if (Unsafe(BB) || BB.pred_size() != 2 || BB.succ_size() != 2 ||
++        !BB.isSuccessor(&BB))
++      return;
++    auto *Pre = *BB.pred_begin();
++    if (Pre == &BB)
++      Pre = *std::next(BB.pred_begin());
++    auto *Exit = *BB.succ_begin();
++    if (Exit == &BB)
++      Exit = *std::next(BB.succ_begin());
++    if (Pre == Exit || Pre == &BB || Exit == &BB || Pre->succ_size() != 1 ||
++        !Pre->isLayoutSuccessor(&BB) ||
++        Pre->getFirstTerminator() != Pre->end() || Unsafe(*Exit) ||
++        Exit->pred_size() != 1 || Exit->isEHScopeEntry())
++      return;
++    SmallVector<MCRegister, 2> Scratch{RISCV::X5};
++    if (RNU)
++      Scratch.push_back(RISCV::X6);
++    for (auto R : Scratch)
++      if (BB.isLiveIn(R) || Exit->isLiveIn(R))
++        return;
++    auto It = Op.getIterator();
++    unsigned Count = RNU ? 2 : 1;
++    auto Save = std::prev(It, Count), Restore = std::next(It);
++    for (auto &I : BB) {
++      if (&I == &Op || &I == &*Save || &I == &*Restore ||
++          (RNU && (&I == &*std::next(Save) || &I == &*std::next(Restore))) ||
++          I.isDebugInstr())
++        continue;
++      if (I.isBundled() || I.isInlineAsm() || I.isCall())
++        return;
++      for (auto R : Scratch)
++        if (I.readsRegister(R, &TRI) || I.modifiesRegister(R, &TRI))
++          return;
++      if (mode(I) < 0 && !integer(I) && I.getOpcode() != RISCV::TH_VLE_V &&
++          I.getOpcode() != RISCV::TH_VSE_V &&
++          I.getOpcode() != RISCV::TH_VAND_VI &&
++          I.getOpcode() != RISCV::TH_VAND_VX &&
++          I.getOpcode() != RISCV::TH_VADD_VI && !I.isConditionalBranch() &&
++          !I.isUnconditionalBranch())
++        return;
++    }
++    Pre->splice(Pre->end(), &BB, Save, It);
++    Exit->splice(Exit->begin(), &BB, Restore, std::next(Restore, Count));
++    for (auto *Block : {&BB, Exit}) {
++      for (auto R : Scratch)
++        Block->addLiveIn(R);
++      Block->sortUniqueLiveIns();
++    }
+   }
+   static bool hoistSelfLoops(MachineFunction &MF, const TargetRegisterInfo &TRI) {
+     bool Changed = false;
+@@ -379,6 +439,7 @@
+     const auto &TRI = *ST.getRegisterInfo();
+     bool Strip = MF.getFunction().hasFnAttribute("c906-strip-e32");
+     SmallPtrSet<MachineInstr *, 8> MaskConfigs;
++    SmallVector<std::pair<MachineInstr *, bool>> Saturating;
+     bool Changed = BeforeRA && Strip && fuseMAC(MF, TII);
+     for (auto &BB : MF) {
+       int Current = -1;
+@@ -500,6 +561,10 @@
+         bool Sat = RNU ||
+                    Real == RISCV::TH_VSADDU_VV || Real == RISCV::TH_VSADD_VV ||
+                    Real == RISCV::TH_VSSUBU_VV || Real == RISCV::TH_VSSUB_VV;
++        // A zero shift cannot round. Clipping still sets sticky vxsat.
++        if ((Real == RISCV::TH_VNCLIP_WI || Real == RISCV::TH_VNCLIPU_WI) &&
++            MI.getOperand(2).getImm() == 0)
++          RNU = false;
+         bool RTZ =
+             Real == RISCV::TH_VFCVT_X_F_V || Real == RISCV::TH_VFCVT_XU_F_V;
+         if (BeforeRA) {
+@@ -570,6 +635,8 @@
+           MIB.add(Tuple);
+         }
+         MIB.cloneMemRefs(MI);
++        if (Sat)
++          Saturating.emplace_back(MIB.getInstr(), RNU);
+         if (RNU)
+           BuildMI(BB, MI, DL, TII.get(RISCV::CSRRW), RISCV::X0)
+               .addImm(10)
+@@ -583,6 +650,8 @@
+       }
+     }
+     if (!BeforeRA && Changed) {
++      for (auto [Op, RNU] : Saturating)
++        hoistSat(*Op, RNU, TRI);
+       if (C906VL == cl::boolOrDefault::BOU_TRUE || !MaskConfigs.empty())
+         simplifyVL(MF, TRI, MaskConfigs);
+       if (C906Mix)
+--- a/llvm/lib/Target/RISCV/RISCVTargetTransformInfo.h
++++ b/llvm/lib/Target/RISCV/RISCVTargetTransformInfo.h
+@@ -184,7 +184,8 @@
+
+   unsigned getNumberOfParts(Type *Ty) const override;
+   unsigned getEpilogueVectorizationMinVF() const override {
+-    if (useC906V071(*ST) && autoC906Width(*C906Fn) > 128)
++    if (useC906V071(*ST) &&
++        (autoC906Width(*C906Fn) > 128 || C906Fn->hasFnAttribute("c906-clip-tail")))
+       return 4;
+     return BaseT::getEpilogueVectorizationMinVF();
+   }
