@@ -380,6 +380,13 @@ for level in 2 3; do
     "$cc" "${isa[@]}" "${xt[@]}" -O"$level" "${flags[@]}" -c "$d/product-tail.c" -o product.o
     "$ld" --lto-O"$level" -mllvm -mattr=+m,+a,+f,+d,+c,+xtheadvector \
       -mllvm -verify-machineinstrs -static start.o product-ref.o product.o -o "$out"
+    "$tool/bin/llvm-objdump" -d -M no-aliases "$out" >product.dump
+    for pair in q7:8 q15:16 q31:32; do
+      for suffix in '' x; do
+        sed -n "/<${pair%:*}$suffix>:/,/^$/p" product.dump >part.dump
+        grep -Eq "th\.vsetvli[[:space:]]+zero, [ast][0-9]+, e${pair#*:}, m1" part.dump
+      done
+    done
     "$emu" -cpu c906fdv "./$out"
   done
 done
