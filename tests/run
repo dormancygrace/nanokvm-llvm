@@ -191,3 +191,13 @@ for level in 2 3; do
     check_loop high-mul "$level" "$width" vmulh{,u,su}.{vv,vx}
   done
 done
+(
+  xt+=(-ffast-math -fno-unroll-loops)
+  for level in 2 3; do
+    for width in 4 8; do
+      check_loop fp-reduce "$level" "$width" vfredmin.vs vfredmax.vs
+    done
+  done
+)
+"$cc" "${isa[@]}" "${xt[@]}" -O3 -mllvm -force-vector-width=4 -S "$d/fp-reduce.c" -o strict.s
+if grep -Eq 'th.vfred(m(in|ax))' strict.s; then exit 1; fi

@@ -1,0 +1,180 @@
+--- a/llvm/include/llvm/IR/IntrinsicsXTV.td
++++ b/llvm/include/llvm/IR/IntrinsicsXTV.td
+@@ -142,6 +142,12 @@
+   def int_xtheadvector_#op : Intrinsic<[llvm_anyvector_ty],
+       [LLVMMatchType<0>, llvm_i64_ty, llvm_i64_ty],
+       [IntrHasSideEffects, ImmArg<ArgIndex<2>>]>;
++def int_xtheadvector_vfredmin_vs : Intrinsic<[llvm_anyvector_ty],
++    [LLVMMatchType<0>, LLVMMatchType<0>, llvm_i64_ty],
++    [IntrHasSideEffects, ImmArg<ArgIndex<2>>]>;
++def int_xtheadvector_vfredmax_vs : Intrinsic<[llvm_anyvector_ty],
++    [LLVMMatchType<0>, LLVMMatchType<0>, llvm_i64_ty],
++    [IntrHasSideEffects, ImmArg<ArgIndex<2>>]>;
+ def int_xtheadvector_vslidedown_vx : Intrinsic<[llvm_anyvector_ty],
+     [LLVMMatchType<0>, llvm_i64_ty, llvm_i64_ty],
+     [IntrHasSideEffects, ImmArg<ArgIndex<2>>]>;
+--- a/llvm/lib/Target/RISCV/RISCVISelDAGToDAG.cpp
++++ b/llvm/lib/Target/RISCV/RISCVISelDAGToDAG.cpp
+@@ -1224,6 +1224,8 @@
+       XTV_INTEGER(VDIVU_VV, vdivu_vv)
+       XTV_INTEGER(VREM_VV, vrem_vv)
+       XTV_INTEGER(VREMU_VV, vremu_vv)
++      XTV_FLOAT(VFREDMIN_VS, vfredmin_vs)
++      XTV_FLOAT(VFREDMAX_VS, vfredmax_vs)
+       XTV_FLOAT(VFDIV_VV, vfdiv_vv)
+       XTV_FLOAT(VFSQRT_V, vfsqrt_v)
+       XTV_FLOAT(VFMUL_VV, vfmul_vv)
+--- a/llvm/lib/Target/RISCV/RISCVSchedC906.td
++++ b/llvm/lib/Target/RISCV/RISCVSchedC906.td
+@@ -161,6 +161,17 @@
+ def : InstRW<[WriteVST1R], (instrs TH_VSB_V, TH_VSH_V, TH_VSW_V, TH_VSE_V)>;
+ def : InstRW<[WriteVIDivV_M1_E32], (instrs TH_VDIV_VV, TH_VDIVU_VV,
+                                            TH_VREM_VV, TH_VREMU_VV)>;
++def : InstRW<[WriteVFRedMinMaxV_From_M1_E32],
++    (instrs TH_VFREDMIN_VS, TH_VFREDMAX_VS)>;
++// Independent reductions issue three cycles before the result can be reused.
++foreach m = [1, 2, 4, 8] in
++  foreach e = [16, 32, 64] in {
++    defvar c = !cond(!eq(e,64): !sub(!mul(6,m),1),
++                     !eq(e,16): !add(!mul(4,m), !if(!eq(m,1),8,9)),
++                     true: !add(!mul(4,m), !if(!eq(m,1),5,6)));
++    def : C906Pipe<!cast<SchedWrite>("WriteVFRedMinMaxV_From_M"#m#"_E"#e),
++                   !add(c,3), C906VA, c>;
++  }
+ def : InstRW<[WriteVFDivV_M1_E32], (instrs TH_VFDIV_VV, TH_VFSQRT_V)>;
+ foreach m = [1,2,4,8] in {
+   defvar mx = "_M"#m;
+--- a/llvm/lib/Target/RISCV/RISCVXTV.def
++++ b/llvm/lib/Target/RISCV/RISCVXTV.def
+@@ -147,3 +147,5 @@
+ XTV(VMULH_VX, vmulh_vx, H)
+ XTV(VMULHU_VX, vmulhu_vx, H)
+ XTV(VMULHSU_VX, vmulhsu_vx, H)
++XTV(VFREDMIN_VS, vfredmin_vs, R)
++XTV(VFREDMAX_VS, vfredmax_vs, R)
+--- a/llvm/lib/Target/RISCV/RISCVXTVExpand.h
++++ b/llvm/lib/Target/RISCV/RISCVXTVExpand.h
+@@ -447,6 +447,10 @@
+           XTV_WIDTH(VREMU_VV, 8)
+           XTV_WIDTH(VREMU_VV, 16)
+           XTV_WIDTH(VREMU_VV, 64)
++          XTV_WIDTH(VFREDMIN_VS, 16)
++          XTV_WIDTH(VFREDMIN_VS, 64)
++          XTV_WIDTH(VFREDMAX_VS, 16)
++          XTV_WIDTH(VFREDMAX_VS, 64)
+           XTV_WIDTH(VFDIV_VV, 16)
+           XTV_WIDTH(VFDIV_VV, 64)
+           XTV_WIDTH(VFSQRT_V, 16)
+--- a/llvm/lib/Target/RISCV/RISCVXTVPseudos.td
++++ b/llvm/lib/Target/RISCV/RISCVXTVPseudos.td
+@@ -1450,3 +1450,15 @@
+         Sched<[!cast<SchedWrite>("WriteVIMulX_M"#m)]>;
+   }
+ }
++
++let hasSideEffects = 1, mayLoad = 0, mayStore = 0 in
++foreach m = [1, 2, 4, 8] in {
++  defvar RC = !cast<RegisterClass>(!if(!eq(m, 1), "VRNoV0", "VRM"#m#"NoV0"));
++  foreach e = [16, 32, 64] in {
++    defvar suffix = !if(!eq(e, 32), "", "_E"#e);
++    foreach op = ["VFREDMAX_VS", "VFREDMIN_VS"] in
++      def PseudoXTV_#op#suffix#_M#m : Pseudo<(outs RC:$dst),
++          (ins RC:$a, RC:$b, uimm5:$vtype), []>,
++          Sched<[!cast<SchedWrite>("WriteVFRedMinMaxV_From_M"#m#"_E"#e)]>;
++  }
++}
+--- a/llvm/lib/Target/RISCV/RISCVXTheadVector071.h
++++ b/llvm/lib/Target/RISCV/RISCVXTheadVector071.h
+@@ -1254,8 +1254,18 @@
+   bool reduce(IntrinsicInst &Red) {
+     unsigned F, Op = Instruction::Call;
+     Intrinsic::ID MinMax = Intrinsic::not_intrinsic;
+-    bool FP = Red.getIntrinsicID() == Intrinsic::vector_reduce_fadd;
++    bool AddFP = Red.getIntrinsicID() == Intrinsic::vector_reduce_fadd;
++    bool Extrema = Red.getIntrinsicID() == Intrinsic::vector_reduce_fmin ||
++                   Red.getIntrinsicID() == Intrinsic::vector_reduce_fmax;
++    bool FP = AddFP || Extrema;
+     switch (Red.getIntrinsicID()) {
++    case Intrinsic::vector_reduce_fmin:
++    case Intrinsic::vector_reduce_fmax:
++      if (!Red.hasAllowReassoc() || !Red.hasNoSignedZeros() || !Red.hasNoNaNs())
++        return false;
++      F = Red.getIntrinsicID() == Intrinsic::vector_reduce_fmin ? 5 : 7;
++      MinMax = F == 5 ? Intrinsic::minnum : Intrinsic::maxnum;
++      break;
+     case Intrinsic::vector_reduce_fadd:
+       if (!Red.hasAllowReassoc() || !Red.hasNoSignedZeros() ||
+           !PatternMatch::match(Red.getArgOperand(0),
+@@ -1299,10 +1309,10 @@
+     default:
+       return false;
+     }
+-    auto *Step = dyn_cast<Instruction>(Red.getArgOperand(FP ? 1 : 0));
++    auto *Step = dyn_cast<Instruction>(Red.getArgOperand(AddFP ? 1 : 0));
+     if (!Step ||
+         (FP && (!isa<FPMathOperator>(Step) || !Step->hasAllowReassoc() ||
+-                !Step->hasNoSignedZeros())) ||
++                !Step->hasNoSignedZeros() || (Extrema && !Step->hasNoNaNs()))) ||
+         !Step->hasNUses(2) || Step->getOpcode() != Op ||
+         (Op == Instruction::Call &&
+          cast<CallInst>(Step)->getIntrinsicID() != MinMax))
+@@ -1319,7 +1329,7 @@
+       auto *Init =
+           dyn_cast_or_null<Constant>(getSplatValue(P->getIncomingValue(1 - K)));
+       if (!Init || isa<UndefValue>(Init) ||
+-          (FP && !PatternMatch::match(Init, PatternMatch::m_AnyZeroFP())))
++          (AddFP && !PatternMatch::match(Init, PatternMatch::m_AnyZeroFP())))
+         return false;
+       C906Tree Seq(*Step, ST);
+
+@@ -1342,6 +1352,41 @@
+         return false;
+       // Preserve a vector recurrence until the unique exit. Only a full chunk
+       // enters this block. Leave LLVM's scalar remainder completely intact.
++      // Extrema are idempotent. Keep all lanes live until the sole exit
++      // and use the original splat as the extra scalar seed. Reducing in
++      // the loop would serialize every group on the FP reduction latency.
++      if (Extrema) {
++        if (Red.getParent() == BB ||
++            Red.getParent()->getSinglePredecessor() != BB ||
++            P->getIncomingBlock(1 - K)->getSingleSuccessor() != BB ||
++            !isa<ConstantFP>(Init))
++          return false;
++        using namespace Intrinsic;
++        auto *Pre = P->getIncomingBlock(1 - K);
++        IRBuilder<> Entry(Pre->getTerminator()), Body(Step), Exit(&Red);
++        auto *VT = ScalableVectorType::get(Body.getInt8Ty(), Seq.M * 8);
++        auto *Mode = Body.getInt64(((Log2_32(Seq.SEW) - 3) << 2) | Log2_32(Seq.M));
++        auto *Bits = Entry.getInt64(
++            cast<ConstantFP>(Init)->getValueAPF().bitcastToAPInt().getZExtValue());
++        auto *Seed = Entry.CreateIntrinsic(xtheadvector_vmv_v_x, {VT}, {Bits, Mode});
++        auto *Vec = PHINode::Create(VT, 2, "c906.extrema", P->getIterator());
++        Vec->addIncoming(Seed, Pre);
++        auto *Chunk = Seq.finish(Body, Data);
++        auto *Next = Body.CreateIntrinsic(
++            F == 5 ? xtheadvector_vfmin_vv : xtheadvector_vfmax_vv, {VT},
++            {Chunk, Vec, Mode});
++        Vec->addIncoming(Next, BB);
++        auto *Result = Exit.CreateIntrinsic(
++            F == 5 ? xtheadvector_vfredmin_vs : xtheadvector_vfredmax_vs, {VT},
++            {Next, Seed, Mode});
++        auto *Low = Exit.CreateIntrinsic(xtheadvector_vext_x_v, {VT}, {Result, Mode});
++        auto *Raw = Exit.CreateTruncOrBitCast(Low, Exit.getIntNTy(Seq.SEW));
++        Red.replaceAllUsesWith(Exit.CreateBitCast(Raw, Init->getType()));
++        Red.eraseFromParent();
++        P->setIncomingValue(K, PoisonValue::get(P->getType()));
++        RecursivelyDeleteTriviallyDeadInstructions(Step);
++        return true;
++      }
+       if (C906Carry && !FP && F <= 3 && Red.getParent() != BB &&
+           BB->getSingleSuccessor() == nullptr &&
+           Red.getParent()->getSinglePredecessor() == BB &&
+@@ -2028,6 +2073,8 @@
+       for (auto &I : BB)
+         if (auto *II = dyn_cast<IntrinsicInst>(&I))
+           if (II->getIntrinsicID() == Intrinsic::vector_reduce_fadd ||
++              II->getIntrinsicID() == Intrinsic::vector_reduce_fmin ||
++              II->getIntrinsicID() == Intrinsic::vector_reduce_fmax ||
+               (II->getType()->isIntegerTy() && II->arg_size() == 1 &&
+                isa<FixedVectorType>(II->getArgOperand(0)->getType())))
+             Reds.push_back(II);

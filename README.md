@@ -223,3 +223,8 @@ For a truncated product shifted right by exactly one input width, the C906
 pass selects `vmulh`, `vmulhu` or `vmulhsu` from the extensions of the factors.
 The mixed scalar form requires an unsigned scalar. The reverse case stays
 on the ordinary path.
+
+Floating extrema reductions require reassociation, no NaNs and no signed
+zeros on both the loop step and reduction. Supported loops carry vector
+min/max values and reduce once at the exit. Strict FP code stays on the
+existing path.
