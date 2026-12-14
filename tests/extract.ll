@@ -52,3 +52,25 @@ exit:
   %r = select i1 %empty, i32 -1, i32 %max
   ret i32 %r
 }
+
+; An unsigned no-wrap flag does not prove signed order. The last chronological
+; match can have a negative index while an earlier positive lane remains.
+define i32 @signed_wrap(ptr %p, i64 %count) {
+entry:
+  br label %body
+body:
+  %i = phi i64 [ 0, %entry ], [ %next, %body ]
+  %idx = phi <16 x i32> [ <i32 0, i32 1, i32 2, i32 3, i32 4, i32 5, i32 6, i32 7, i32 8, i32 9, i32 10, i32 11, i32 12, i32 13, i32 14, i32 15>, %entry ], [ %inc, %body ]
+  %prev = phi <16 x i32> [ splat (i32 -2147483648), %entry ], [ %update, %body ]
+  %addr = getelementptr <16 x i32>, ptr %p, i64 %i
+  %v = load <16 x i32>, ptr %addr, align 4
+  %mask = icmp eq <16 x i32> %v, zeroinitializer
+  %update = select <16 x i1> %mask, <16 x i32> %prev, <16 x i32> %idx
+  %inc = add nuw <16 x i32> %idx, splat (i32 16)
+  %next = add i64 %i, 1
+  %stop = icmp eq i64 %next, %count
+  br i1 %stop, label %exit, label %body
+exit:
+  %max = call i32 @llvm.vector.reduce.smax.v16i32(<16 x i32> %update)
+  ret i32 %max
+}

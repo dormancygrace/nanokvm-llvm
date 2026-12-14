@@ -51,3 +51,38 @@ TEST(sar, (int)a[i] >> b[i], 0xa551038fu)
 // adds/subs.
 TEST(nonzero, a[i] + b[i], a[i] + 3)
 TEST(reversed, b[i] - a[i], 0u - a[i])
+
+#ifdef TEST_AUTO
+int lastSigned(const U *a, int n) {
+  int last = -77;
+  for (int i = 0; i < n; ++i)
+    if (a[i])
+      last = i;
+  return last;
+}
+
+long lastZero(const U *a, long n, long fallback) {
+  long last = fallback;
+  for (long i = 0; i < n; ++i)
+    if (!a[i])
+      last = i;
+  return last;
+}
+
+int computedBound(const U *a, U n) {
+  int last = -1;
+  for (U i = 0; i < n - 1; ++i)
+    if (a[i])
+      last = i;
+  return last;
+}
+
+int disabled(const U *a, U n) {
+  int last = -1;
+#pragma clang loop vectorize(disable)
+  for (U i = 0; i < n; ++i)
+    if (a[i])
+      last = i;
+  return last;
+}
+#endif

@@ -19,6 +19,17 @@ static int check(U n) {
     if (a[i])
       want = i;
   }
+#ifdef TEST_AUTO
+  extern int lastSigned(const U *, int);
+  extern long lastZero(const U *, long, long);
+  long zero = 0x100000001L;
+  for (U i = 0; i < n; ++i)
+    if (!a[i])
+      zero = i;
+  if (lastSigned(a, n) != (want < 0 ? -77 : want) ||
+      lastZero(a, n, 0x100000001L) != zero)
+    return 1;
+#endif
   return last(a, n) != want || last32(a, n) != want ||
          last8(x, n) != want || last16(y, n) != want;
 }

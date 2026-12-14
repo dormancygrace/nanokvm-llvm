@@ -71,8 +71,8 @@ for method in reduce prefix off; do
   done
 done
 
-# Check the default and an explicit reduction at the vectorizer's own width.
-"$bin/clang" "${flags[@]}" -O3 -c "$d/masked.c" -o auto.o
+# Check explicit choices at the vectorizer's own width.
+"$bin/clang" "${flags[@]}" -O3 -mllvm -riscv-c906-vlast=off -c "$d/masked.c" -o auto.o
 "$bin/llvm-objdump" -d -M no-aliases auto.o >auto.dump
 if grep -Eq 'th\.(vmpopc|viota|vid|vmfirst)\.' auto.dump; then exit 1; fi
 "$bin/clang" "${flags[@]}" -O3 -mllvm -riscv-c906-vlast=reduce -c "$d/masked.c" -o auto.o
@@ -80,18 +80,56 @@ if grep -Eq 'th\.(vmpopc|viota|vid|vmfirst)\.' auto.dump; then exit 1; fi
 test "$(grep -c 'th.vid.v.*v0.t' auto.dump)" = 4
 test "$(grep -c 'th.vredmaxu.vs' auto.dump)" = 4
 
-# A vectorized IR loop can turn into a larger scalar loop without any
-# vector opcodes. Compare the four functions with scalar code generation.
-for kind in off scalar; do
-  options=()
-  if [[ $kind == scalar ]]; then options=(-fno-vectorize -fno-slp-vectorize); fi
-  "$bin/clang" "${flags[@]}" "${options[@]}" -O3 -ffunction-sections \
-    -mllvm -riscv-c906-vlast=off -c "$d/masked.c" -o "$kind.o"
-  for fn in last last32 last8 last16; do
-    riscv64-linux-gnu-objcopy -O binary -j ".text.$fn" "$kind.o" "$kind-$fn.bin"
-    test -s "$kind-$fn.bin"
+# No forced VF. Check both the two-recurrence umax and the signed
+# INT_MIN sentinel form, with both predicate polarities and scalar tails.
+riscv64-linux-gnu-gcc -march=rv64gc -mabi=lp64d -O2 -ffreestanding \
+  -fno-tree-vectorize -DTEST_AUTO -c "$d/masked-ref.c" -o auto-ref.o
+"$bin/llc" -mtriple=riscv64-linux-gnu -mattr=+xtheadvector,+m,+a,+f,+d,+c \
+  -mtune=thead-c906 -verify-machineinstrs -filetype=obj "$d/extract.ll" -o generic.o
+"$bin/llvm-objdump" -d -M no-aliases generic.o >generic.dump
+if grep -Eq 'th\.(vmpopc|viota|vid|vmfirst)\.' generic.dump; then exit 1; fi
+
+check_prefix() {
+  for fn in last last32 lastSigned lastZero; do
+    "$bin/llvm-objdump" -d -M no-aliases --disassemble-symbols="$fn" "$1" >scan.dump
+    grep -Eq 'th\.vsetvli.*e32, m4' scan.dump
+    for op in vmpopc.m viota.m vmfirst.m; do
+      test "$(grep -Fc "th.$op" scan.dump)" = 1
+    done
+  done
+}
+
+for level in 2 3; do
+  "$bin/clang" "${flags[@]}" -O$level -ffunction-sections -DTEST_AUTO \
+    -c "$d/masked.c" -o auto.o
+  check_prefix auto.o
+  "$bin/ld.lld" -static start.o auto-ref.o auto.o generic.o -o "scan$level"
+  "$emu" -cpu c906fdv "./scan$level"
+  echo "C906 auto last-index O$level PASS"
+done
+"$bin/clang" "${flags[@]}" -O3 -DTEST_AUTO -flto=thin -c "$d/masked.c" -o scan.bc
+"$bin/ld.lld" -r --lto-O3 -mllvm=-mattr=+f,+d -mllvm=-verify-machineinstrs \
+  scan.bc -o scan-lto.o
+check_prefix scan-lto.o
+
+# Scalarized vector IR also lacks vector opcodes. Compare actual function bytes.
+for kind in control off limited novec; do
+  case $kind in
+    control) options=(-fno-vectorize -fno-slp-vectorize) ;;
+    off) options=(-mllvm -riscv-c906-vlast=off) ;;
+    limited) options=(-mllvm -riscv-c906-lmul=2) ;;
+    novec) options=(-fno-vectorize) ;;
+  esac
+  "$bin/clang" "${flags[@]}" "${options[@]}" -O3 -ffunction-sections -DTEST_AUTO \
+    -c "$d/masked.c" -o "$kind.o"
+done
+for fn in last last32 lastSigned lastZero last8 last16 disabled computedBound; do
+  kinds=(control off limited novec)
+  case $fn in last8|last16|disabled|computedBound) kinds+=(auto) ;; esac
+  for kind in "${kinds[@]}"; do
+    riscv64-linux-gnu-objcopy -O binary -j ".text.$fn" "$kind.o" "$kind.bin"
+    test -s "$kind.bin"
+    if [[ $kind != control ]]; then cmp control.bin "$kind.bin"; fi
   done
 done
-for fn in last last32 last8 last16; do
-  cmp "off-$fn.bin" "scalar-$fn.bin"
-done
+echo "C906 ThinLTO and scalar scan controls PASS"
