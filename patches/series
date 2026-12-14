@@ -17,3 +17,4 @@ xtv-segments.patch
 xtv-high-mul.patch
 xtv-fp-reduce.patch
 xtv-compress.patch
+xtv-fixed.patch

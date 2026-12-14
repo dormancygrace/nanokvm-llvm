@@ -213,3 +213,9 @@ echo "16 compress configurations x 17 mask patterns PASS"
 sed -n '1,/^}/p' compress.ll | sed 's/ poison)/ zeroinitializer)/' >defined.ll
 "$tool/bin/llc" -mtriple=riscv64-linux-gnu -mattr=+xtheadvector,+m,+a,+f,+d,+c -mtune=thead-c906 -verify-machineinstrs defined.ll -o defined.s
 if grep -Fq 'th.vcompress.vm' defined.s; then exit 1; fi
+python3 "$d/fixed.py"
+"$tool/bin/llc" -mtriple=riscv64-linux-gnu -mattr=+xtheadvector,+m,+a,+f,+d,+c -mtune=thead-c906 -verify-machineinstrs -filetype=obj fixed.ll -o fixed.o
+riscv64-linux-gnu-gcc -march=rv64gc -O2 -ffreestanding -c "$d/fixed.c" -o fxref.o
+"$ld" -static start.o fxref.o fixed.o -o fixed
+"$emu" -cpu c906fdv ./fixed
+echo "8 fixed-point forms x 65536 inputs, vxrm and vxsat PASS"
