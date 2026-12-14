@@ -1,0 +1,50 @@
+--- a/llvm/lib/Target/RISCV/RISCVXTheadVector071.h
++++ b/llvm/lib/Target/RISCV/RISCVXTheadVector071.h
+@@ -30,6 +30,9 @@
+
+ static cl::opt<bool> C906Rotate("riscv-c906-rotate", cl::Hidden, cl::init(false), cl::desc("Lower integer rotates to XTheadVector shifts"));
+ static cl::opt<bool> C906Carry("riscv-c906-vector-carry", cl::Hidden, cl::init(false), cl::desc("Keep integer reductions in XTheadVector registers"));
++static cl::opt<bool> C906VectorHalf(
++    "riscv-c906-vector-half", cl::Hidden, cl::init(false),
++    cl::desc("Allow C906 vector half arithmetic without scalar Zfh"));
+ static cl::opt<bool> C906Indexed(
+     "riscv-c906-index-loads", cl::Hidden, cl::init(false),
+     cl::desc("Select indexed loads for cache-resident C906 tables"));
+@@ -134,6 +137,7 @@
+   unsigned M = 0, Steps = 0, Next = 1;
+   unsigned SEW = 0, Group = 0, Width = 0;
+   Type *Ty = nullptr;
++  bool HalfArithmetic = false;
+   DenseMap<Value *, unsigned> Reg;
+   SmallVector<Value *, 8> Inputs;
+   // Plan the whole DAG before touching IR. Numbers here are SSA handles,
+@@ -409,7 +413,8 @@
+         T->getScalarSizeInBits() != SEW)
+       return false;
+     Type *E = V->getElementType();
+-    return E->isIntegerTy() || (E->isHalfTy() && ST.hasStdExtZfh()) ||
++    return E->isIntegerTy() || (E->isHalfTy() &&
++                                (ST.hasStdExtZfh() || HalfArithmetic)) ||
+            (E->isFloatTy() && ST.hasStdExtF()) ||
+            (E->isDoubleTy() && ST.hasStdExtD());
+   }
+@@ -1467,6 +1472,19 @@
+   }
+   bool lower(StoreInst &S) {
+     Value *Old = S.getValueOperand(), *Root = Old;
++    // Only directly loaded half operands of these four operations are
++    // audited. Do not infer scalar Zfh, comparisons, min/max or conversions.
++    if (C906VectorHalf && ST.hasStdExtF() && !ST.hasStdExtZfh() &&
++        Old->getType()->getScalarType()->isHalfTy() &&
++        !S.getFunction()->hasFnAttribute(Attribute::StrictFP)) {
++      auto *Op = dyn_cast<BinaryOperator>(Old);
++      HalfArithmetic = Op && isa<LoadInst>(Op->getOperand(0)) &&
++                       isa<LoadInst>(Op->getOperand(1)) &&
++                       (Op->getOpcode() == Instruction::FAdd ||
++                        Op->getOpcode() == Instruction::FSub ||
++                        Op->getOpcode() == Instruction::FMul ||
++                        Op->getOpcode() == Instruction::FDiv);
++    }
+     unsigned E = Old->getType()->getScalarSizeInBits();
+     Value *X = nullptr, *Y = nullptr;
+     Intrinsic::ID High = Intrinsic::not_intrinsic;

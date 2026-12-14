@@ -1,0 +1,12 @@
+#!/bin/bash
+# Usage: bash build/half-runtime TOOL_ROOT COMPILER_RT_BUILTINS_DIR OUTPUT
+set -euo pipefail
+tool=$(realpath "${1:?tool root}")
+src=$(realpath "${2:?compiler-rt/lib/builtins}")
+out=${3:?output directory}
+mkdir -p "$out"
+for f in extendhfsf2 truncsfhf2; do
+  "$tool/bin/clang" --target=riscv64-linux-gnu -march=rv64gc -mabi=lp64d \
+    -mtune=thead-c906 -ffreestanding -O2 -DCOMPILER_RT_HAS_FLOAT16 \
+    -c "$src/$f.c" -o "$out/$f.o"
+done

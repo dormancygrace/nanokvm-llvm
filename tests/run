@@ -219,3 +219,17 @@ riscv64-linux-gnu-gcc -march=rv64gc -O2 -ffreestanding -c "$d/fixed.c" -o fxref.
 "$ld" -static start.o fxref.o fixed.o -o fixed
 "$emu" -cpu c906fdv ./fixed
 echo "8 fixed-point forms x 65536 inputs, vxrm and vxsat PASS"
+riscv64-linux-gnu-gcc -march=rv64gc -O2 -ffreestanding -c "$d/half-runtime.c" -o hfrt.o
+riscv64-linux-gnu-gcc -march=rv64gc -O2 -ffreestanding -DORACLE -c "$d/half.c" -o half-ref.o
+hf=(-Xclang -ffloat16-excess-precision=none -ffp-contract=off)
+"$cc" "${isa[@]}" "${xt[@]}" "${hf[@]}" -O3 -S "$d/half.c" -o half-off.s
+if grep -Fq 'th.vf' half-off.s; then exit 1; fi
+for level in 2 3; do
+  "$cc" "${isa[@]}" "${xt[@]}" "${hf[@]}" -O"$level" -mllvm -riscv-c906-vector-half -c "$d/half.c" -o half.o
+  "$tool/bin/llvm-objdump" -d -M no-aliases half.o >half.dump
+  for op in add sub mul div; do grep -Fq "th.vf$op.vv" half.dump; done
+  if riscv64-linux-gnu-readelf -A half.o | grep -i 'zfh'; then exit 1; fi
+  "$ld" -static start.o half-ref.o half.o hfrt.o -o "half-$level"
+  "$emu" -cpu c906fdv "./half-$level"
+  echo "FP16 O$level without Zfh PASS"
+done
