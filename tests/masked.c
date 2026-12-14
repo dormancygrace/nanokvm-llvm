@@ -51,3 +51,91 @@ TEST(sar, (int)a[i] >> b[i], 0xa551038fu)
 // adds/subs.
 TEST(nonzero, a[i] + b[i], a[i] + 3)
 TEST(reversed, b[i] - a[i], 0u - a[i])
+
+#ifdef TEST_AUTO
+int lastSigned(const U *a, int n) {
+  int last = -77;
+  for (int i = 0; i < n; ++i)
+    if (a[i])
+      last = i;
+  return last;
+}
+
+long lastZero(const U *a, long n, long fallback) {
+  long last = fallback;
+  for (long i = 0; i < n; ++i)
+    if (!a[i])
+      last = i;
+  return last;
+}
+
+int computedBound(const U *a, U n) {
+  int last = -1;
+  for (U i = 0; i < n - 1; ++i)
+    if (a[i])
+      last = i;
+  return last;
+}
+
+int disabled(const U *a, U n) {
+  int last = -1;
+#pragma clang loop vectorize(disable)
+  for (U i = 0; i < n; ++i)
+    if (a[i])
+      last = i;
+  return last;
+}
+
+#define KEY_SCAN(name, test)                                                   \
+  int name(const U *a, U n, U key) {                                           \
+    int last = -1;                                                             \
+    for (U i = 0; i < n; ++i)                                                  \
+      if (test)                                                                \
+        last = i;                                                              \
+    return last;                                                               \
+  }
+KEY_SCAN(findKey, a[i] == key)
+KEY_SCAN(aboveKey, a[i] > key)
+KEY_SCAN(matchBits, a[i] & key)
+#endif
+
+#ifdef TEST_POLICY
+typedef struct {
+  const U *a;
+  U n;
+} Span;
+
+int scanSpan(const Span *s) { return last32(s->a, s->n); }
+int fixed64(const U *a) { return last32(a, 64); }
+int fixed4096(const U *a) { return last32(a, 4096); }
+
+int scan4(const U *a, U n) {
+  int last = -1;
+#pragma clang loop vectorize_width(4)
+  for (U i = 0; i < n; ++i)
+    if (a[i])
+      last = i;
+  return last;
+}
+
+int scan8(const U *a, U n) {
+  int last = -1;
+#pragma clang loop vectorize_width(8)
+  for (U i = 0; i < n; ++i)
+    if (a[i])
+      last = i;
+  return last;
+}
+
+int scanCopy(const U *a, U n, char *restrict d, const char *s, U m) {
+  for (U i = 0; i < m; ++i)
+    d[i] = s[i];
+  return last32(a, n);
+}
+
+int scanRotate(const U *a, U n, U *restrict d, const U *s, U m) {
+  for (U i = 0; i < m; ++i)
+    d[i] = __builtin_rotateleft32(s[i], 7);
+  return last32(a, n);
+}
+#endif

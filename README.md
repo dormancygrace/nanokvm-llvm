@@ -58,6 +58,7 @@ authentication or nonce management.
 | five | Optional grouped loops, instruction balance and epilogue generation |
 | xtv-correctness | Repeated XOR and sum seeds, register overlap diagnostics and vendor CSR names |
 | xtv-masks | Mask-undisturbed integer operations and last-active-lane lowering |
+| xtv-last-cost | C906 loop width selection and signed last-index reductions |
 
 The grouped pass is disabled by default. Set `-mllvm -riscv-c906-group-blocks=4`
 for a vector-only control. Use `-mllvm -riscv-c906-strip-io=0` to disable
@@ -90,19 +91,43 @@ long last(const unsigned *a, unsigned long n) {
 }
 ```
 
-The loop matcher requires a closed, increasing 32- or 64-bit index recurrence
-and a separate mask recording whether any lane matched. The pass also handles
-`llvm.experimental.vector.extract.last.active` for fixed vectors. Both paths
-currently match equality or inequality against zero on a naturally aligned
-integer load. They preserve the caller's fallback on an empty mask.
-A match in lane zero is a valid result. The vectorizer handles scalar tails.
-Unsupported shapes keep generic lowering.
+At `-O2` and `-O3`, the C906 policy recognizes isolated last-index scans
+with a zero-based unit-step induction. It requests VF 16 and interleave
+count one for a naturally aligned, contiguous 32-bit integer load compared
+with zero (`==` or `!=`). The count can be a function argument, a load
+after inlining or a constant of at least 64. LLVM still checks legality
+and generates the scalar remainder. Explicit width and interleave hints
+take precedence. Auto also handles eligible VF 4 and VF 8 reductions.
+
+For the canonical runtime scan the zero-trip guard remains in place.
+Lengths 1 through 3 use individual loads. For lengths 4 through 15 the
+short path examines complete groups of four from the end, stopping on a
+match and checking any remaining leading elements separately. It never
+reads beyond the input. Full vector groups stream forward, retaining the
+mask, count and base of the last nonempty group. Only that mask needs
+the prefix calculation at loop exit.
+
+At VF 16 the native sequence uses `e32,m4` even with a 64-bit result.
+Only the local position is narrow. The lowering checks induction order
+for both unsigned maximum with a separate match mask and signed maximum
+with a minimum-value sentinel. It preserves the fallback on empty scans
+and distinguishes a match at index zero. Use
+`-Rpass=riscv-c906-vlast` to confirm short-path specialization and
+`-Rpass-missed=riscv-c906-vlast` to diagnose missed selected reductions.
+
+The automatic width policy keeps recognized scans scalar for comparisons
+with an invariant key, simple bit tests, computed bounds, other input widths,
+size optimization or an explicit LMUL cap below four. For functions with
+a selected scan, the optional auto-LMUL policy skips vector epilogues to
+avoid resuming the reduction at an unsupported offset. Explicit methods
+also support `llvm.experimental.vector.extract.last.active` for fixed vectors.
 
 | Clang option | Last-lane implementation |
 | --- | --- |
+| `-mllvm -riscv-c906-vlast=auto` (default) | Select the 16-lane prefix sequence for eligible scans |
+| `-mllvm -riscv-c906-vlast=off` | Keep recognized scans scalar and disable native last-lane lowering |
 | `-mllvm -riscv-c906-vlast=reduce` | Zero the destination, issue masked `th.vid.v` and reduce with unsigned maximum |
 | `-mllvm -riscv-c906-vlast=prefix` | Find the first exclusive prefix equal to the population count, using VL when no such prefix exists |
-| `-mllvm -riscv-c906-vlast=off` (default) | Keep generic last-lane lowering |
 
 These are instruction sequences. RVV 0.7.1 has no dedicated `vlast.m`.
 For a directly loaded integer data vector the pass slides the selected
@@ -112,15 +137,12 @@ ignores LMUL. The algorithms follow Think In Geek's
 [discussion of prefix counts](https://thinkingeek.com/2026/05/28/compute-vlast-part-1/),
 [proof](https://thinkingeek.com/2026/05/30/compute-vlast-part-2/) and
 [mask-undisturbed reduction](https://thinkingeek.com/2026/06/06/compute-vlast-part-3/).
-On NanoKVM PCIe both methods were slower than generic lowering with two
-64-bit lanes. With four 32-bit lanes and 4,096 inputs, `reduce` took
-5.37 ns/element versus 8.81 for `off` with one match per 127 elements,
-and 7.92 versus 9.76 with 50% matches. When every element matched, `reduce`
-took 8.03 versus 7.53 for `off`. This dependence on mask density is why
-the default remains `off`. Both methods improved throughput at 16 lanes
-in these tests. For a hot loop, try `#pragma clang loop vectorize_width(16)`
-immediately before the loop with each method and measure the result on
-representative inputs. The last-lane flag does not control masked arithmetic.
+
+For size-sensitive code or workloads dominated by very small arrays,
+compare `off` against `auto` on the device. Dispatch and tracking the
+last nonempty group both have a fixed cost. The explicit `reduce` and `prefix` modes leave
+width selection to LLVM or the caller. The last-lane option does not
+control masked arithmetic.
 
 ## Validation
 

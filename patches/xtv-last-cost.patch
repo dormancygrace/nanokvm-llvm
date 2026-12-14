@@ -1,0 +1,837 @@
+--- a/llvm/lib/Target/RISCV/RISCVTargetMachine.cpp
++++ b/llvm/lib/Target/RISCV/RISCVTargetMachine.cpp
+@@ -11,6 +11,10 @@
+ //===----------------------------------------------------------------------===//
+
+ #include "RISCVTargetMachine.h"
++#include "llvm/Analysis/LoopAccessAnalysis.h"
++#include "llvm/Analysis/OptimizationRemarkEmitter.h"
++#include "llvm/Transforms/Utils/LoopUtils.h"
++#include "llvm/Transforms/Utils/BasicBlockUtils.h"
+ #include "RISCVXTheadVector071.h"
+ #include "RISCVXTVExpand.h"
+ #include "MCTargetDesc/RISCVBaseInfo.h"
+@@ -478,6 +482,8 @@
+ }
+
+ void RISCVPassConfig::addIRPasses() {
++  if (getOptLevel() != CodeGenOptLevel::None && C906Last == LastMethod::Auto)
++    addPass(new C906AutoLastPass(getRISCVTargetMachine()));
+   addPass(createAtomicExpandLegacyPass());
+   addPass(createRISCVZacasABIFixPass());
+
+@@ -683,6 +689,12 @@
+ #define GET_PASS_REGISTRY "RISCVPassRegistry.def"
+ #include "llvm/Passes/TargetPassRegistry.inc"
+
++  PB.registerVectorizerStartEPCallback(
++      [this](FunctionPassManager &FPM, OptimizationLevel Level) {
++        if (Level >= OptimizationLevel::O2)
++          FPM.addPass(C906LastPolicy(*this));
++      });
++
+   PB.registerLateLoopOptimizationsEPCallback([=](LoopPassManager &LPM,
+                                                  OptimizationLevel Level) {
+     if (Level != OptimizationLevel::O0)
+--- a/llvm/lib/Target/RISCV/RISCVXTVLast.h
++++ b/llvm/lib/Target/RISCV/RISCVXTVLast.h
+@@ -1,15 +1,335 @@
+ // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+ // Included in the C906 lowering pass's anonymous namespace.
+
+-enum class LastMethod { Off, Reduce, Prefix };
+-static cl::opt<LastMethod> C906Last(
+-    "riscv-c906-vlast", cl::Hidden, cl::init(LastMethod::Off),
+-    cl::desc("Find the last active XTheadVector lane"),
+-    cl::values(clEnumValN(LastMethod::Off, "off", "Use generic lowering"),
+-               clEnumValN(LastMethod::Reduce, "reduce",
+-                          "Masked vid and unsigned max"),
+-               clEnumValN(LastMethod::Prefix, "prefix",
+-                          "Exclusive prefix and first match")));
++enum class LastMethod { Auto, Off, Reduce, Prefix };
++static cl::opt<LastMethod>
++    C906Last("riscv-c906-vlast", cl::Hidden, cl::init(LastMethod::Auto),
++             cl::desc("Find the last active XTheadVector lane"),
++             cl::values(clEnumValN(LastMethod::Auto, "auto",
++                                   "Select a C906 last-index scan"),
++                        clEnumValN(LastMethod::Off, "off",
++                                   "Keep isolated last-index scans scalar"),
++                        clEnumValN(LastMethod::Reduce, "reduce",
++                                   "Masked vid and unsigned max"),
++                        clEnumValN(LastMethod::Prefix, "prefix",
++                                   "Exclusive prefix and first match")));
++
++static bool useAutoPrefix(unsigned W, unsigned N) {
++  return W == 32 && is_contained({4u, 8u, 16u}, N) &&
++         (!C906LMUL.getNumOccurrences() || getC906LMUL() >= N / 4);
++}
++
++// Fixed-width FindIV reductions can be vectorized even when instruction
++// selection will expand every lane back to scalar code. Make the decision
++// while the load, induction and carried index still belong to one loop.
++struct C906LastPolicy : OptionalPassInfoMixin<C906LastPolicy> {
++  const RISCVTargetMachine &TM;
++  explicit C906LastPolicy(const RISCVTargetMachine &TM) : TM(TM) {}
++
++  // Split the zero-based entry from the scalar remainder after the vector
++  // loop. Its fallback and indices are then constants on the shortest path.
++  static bool shortScan(PHINode &IV, PHINode &Prev, SelectInst &Update,
++                        ICmpInst &Cmp, GetElementPtrInst &Addr, ICmpInst &Exit,
++                        CondBrInst &Br) {
++    BasicBlock *BB = Br.getParent();
++    BasicBlock *Out = Br.getSuccessor(Br.getSuccessor(0) == BB);
++    BasicBlock *Pre = IV.getIncomingBlock(1 - IV.getBasicBlockIndex(BB));
++    auto *Resume = dyn_cast<PHINode>(IV.getIncomingValueForBlock(Pre));
++    auto *Seed = dyn_cast<PHINode>(Prev.getIncomingValueForBlock(Pre));
++    auto *Result = dyn_cast<PHINode>(&Out->front());
++    if (!Resume || Resume->getParent() != Pre ||
++        Resume->getNumIncomingValues() != 2 || !Seed ||
++        Seed->getParent() != Pre || !Resume->hasOneUse() ||
++        !Seed->hasOneUse() ||
++        std::distance(Pre->phis().begin(), Pre->phis().end()) != 2 || !Result ||
++        Result->getIncomingValueForBlock(BB) != &Update ||
++        isa<PHINode>(Result->getNextNode()) ||
++        !isa<UncondBrInst>(Pre->getTerminator()) ||
++        Pre->getFirstNonPHIIt() != Pre->getTerminator()->getIterator() ||
++        !cast<BinaryOperator>(IV.getIncomingValueForBlock(BB))
++             ->hasNoUnsignedWrap())
++      return false;
++    Value *End = Exit.getOperand(1), *Base = Addr.getPointerOperand();
++    for (Value *V : {End, Base})
++      if (auto *I = dyn_cast<Instruction>(V); I && I->getParent() == Pre)
++        return false;
++    unsigned K =
++        PatternMatch::match(Resume->getIncomingValue(0), PatternMatch::m_Zero())
++            ? 0
++            : 1;
++    if (!PatternMatch::match(Resume->getIncomingValue(K),
++                             PatternMatch::m_Zero()))
++      return false;
++    BasicBlock *From = Resume->getIncomingBlock(K);
++    auto *Guard = dyn_cast<CondBrInst>(From->getTerminator());
++    if (!Guard || Guard->getSuccessor(0) != Pre ||
++        Guard->getSuccessor(1) == Pre)
++      return false;
++    auto *Wide = Guard->getSuccessor(1);
++    auto *Below = dyn_cast<ICmpInst>(Guard->getCondition());
++    bool Canonical =
++        Below && Below->getPredicate() == ICmpInst::ICMP_ULT &&
++        (Below->getOperand(0) == End ||
++         (isa<ZExtInst>(End) &&
++          Below->getOperand(0) == cast<ZExtInst>(End)->getOperand(0))) &&
++        PatternMatch::match(Below->getOperand(1),
++                            PatternMatch::m_SpecificInt(16));
++    if (!Canonical)
++      return false;
++    Value *Fallback = Seed->getIncomingValueForBlock(From);
++    auto Block = [&](StringRef Name) {
++      return BasicBlock::Create(BB->getContext(), Name, BB->getParent(), Pre);
++    };
++    auto *Check = Block("last.short"), *Group = Block("last.four"),
++         *Hit = Block("last.hit"), *Small = Block("last.small"),
++         *Done = Block("last.done");
++    IRBuilder<> B(Done);
++    auto *Answer = B.CreatePHI(Prev.getType(), 5);
++    B.CreateBr(Out);
++    Result->addIncoming(Answer, Done);
++    auto *Entry = Block("last.dispatch");
++    auto *First = Block("last.first");
++    Pre->removePredecessor(From);
++    // The original bypass goes to the scalar loop below VF 16. Test the
++    // 1..3 case first to avoid setting up a loop for a single input.
++    B.SetInsertPoint(Guard);
++    Guard->setSuccessor(0, First);
++    Guard->setSuccessor(1, Entry);
++    Guard->setCondition(B.CreateICmpULT(End, B.getInt64(4)));
++    Wide->replacePhiUsesWith(From, Entry);
++    B.SetInsertPoint(Entry);
++    B.CreateCondBr(Below, Check, Wide);
++
++    // Read only complete groups, from the end. Freeze the values before
++    // branching, since poison in a lane can be overwritten by a later match
++    // in the original select recurrence.
++    bool WantZero = (Cmp.getPredicate() == ICmpInst::ICMP_EQ) !=
++                    (Update.getTrueValue() == &Prev);
++    auto Read = [&](Value *Pos) {
++      Value *P = B.CreateGEP(B.getInt32Ty(), Base, Pos);
++      return B.CreateFreeze(B.CreateAlignedLoad(B.getInt32Ty(), P, Align(4)));
++    };
++    auto Match = [&](Value *V) {
++      return WantZero ? B.CreateIsNull(V) : B.CreateIsNotNull(V);
++    };
++    B.SetInsertPoint(Check);
++    auto *Cursor = B.CreatePHI(B.getInt64Ty(), 2);
++    Cursor->addIncoming(End, Entry);
++    B.CreateCondBr(B.CreateICmpUGE(Cursor, B.getInt64(4)), Group, Small);
++    B.SetInsertPoint(Group);
++    Value *Pos[4], *Data[4];
++    for (unsigned I = 0; I < 4; ++I) {
++      Pos[I] = B.CreateSub(Cursor, B.getInt64(I + 1));
++      Data[I] = Read(Pos[I]);
++    }
++    Value *Any = WantZero ? Match(Data[0]) : Data[0];
++    for (unsigned I = 1; I < 4; ++I)
++      Any = B.CreateOr(Any, WantZero ? Match(Data[I]) : Data[I]);
++    B.CreateCondBr(WantZero ? Any : Match(Any), Hit, Check);
++    Cursor->addIncoming(Pos[3], Group);
++    B.SetInsertPoint(Hit);
++    Value *Chosen = Pos[3];
++    for (int I = 2; I >= 0; --I)
++      Chosen = B.CreateSelect(Match(Data[I]), Pos[I], Chosen);
++    Answer->addIncoming(B.CreateTruncOrBitCast(Chosen, Prev.getType()), Hit);
++    B.CreateBr(Done);
++    B.SetInsertPoint(Small);
++    B.CreateCondBr(B.CreateIsNull(Cursor), Done, First);
++    Answer->addIncoming(Fallback, Small);
++    // The rotated loop's zero-trip guard excludes End == 0 on the edge
++    // from From. The edge from Small explicitly excludes Cursor == 0.
++    B.SetInsertPoint(First);
++    auto *Count = B.CreatePHI(B.getInt64Ty(), 2);
++    Count->addIncoming(End, From);
++    Count->addIncoming(Cursor, Small);
++    Value *Last = Fallback;
++    for (unsigned I = 0; I < 3; ++I) {
++      B.SetInsertPoint(First);
++      Last = B.CreateSelect(Match(Read(B.getInt64(I))),
++                            ConstantInt::get(Prev.getType(), I), Last);
++      Answer->addIncoming(Last, First);
++      if (I == 2)
++        B.CreateBr(Done);
++      else {
++        First = Block("last.probe");
++        B.CreateCondBr(B.CreateICmpEQ(Count, B.getInt64(I + 1)), Done, First);
++      }
++    }
++    Update.getContext().diagnose(
++        OptimizationRemark("riscv-c906-vlast", "ShortScan", &Update)
++        << "specialized C906 short scan in " << BB->getParent()->getName());
++    return true;
++  }
++
++  struct Scan {
++    PHINode *IV = nullptr;
++    PHINode *Prev;
++    SelectInst *Update;
++    ICmpInst *Cmp;
++    GetElementPtrInst *Addr;
++    ICmpInst *Exit;
++    CondBrInst *Branch;
++  };
++
++  // Return false for unrelated work. An empty Scan means a recognized
++  // recurrence with no native path. Revalidate the actual tail after LV.
++  static bool matchScan(Loop &L, Scan &S, bool Tail = false) {
++    if (L.getNumBlocks() != 1)
++      return false;
++    PHINode *IV = nullptr;
++    BasicBlock *BB = L.getHeader();
++    if (!Tail)
++      IV = L.getCanonicalInductionVariable();
++    else
++      for (PHINode &Phi : BB->phis())
++        if (PatternMatch::match(
++                Phi.getIncomingValueForBlock(BB),
++                PatternMatch::m_Add(PatternMatch::m_Specific(&Phi),
++                                    PatternMatch::m_One())))
++          IV = &Phi;
++    if (!IV)
++      return false;
++    PHINode *Prev = nullptr;
++    for (PHINode &Phi : BB->phis()) {
++      if (&Phi == IV)
++        continue;
++      if (Prev)
++        return false;
++      Prev = &Phi;
++    }
++    if (!Prev || !Prev->hasOneUse() || !Prev->getType()->isIntegerTy() ||
++        !is_contained({32u, 64u}, Prev->getType()->getIntegerBitWidth()))
++      return false;
++    auto *Update = dyn_cast<SelectInst>(Prev->getIncomingValueForBlock(BB));
++    if (!Update || !Update->hasNUses(2) || Update->getParent() != BB)
++      return false;
++    auto *Cmp = dyn_cast<ICmpInst>(Update->getCondition());
++    if (!Cmp || !Cmp->hasOneUse() || !L.isLoopInvariant(Cmp->getOperand(1)))
++      return false;
++    Value *Index = Update->getTrueValue();
++    if (Index == Prev)
++      Index = Update->getFalseValue();
++    else if (Update->getFalseValue() != Prev)
++      return false;
++    if (Index != IV) {
++      auto *Trunc = dyn_cast<TruncInst>(Index);
++      if (!Trunc || Trunc->getOperand(0) != IV || !Trunc->hasOneUse() ||
++          !Trunc->hasNoUnsignedWrap())
++        return false;
++    }
++    // An invariant compare or bit test still forms a FindIV recurrence,
++    // even when the native sequence cannot implement its predicate.
++    Value *Input = Cmp->getOperand(0);
++    auto *Mask = dyn_cast<BinaryOperator>(Input);
++    if (Mask) {
++      if (Mask->getOpcode() != Instruction::And || !Mask->hasOneUse() ||
++          !L.isLoopInvariant(Mask->getOperand(1)))
++        return false;
++      Input = Mask->getOperand(0);
++    }
++    auto *Load = dyn_cast<LoadInst>(Input);
++    if (!Load || !Load->isSimple() || Load->getParent() != BB ||
++        !Load->hasOneUse() || Load->getPointerAddressSpace() ||
++        !Load->getType()->isIntegerTy())
++      return false;
++    unsigned W = Load->getType()->getIntegerBitWidth();
++    unsigned E = Prev->getType()->getIntegerBitWidth();
++    auto *Addr = dyn_cast<GetElementPtrInst>(Load->getPointerOperand());
++    if (!is_contained({8u, 16u, 32u, 64u}, W) || W > E ||
++        Load->getAlign().value() * 8 < W || !Addr || !Addr->hasOneUse() ||
++        Addr->getNumIndices() != 1 || Addr->getOperand(1) != IV ||
++        !L.isLoopInvariant(Addr->getPointerOperand()) ||
++        BB->getDataLayout().getTypeAllocSizeInBits(
++            Addr->getSourceElementType()) != W)
++      return false;
++
++    // Do not disable or widen unrelated work in a mixed loop.
++    auto *Branch = dyn_cast<CondBrInst>(BB->getTerminator());
++    if (!Branch)
++      return false;
++    Value *Next = IV->getIncomingValueForBlock(BB);
++    for (Instruction &I : *BB)
++      if (&I != IV && &I != Prev && &I != Update && &I != Index && &I != Cmp &&
++          &I != Mask && &I != Load && &I != Addr && &I != Next &&
++          &I != Branch && &I != Branch->getCondition() &&
++          !isa<DbgInfoIntrinsic>(I))
++        return false;
++    if (Mask || !Cmp->isEquality() ||
++        !PatternMatch::match(Cmp->getOperand(1), PatternMatch::m_Zero()) ||
++        !useAutoPrefix(W, 16))
++      return true;
++
++    // Limit the hint to canonical counted scans. Inlined counts may
++    // come from memory. Keep nontrivial arithmetic scalar if the vector
++    // induction would lose its range proof after loop transforms.
++    auto *Exit = dyn_cast<ICmpInst>(Branch->getCondition());
++    if (!Exit || !Exit->isEquality() || Exit->getOperand(0) != Next ||
++        Branch->getSuccessor(Exit->getPredicate() == ICmpInst::ICMP_EQ) != BB)
++      return true;
++    if (Tail &&
++        (!Exit->hasOneUse() || !IV->hasNUses(3) || !Next->hasNUses(2) ||
++         !L.isLoopInvariant(Exit->getOperand(1)) || !L.getLoopPredecessor() ||
++         !L.getExitBlock() || !IV->getType()->isIntegerTy(64)))
++      return false;
++    S = {IV, Prev, Update, Cmp, Addr, Exit, Branch};
++    return true;
++  }
++
++  static bool profitable(Loop &L, const Scan &S, FunctionAnalysisManager &AM) {
++    Value *Bound = S.Exit->getOperand(1);
++    if (auto *Z = dyn_cast<ZExtInst>(Bound))
++      Bound = Z->getOperand(0);
++    auto *Count = dyn_cast<ConstantInt>(Bound);
++    if (Count ? Count->getValue().ult(64) : !isa<Argument, LoadInst>(Bound))
++      return false;
++    auto &SE =
++        AM.getResult<ScalarEvolutionAnalysis>(*L.getHeader()->getParent());
++    auto *Max = dyn_cast<SCEVConstant>(SE.getConstantMaxBackedgeTakenCount(&L));
++    return Max && Max->getAPInt().getActiveBits() <=
++                      S.Prev->getType()->getIntegerBitWidth();
++  }
++
++  PreservedAnalyses run(Function &F, FunctionAnalysisManager &AM) {
++    if ((C906Last != LastMethod::Off && C906Last != LastMethod::Auto) ||
++        VectorizerParams::VectorizationFactor.getKnownMinValue() ||
++        VectorizerParams::isInterleaveForced() ||
++        !useC906V071(*TM.getSubtargetImpl(F)))
++      return PreservedAnalyses::all();
++
++    bool Changed = false;
++    for (Loop *L : AM.getResult<LoopAnalysis>(F).getLoopsInPreorder()) {
++      if (hasVectorizeTransformation(L) != TM_Unspecified ||
++          hasDisableAllTransformsHint(L) ||
++          findOptionMDForLoop(L, "llvm.loop.vectorize.width") ||
++          findOptionMDForLoop(L, "llvm.loop.interleave.count") ||
++          findOptionMDForLoop(L, "llvm.loop.isvectorized"))
++        continue;
++      Scan S;
++      if (!matchScan(*L, S))
++        continue;
++      // Width is a loop-local hint. Leave vectorization legality, alias
++      // checks and scalar remainders to LoopVectorize.
++      bool Native = S.IV && C906Last == LastMethod::Auto && !F.hasOptSize() &&
++                    !F.hasFnAttribute(Attribute::StrictFP) &&
++                    !F.hasFnAttribute(Attribute::NoImplicitFloat) &&
++                    profitable(*L, S, AM);
++      if (Native) {
++        addStringMetadataToLoop(L, "llvm.loop.c906.last", 1);
++        // Preserve the closed recurrence until the target pass sees it.
++        if (hasUnrollTransformation(L) == TM_Unspecified)
++          L->addStringLoopAttribute("llvm.loop.unroll.disable");
++      }
++      addStringMetadataToLoop(L, "llvm.loop.vectorize.width", Native ? 16 : 1);
++      addStringMetadataToLoop(L, "llvm.loop.interleave.count", 1);
++      Changed = true;
++    }
++    if (!Changed)
++      return PreservedAnalyses::all();
++    PreservedAnalyses PA;
++    PA.preserveSet<CFGAnalyses>();
++    return PA;
++  }
++};
+
+ // Keep the empty predicate separate. Lane zero is a valid result, and an
+ // extract must never see an out-of-bounds index on the empty path.
+@@ -18,8 +338,29 @@
+   Value *Any;
+ };
+
++struct LastGroup {
++  Value *Mask;
++  Value *Count;
++  Value *Mode;
++  Type *DataTy;
++};
++
++static Value *lastPrefix(IRBuilder<> &B, LastGroup G, unsigned N) {
++  using namespace Intrinsic;
++  auto [Mask, Count, Mode, T] = G;
++  // Exclusive counts first reach the total just past the last set bit.
++  // For a set final lane vmfirst returns -1, so use VL as the boundary.
++  Value *Ranks = B.CreateIntrinsic(xtheadvector_viota_m, {T}, {Mask, Mode});
++  Value *End =
++      B.CreateIntrinsic(xtheadvector_vmseq_vx, {T}, {Ranks, Count, Mode});
++  Value *First = B.CreateIntrinsic(xtheadvector_vmfirst_m, {}, {End, Mode});
++  Value *Past = B.CreateSelect(B.CreateIsNeg(First), B.getInt64(N), First);
++  return B.CreateSub(Past, B.getInt64(1));
++}
++
+ static LastLane emitLast(Instruction &At, ICmpInst *Cmp, unsigned E,
+-                         const RISCVSubtarget &ST) {
++                         const RISCVSubtarget &ST, bool Invert = false,
++                         LastGroup *Save = nullptr) {
+   using namespace Intrinsic;
+   if (!Cmp || !Cmp->isEquality() || Cmp->getParent() != At.getParent() ||
+       !PatternMatch::match(Cmp->getOperand(1), PatternMatch::m_Zero()))
+@@ -51,22 +392,20 @@
+             : W == 16 ? xtheadvector_vlhu_v
+                       : xtheadvector_vlwu_v;
+   Value *Data = B.CreateIntrinsic(ID, {T}, {Load->getPointerOperand(), Mode});
+-  Value *Mask = B.CreateIntrinsic(Cmp->getPredicate() == ICmpInst::ICMP_EQ
+-                                      ? xtheadvector_vmseq_vx
+-                                      : xtheadvector_vmsne_vx,
+-                                  {T}, {Data, B.getInt64(0), Mode});
++  Value *Mask =
++      B.CreateIntrinsic((Cmp->getPredicate() == ICmpInst::ICMP_EQ) != Invert
++                            ? xtheadvector_vmseq_vx
++                            : xtheadvector_vmsne_vx,
++                        {T}, {Data, B.getInt64(0), Mode});
+   Value *Count = B.CreateIntrinsic(xtheadvector_vmpopc_m, {}, {Mask, Mode});
+   Value *Any = B.CreateIsNotNull(Count);
+   Value *Index;
++  if (Save) {
++    *Save = {Mask, Count, Mode, T};
++    return {nullptr, Any};
++  }
+   if (C906Last == LastMethod::Prefix) {
+-    // Exclusive counts first reach the total just past the last set bit.
+-    // For a set final lane vmfirst returns -1, so use VL as the boundary.
+-    Value *Ranks = B.CreateIntrinsic(xtheadvector_viota_m, {T}, {Mask, Mode});
+-    Value *End =
+-        B.CreateIntrinsic(xtheadvector_vmseq_vx, {T}, {Ranks, Count, Mode});
+-    Value *First = B.CreateIntrinsic(xtheadvector_vmfirst_m, {}, {End, Mode});
+-    Value *Past = B.CreateSelect(B.CreateIsNeg(First), B.getInt64(N), First);
+-    Index = B.CreateSub(Past, B.getInt64(1));
++    Index = lastPrefix(B, {Mask, Count, Mode, T}, N);
+   } else {
+     // RVV 0.7.1 keeps masked-off elements of the old destination.
+     Value *Zero =
+@@ -133,15 +472,38 @@
+       : DT(F), LI(DT), AC(F), SE(F, TLI, AC, DT, LI) {}
+ };
+
+-// Recognize the two closed recurrences produced for "if (a[i]) last = i".
+-// An unsigned max of the final per-lane indices represents the last match
+-// only while the index sequence is increasing. Check even hand-written IR.
++// A signed max uses INT_MIN for inactive lanes and may reverse the select.
++// The carried value feeds the select back to itself, unlike the induction.
++static bool reversedLast(SelectInst &Step) {
++  auto *Phi = dyn_cast<PHINode>(Step.getTrueValue());
++  return Phi && Phi->getParent() == Step.getParent() &&
++         is_contained(Phi->incoming_values(), &Step);
++}
++
++// Full LTO can keep a single-input LCSSA phi on each reduction.
++static SelectInst *lastUpdate(IntrinsicInst &Red) {
++  Value *V = Red.getArgOperand(0);
++  if (auto *P = dyn_cast<PHINode>(V); P && P->getParent() == Red.getParent() &&
++                                      P->getNumIncomingValues() == 1 &&
++                                      P->hasOneUse())
++    V = P->getIncomingValue(0);
++  return dyn_cast<SelectInst>(V);
++}
++
++// A maximum represents the last match only for an increasing induction.
++// Prove that all observed lanes fit the reduction's signedness, including
++// for hand-written IR.
+ static bool increasingIndices(IntrinsicInst &Red, TargetLibraryInfo &TLI,
+                               std::optional<LastAnalyses> &Analyses) {
+-  auto *Select = dyn_cast<SelectInst>(Red.getArgOperand(0));
++  auto *Select = lastUpdate(Red);
+   if (!Select || !Select->hasNUses(2))
+     return false;
+-  auto *Phi = dyn_cast<PHINode>(Select->getTrueValue());
++  bool Signed = Red.getIntrinsicID() == Intrinsic::vector_reduce_smax;
++  bool Reversed = reversedLast(*Select);
++  if (!Signed && Reversed)
++    return false;
++  auto *Phi = dyn_cast<PHINode>(Reversed ? Select->getFalseValue()
++                                         : Select->getTrueValue());
+   auto *VT = dyn_cast<FixedVectorType>(Select->getType());
+   if (!Phi || !VT || Phi->getParent() != Select->getParent() ||
+       Phi->getNumIncomingValues() != 2)
+@@ -152,6 +514,12 @@
+   if (K < 0 || !is_contained({32u, 64u}, E) || N > 1024 / E ||
+       !isPowerOf2_32(N))
+     return false;
++  if (C906Last == LastMethod::Auto) {
++    auto *Cmp = dyn_cast<ICmpInst>(Select->getCondition());
++    if (!Cmp ||
++        !useAutoPrefix(Cmp->getOperand(0)->getType()->getScalarSizeInBits(), N))
++      return false;
++  }
+   auto *Start = dyn_cast<Constant>(IV.getIncomingValue(1 - K));
+   auto *Next = dyn_cast<BinaryOperator>(IV.getIncomingValue(K));
+   if (!Start || !Next || !IV.hasNUses(2) || !Next->hasOneUse() ||
+@@ -165,7 +533,7 @@
+     if (!A || !B || !A->equalsInt(J) || !B->equalsInt(N))
+       return false;
+   }
+-  if (Next->hasNoUnsignedWrap())
++  if (Signed ? Next->hasNoSignedWrap() : Next->hasNoUnsignedWrap())
+     return true;
+
+   // A narrow vector induction can lack nuw despite a bounded scalar count.
+@@ -177,22 +545,26 @@
+   auto *Backedges =
+       dyn_cast<SCEVConstant>(Analyses->SE.getConstantMaxBackedgeTakenCount(L));
+   return Backedges && Backedges->getAPInt().getActiveBits() + Log2_32(N) <=
+-                          IV.getType()->getScalarSizeInBits();
++                          E - unsigned(Signed);
+ }
+
+ static bool lowerLastLoop(IntrinsicInst &Red, const RISCVSubtarget &ST) {
+   using namespace PatternMatch;
+-  auto *Step = dyn_cast<SelectInst>(Red.getArgOperand(0));
++  auto *Step = lastUpdate(Red);
+   if (!Step || !Step->hasNUses(2))
+     return false;
+-  auto *IV = dyn_cast<PHINode>(Step->getTrueValue());
+-  auto *Old = dyn_cast<PHINode>(Step->getFalseValue());
++  bool Signed = Red.getIntrinsicID() == Intrinsic::vector_reduce_smax;
++  bool Reversed = reversedLast(*Step);
++  auto *IV = dyn_cast<PHINode>(Reversed ? Step->getFalseValue()
++                                        : Step->getTrueValue());
++  auto *Old = dyn_cast<PHINode>(Reversed ? Step->getTrueValue()
++                                         : Step->getFalseValue());
+   auto *Cmp = dyn_cast<ICmpInst>(Step->getCondition());
+   auto *VT = dyn_cast<FixedVectorType>(Step->getType());
+   BasicBlock *BB = Step->getParent();
+   BasicBlock *Exit = Red.getParent();
+-  if (!IV || !Old || !Cmp || !VT || !Cmp->hasNUses(2) || IV == Old ||
+-      IV->getParent() != BB || Old->getParent() != BB ||
++  if (!IV || !Old || !Cmp || !VT || !Cmp->hasNUses(Signed ? 1 : 2) ||
++      IV == Old || IV->getParent() != BB || Old->getParent() != BB ||
+       IV->getNumIncomingValues() != 2 || !Old->hasOneUse() || Exit == BB ||
+       Exit->getSinglePredecessor() != BB)
+     return false;
+@@ -200,68 +572,142 @@
+   if (K < 0)
+     return false;
+   BasicBlock *Pre = IV->getIncomingBlock(1 - K);
+-  if (Pre == BB)
++  if (Pre == BB || Old->getNumIncomingValues() != 2)
+     return false;
+   auto Closed = [&](PHINode *Phi, Instruction *Update) {
+     return Phi && Phi->getParent() == BB && Phi->hasOneUse() &&
+            Phi->getIncomingValueForBlock(BB) == Update &&
+            match(Phi->getIncomingValueForBlock(Pre), m_Zero());
+   };
+-  if (!Closed(Old, Step))
+-    return false;
+-  // Use lists are unordered. Both values have exactly two users.
+-  auto Other = [](Value *V, User *Known) {
+-    auto I = V->user_begin();
+-    return *I == Known ? *std::next(I) : *I;
+-  };
+-  auto *Or = dyn_cast<BinaryOperator>(Other(Cmp, Step));
+-  if (!Or || Or->getOpcode() != Instruction::Or || Or->getParent() != BB ||
+-      !Or->hasNUses(2))
+-    return false;
+-  auto *Seen = dyn_cast<PHINode>(Or->getOperand(Or->getOperand(0) == Cmp));
+-  if (!Closed(Seen, Or))
+-    return false;
+-  auto *Bits = dyn_cast<BitCastInst>(Other(Or, Seen));
+-  if (!Bits || !Bits->hasOneUse() || Bits->getParent() != Exit ||
+-      !Bits->getType()->isIntegerTy())
+-    return false;
+-  auto *Test = dyn_cast<ICmpInst>(*Bits->user_begin());
+   unsigned N = VT->getNumElements(), E = VT->getScalarSizeInBits();
+-  if (!Test || Test->getParent() != Exit || !Test->isEquality() ||
+-      !match(Test->getOperand(1), m_Zero()))
+-    return false;
+-
+-  LastLane L = emitLast(*Step, Cmp, E, ST);
++  Type *Ty = Red.getType();
++  Constant *Seed = ConstantInt::get(Ty, 0);
++  BinaryOperator *Or = nullptr;
++  PHINode *Seen = nullptr;
++  ICmpInst *Test = nullptr;
++  if (Signed) {
++    Seed = ConstantInt::get(Ty, APInt::getSignedMinValue(E));
++    if (Old->getIncomingValueForBlock(BB) != Step ||
++        Old->getIncomingValueForBlock(Pre) !=
++            ConstantVector::getSplat(VT->getElementCount(), Seed))
++      return false;
++  } else {
++    if (!Closed(Old, Step))
++      return false;
++    // Use lists are unordered. Both values have exactly two users.
++    auto Other = [](Value *V, User *Known) {
++      auto I = V->user_begin();
++      return *I == Known ? *std::next(I) : *I;
++    };
++    Or = dyn_cast<BinaryOperator>(Other(Cmp, Step));
++    if (!Or || Or->getOpcode() != Instruction::Or || Or->getParent() != BB ||
++        !Or->hasNUses(2))
++      return false;
++    Seen = dyn_cast<PHINode>(Or->getOperand(Or->getOperand(0) == Cmp));
++    if (!Closed(Seen, Or))
++      return false;
++    User *Use = Other(Or, Seen);
++    if (auto *P = dyn_cast<PHINode>(Use); P && P->getParent() == Exit &&
++                                          P->getNumIncomingValues() == 1 &&
++                                          P->hasOneUse())
++      Use = *P->user_begin();
++    auto *Bits = dyn_cast<BitCastInst>(Use);
++    if (!Bits || !Bits->hasOneUse() || Bits->getParent() != Exit ||
++        !Bits->getType()->isIntegerTy())
++      return false;
++    Test = dyn_cast<ICmpInst>(*Bits->user_begin());
++
++    if (!Test || Test->getParent() != Exit || !Test->isEquality() ||
++        !match(Test->getOperand(1), m_Zero()))
++      return false;
++  }
++  if (C906Last == LastMethod::Auto) {
++    // Only the within-group index (0..15) uses SEW. The scalar induction
++    // and result retain their original width, even for a 64-bit index.
++    E = 32;
++  }
++  LastGroup Group{};
++  bool Auto = C906Last == LastMethod::Auto;
++  LastLane L = emitLast(*Step, Cmp, E, ST, Reversed, Auto ? &Group : nullptr);
+   if (!L.Any)
+     return false;
+   IRBuilder<> B(Step);
+-  Type *Ty = Red.getType();
+   auto Carry = [&](Value *Init) {
+     auto *P = PHINode::Create(Init->getType(), 2, "", BB->begin());
+     P->addIncoming(Init, Pre);
+     return P;
+   };
+   auto *Base = Carry(ConstantInt::get(Ty, 0));
+-  auto *Prev = Carry(ConstantInt::get(Ty, 0));
+-  auto *Found = Carry(B.getFalse());
+-  Base->addIncoming(B.CreateAdd(Base, ConstantInt::get(Ty, N)), BB);
+-  Value *Candidate = B.CreateAdd(Base, B.CreateZExtOrTrunc(L.Index, Ty));
+-  Value *Last = B.CreateSelect(L.Any, Candidate, Prev);
+-  Value *Any = B.CreateOr(Found, L.Any);
+-  Prev->addIncoming(Last, BB);
+-  Found->addIncoming(Any, BB);
++  Value *Next = B.CreateAdd(Base, ConstantInt::get(Ty, N));
++  Value *Last, *Any;
++  BasicBlock *Latch = BB;
++  if (Auto) {
++    // Keep loads sequential for the C906 prefetcher. Remember only the
++    // last nonempty group and run viota/vmfirst once at the loop exit.
++    auto *End = BB->getTerminator();
++    B.SetInsertPoint(End);
++    auto *Hit = SplitBlockAndInsertIfThen(B.CreateFreeze(L.Any),
++                                          End->getIterator(), false);
++    Latch = End->getParent();
++    auto Keep = [&](Value *V, Value *Init) {
++      auto *Old = Carry(Init);
++      auto *Kept = PHINode::Create(V->getType(), 2, "", Latch->begin());
++      Kept->addIncoming(V, Hit->getParent());
++      Kept->addIncoming(Old, BB);
++      Old->addIncoming(Kept, Latch);
++      return Kept;
++    };
++    Value *Start = Keep(Base, ConstantInt::get(Ty, 0));
++    Group.Mask = Keep(Group.Mask, PoisonValue::get(Group.Mask->getType()));
++    Group.Count = Keep(Group.Count, B.getInt64(0));
++    B.SetInsertPoint(&*Exit->getFirstInsertionPt());
++    Any = B.CreateIsNotNull(Group.Count);
++    Value *Index = lastPrefix(B, Group, N);
++    Last = B.CreateSelect(
++        Any, B.CreateAdd(Start, B.CreateZExtOrTrunc(Index, Ty)), Seed);
++  } else {
++    auto *Prev = Carry(Seed);
++    Value *Candidate = B.CreateAdd(Base, B.CreateZExtOrTrunc(L.Index, Ty));
++    Last = B.CreateSelect(L.Any, Candidate, Prev);
++    Prev->addIncoming(Last, BB);
++    auto *Found = Carry(B.getFalse());
++    Any = B.CreateOr(Found, L.Any);
++    Found->addIncoming(Any, BB);
++  }
++  Base->addIncoming(Next, Latch);
++  if (!Signed) {
++    Test->replaceAllUsesWith(
++        Test->getPredicate() == ICmpInst::ICMP_EQ ? B.CreateNot(Any) : Any);
++    RecursivelyDeleteTriviallyDeadInstructions(Test);
++    Seen->setIncomingValueForBlock(Latch, PoisonValue::get(Seen->getType()));
++  }
++  auto *Bridge = dyn_cast<PHINode>(Red.getArgOperand(0));
+   Red.replaceAllUsesWith(Last);
+-  Test->replaceAllUsesWith(
+-      Test->getPredicate() == ICmpInst::ICMP_EQ ? B.CreateNot(Any) : Any);
+   Red.eraseFromParent();
+-  RecursivelyDeleteTriviallyDeadInstructions(Test);
+-  auto *Inc = cast<Instruction>(IV->getIncomingValue(K));
+-  for (auto *P : {Old, Seen, IV})
+-    P->setIncomingValueForBlock(BB, PoisonValue::get(P->getType()));
++  if (Bridge)
++    Bridge->eraseFromParent();
++  auto *Inc = cast<Instruction>(IV->getIncomingValueForBlock(Latch));
++  for (auto *P : {Old, IV})
++    P->setIncomingValueForBlock(Latch, PoisonValue::get(P->getType()));
+   RecursivelyDeleteTriviallyDeadInstructions(Inc);
+   RecursivelyDeleteTriviallyDeadInstructions(Step);
+-  RecursivelyDeleteTriviallyDeadInstructions(Or);
++  if (Or)
++    RecursivelyDeleteTriviallyDeadInstructions(Or);
+   return true;
++}
++
++static void missedLast(IntrinsicInst &I) {
++  if (C906Last != LastMethod::Auto)
++    return;
++  auto *Step = lastUpdate(I);
++  if (!Step)
++    return;
++  MDNode *ID =
++      Step->getParent()->getTerminator()->getMetadata(LLVMContext::MD_loop);
++  if (ID && findOptionMDForLoopID(ID, "llvm.loop.c906.last"))
++    I.getContext().diagnose(
++        OptimizationRemarkMissed("riscv-c906-vlast", "UnloweredScan", Step)
++        << "could not prove or lower the selected C906 last-index recurrence");
+ }
+
+ static bool lowerC906Last(Function &F, const RISCVSubtarget &ST,
+@@ -270,12 +716,20 @@
+   std::optional<LastAnalyses> Analyses;
+   for (auto &BB : F)
+     for (auto &I : BB)
+-      if (auto *II = dyn_cast<IntrinsicInst>(&I))
++      if (auto *II = dyn_cast<IntrinsicInst>(&I)) {
+         if (II->getIntrinsicID() ==
+-                Intrinsic::experimental_vector_extract_last_active ||
+-            (II->getIntrinsicID() == Intrinsic::vector_reduce_umax &&
+-             increasingIndices(*II, TLI, Analyses)))
+-          Work.emplace_back(II);
++            Intrinsic::experimental_vector_extract_last_active) {
++          if (C906Last != LastMethod::Auto)
++            Work.emplace_back(II);
++        } else if (II->getIntrinsicID() == Intrinsic::vector_reduce_umax ||
++                   (C906Last == LastMethod::Auto &&
++                    II->getIntrinsicID() == Intrinsic::vector_reduce_smax)) {
++          if (increasingIndices(*II, TLI, Analyses))
++            Work.emplace_back(II);
++          else
++            missedLast(*II);
++        }
++      }
+   Analyses.reset();
+   bool Changed = false;
+   for (auto &Handle : Work)
+@@ -283,8 +737,46 @@
+       if (I->getIntrinsicID() ==
+           Intrinsic::experimental_vector_extract_last_active)
+         Changed |= lowerLastExtract(*I, ST);
+-      else if (I->getIntrinsicID() == Intrinsic::vector_reduce_umax)
+-        Changed |= lowerLastLoop(*I, ST);
++      else if (lowerLastLoop(*I, ST))
++        Changed = true;
++      else
++        missedLast(*I);
+     }
+   return Changed;
+ }
++
++// Run automatic scans before loop strength reduction and constant hoisting
++// can obscure the trip-count proof (e.g. after a preceding copy loop).
++struct C906AutoLastPass final : FunctionPass {
++  static char ID;
++  RISCVTargetMachine &TM;
++  explicit C906AutoLastPass(RISCVTargetMachine &TM)
++      : FunctionPass(ID), TM(TM) {}
++  StringRef getPassName() const override { return "C906 last-index scans"; }
++  void getAnalysisUsage(AnalysisUsage &AU) const override {
++    AU.addRequired<TargetLibraryInfoWrapperPass>();
++  }
++  bool runOnFunction(Function &F) override {
++    const auto &ST = *TM.getSubtargetImpl(F);
++    if (skipFunction(F) || F.hasFnAttribute(Attribute::StrictFP) ||
++        F.hasFnAttribute(Attribute::NoImplicitFloat) || !useC906V071(ST))
++      return false;
++    bool Changed = lowerC906Last(
++        F, ST, getAnalysis<TargetLibraryInfoWrapperPass>().getTLI(F));
++    if (!Changed)
++      return false;
++    DominatorTree DT(F);
++    LoopInfo LI(DT);
++    for (Loop *L : LI.getLoopsInPreorder()) {
++      if (!findOptionMDForLoop(L, "llvm.loop.c906.last") ||
++          !findOptionMDForLoop(L, "llvm.loop.isvectorized"))
++        continue;
++      C906LastPolicy::Scan S;
++      if (C906LastPolicy::matchScan(*L, S, true) && S.IV)
++        C906LastPolicy::shortScan(*S.IV, *S.Prev, *S.Update, *S.Cmp, *S.Addr,
++                                  *S.Exit, *S.Branch);
++    }
++    return true;
++  }
++};
++char C906AutoLastPass::ID = 0;
+--- a/llvm/lib/Target/RISCV/RISCVXTheadVector071.h
++++ b/llvm/lib/Target/RISCV/RISCVXTheadVector071.h
+@@ -97,6 +97,12 @@
+ bool c906UseShortTail(const Function &F) {
+   if (!C906Auto || F.hasOptSize() || chooseC906LMUL(F) == 1)
+     return false;
++  // A resumed FindIV epilogue no longer starts at lane zero. The TTI
++  // hook is per function, so suppress it before considering other loops.
++  for (const BasicBlock &B : F)
++    if (MDNode *ID = B.getTerminator()->getMetadata(LLVMContext::MD_loop))
++      if (findOptionMDForLoopID(ID, "llvm.loop.c906.last"))
++        return false;
+   // The scalar cleanup cost dominates for byte copies and rotates. Avoid
+   // cloning reductions whose small epilogues would legalize back to scalar.
+   for (const BasicBlock &B : F)
+@@ -1626,7 +1632,7 @@
+   explicit C906V071Pass(RISCVTargetMachine &TM) : FunctionPass(ID), TM(TM) {}
+   StringRef getPassName() const override { return "C906 XTheadVector 0.7.1"; }
+   void getAnalysisUsage(AnalysisUsage &AU) const override {
+-    if (C906Last != LastMethod::Off)
++    if (C906Last == LastMethod::Prefix || C906Last == LastMethod::Reduce)
+       AU.addRequired<TargetLibraryInfoWrapperPass>();
+   }
+   bool runOnFunction(Function &F) override {
+@@ -1653,7 +1659,7 @@
+     bool Changed = false;
+     for (StoreInst *S : Stores)
+       Changed |= C906Tree(*S, ST).lower(*S);
+-    if (C906Last != LastMethod::Off)
++    if (C906Last == LastMethod::Prefix || C906Last == LastMethod::Reduce)
+       Changed |= lowerC906Last(
+           F, ST, getAnalysis<TargetLibraryInfoWrapperPass>().getTLI(F));
+     SmallVector<IntrinsicInst *> Reds;
