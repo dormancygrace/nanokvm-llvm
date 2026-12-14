@@ -136,6 +136,7 @@ define i64 @direct(i64 %v) {
 IR
 grep -Fwq orc.b direct.s
 if grep -Ewq 'not|th\.tstnbz' direct.s; then exit 1; fi
+python3 "$d/scalar.py" "$tool/bin/llc"
 echo "Mixed Zbb and XTheadBb direct orc.b PASS"
 
 # Exercise the actual loop transform and compare every signedness combination
@@ -156,20 +157,42 @@ check_loop() {
 for level in 2 3; do
   for width in 4 8 16; do
     check_loop wide-mac "$level" "$width" vwmacc{,u,su}.vv vwmacc{,u,su,us}.vx
+    for fn in mv vm; do
+      sed -n "/<$fn>:/,/^$/p" wide-mac.dump >part.dump
+      grep -Fwq th.vwmaccsu.vv part.dump
+    done
   done
+  check_loop wide-mac "$level" 2
+  if grep -Fq th.vwmacc wide-mac.dump; then exit 1; fi
 done
 for level in 2 3; do
   for width in 8 16 32; do
     check_loop narrow "$level" "$width" vnsrl.vi vnsra.vx vnsrl.vv
+    if [[ $width == 16 ]]; then
+      sed -n '/<small>:/,/^$/p' narrow.dump >part.dump
+      grep -Fwq th.vnsra.vi part.dump
+      sed -n '/<large>:/,/^$/p' narrow.dump >part.dump
+      grep -Fwq th.vnsrl.vx part.dump
+    fi
   done
 done
 # Indexed table loads are opt-in. A full-width unsigned index can wrap in a
 # signed SEW-sized byte offset. Dynamic masks must stay predicated or scalar.
 (
   xt+=(-mllvm -riscv-c906-index-loads)
+  "$cc" "${isa[@]}" "${xt[@]}" -O3 -mllvm -force-vector-width=8 -S -emit-llvm \
+    "$d/indexed.c" -o indexed.ll
+  for fn in high masked zero8 full16; do
+    sed -n "/^define .*@$fn(/,/^}/p" indexed.ll >part.ll
+    grep -Fq 'store <8 x i' part.ll
+  done
   for level in 2 3; do
     check_loop indexed "$level" 8 vlxbu.v vlxhu.v vlxwu.v
-    for name in high masked; do
+    for name in zero16 sign16; do
+      sed -n "/<$name>:/,/^$/p" indexed.dump >part.dump
+      grep -Fwq th.vlxbu.v part.dump
+    done
+    for name in high masked zero8 full16; do
       sed -n "/<$name>:/,/^$/p" indexed.dump >indexed-negative.dump
       test -s indexed-negative.dump
       if grep -Fq 'th.vlx' indexed-negative.dump; then exit 1; fi

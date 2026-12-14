@@ -39,16 +39,17 @@
        Ops.push_back(CurDAG->getTargetConstant(Type,DL,XLenVT));
 --- a/llvm/lib/Target/RISCV/RISCVSubtarget.cpp
 +++ b/llvm/lib/Target/RISCV/RISCVSubtarget.cpp
-@@ -316,6 +316,16 @@
+@@ -316,6 +316,17 @@
                C->getOperand(0).isReg() && C->getOperand(0).getReg() == D;
    StringRef A = InstrInfo.getName(P->getOpcode());
    StringRef B = InstrInfo.getName(C->getOpcode());
 +  // The generic multiply scheduling class has no element width. The
-+  // immediate on the pseudo still carries SEW and LMUL before expansion.
++  // final explicit operand carries SEW and LMUL even for masked VMUL,
++  // which has additional passthrough and mask operands.
 +  if (Dep.getKind() == SDep::Data &&
 +      (A.starts_with("PseudoXTV_VMUL_VX_M") ||
-+       A.starts_with("PseudoXTV_VMUL_VV_M")) && P->getOperand(3).isImm()) {
-+    unsigned VType = P->getOperand(3).getImm();
++       A.starts_with("PseudoXTV_VMUL_VV_M"))) {
++    unsigned VType = P->getOperand(P->getNumExplicitOperands() - 1).getImm();
 +    unsigned M = 1u << (VType & 3);
 +    unsigned SEW = 8u << ((VType >> 2) & 3);
 +    Dep.setLatency(SEW == 64 ? 8 * M : std::max(2 * M, SEW == 32 ? 4u : 3u));
