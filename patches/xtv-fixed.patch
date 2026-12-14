@@ -59,10 +59,10 @@
    if (Dep.getKind() == SDep::Data &&
        (A.starts_with("PseudoXTV_VMUL_VX_M") ||
         A.starts_with("PseudoXTV_VMUL_VV_M") ||
--       A.starts_with("PseudoXTV_VMULH")) && P->getOperand(3).isImm()) {
+-       A.starts_with("PseudoXTV_VMULH"))) {
 +       A.starts_with("PseudoXTV_VMULH") ||
-+       A.starts_with("PseudoXTV_VSMUL_")) && P->getOperand(3).isImm()) {
-     unsigned VType = P->getOperand(3).getImm();
++       A.starts_with("PseudoXTV_VSMUL_"))) {
+     unsigned VType = P->getOperand(P->getNumExplicitOperands() - 1).getImm();
      unsigned M = 1u << (VType & 3);
      unsigned SEW = 8u << ((VType >> 2) & 3);
 --- a/llvm/lib/Target/RISCV/RISCVXTV.def
