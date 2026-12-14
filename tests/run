@@ -98,3 +98,42 @@ echo "inline th.v* assembly PASS"
 bash "$d/native" "$tool" "$emu" "$work"
 bash "$d/groups" "$tool" "$emu" "$work/groups-test"
 bash "$d/masks" "$tool" "$emu" "$work"
+cd "$work"
+riscv64-linux-gnu-gcc -march=rv64gc -mabi=lp64d -O2 -ffreestanding -DORACLE \
+  -c "$d/zero-bytes.c" -o zero-ref.o
+for level in 2 3; do
+  for march in rv64gc rv64gc_zbb rv64gc_xtheadbb rv64gc_zbb_xtheadbb; do
+    "$cc" "${isa[@]}" -march=$march -O$level -mllvm -verify-machineinstrs \
+      -c "$d/zero-bytes.c" -o zero.o
+    "$tool/bin/llvm-objdump" -d zero.o >zero.dump
+    if [[ $march != *xtheadbb ]]; then
+      if grep -Fq th.tstnbz zero.dump; then exit 1; fi
+    else
+      for name in any_zero no_zero exact per_byte find_zero; do
+        sed -n "/<$name>:/,/^$/p" zero.dump | grep -Fq th.tstnbz
+      done
+      for name in has32 raw different seven; do
+        sed -n "/<$name>:/,/^$/p" zero.dump >negative.dump
+        test -s negative.dump
+        if grep -Fq th.tstnbz negative.dump; then exit 1; fi
+      done
+      if sed -n '/<find_zero>:/,/^$/p' zero.dump | grep -wq not; then exit 1; fi
+    fi
+    "$ld" -static start.o zero-ref.o zero.o -o "zero-$march-$level"
+    cpu=c906fdv
+    if [[ $march == *zbb* ]]; then cpu=rv64,xtheadbb=true,zbb=true; fi
+    "$emu" -cpu "$cpu" "./zero-$march-$level"
+    echo "Zero-byte tests $march O$level PASS"
+  done
+done
+# Mixed targets still have a single instruction for a non-inverted orc.b.
+"$tool/bin/llc" -mtriple=riscv64 -mattr=+zbb,+xtheadbb -o direct.s <<'IR'
+declare i64 @llvm.riscv.orc.b.i64(i64)
+define i64 @direct(i64 %v) {
+  %x = call i64 @llvm.riscv.orc.b.i64(i64 %v)
+  ret i64 %x
+}
+IR
+grep -Fwq orc.b direct.s
+if grep -Ewq 'not|th\.tstnbz' direct.s; then exit 1; fi
+echo "Mixed Zbb and XTheadBb direct orc.b PASS"

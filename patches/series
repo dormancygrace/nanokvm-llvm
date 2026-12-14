@@ -1,5 +1,6 @@
 llvm-c906.patch
 llvm-xtheadvector.patch
+xthead-zero-bytes.patch
 carry.patch
 sched.patch
 stride.patch

@@ -52,6 +52,7 @@ authentication or nonce management.
 | --- | --- |
 | llvm-c906 | Processor model and scheduling costs |
 | llvm-xtheadvector | Native instructions, register allocation, spills and lowering |
+| xthead-zero-bytes | Select th.tstnbz for RV64 byte tests and exact masks |
 | carry | Vector accumulators and rotate lowering |
 | sched | LMUL selection, VL reuse and scalar scheduling |
 | stride | Strided vector load and store intrinsics and pseudos |
@@ -67,6 +68,27 @@ the I/O optimizations. See [build/check](build/check) for ThinLTO linker
 flags and general-purpose loop examples. Keep vector instructions out of
 unprotected kernel code. Kernel vector objects require separate LP64 builds
 and kernel-managed vector context.
+
+### Scalar zero-byte tests
+
+On RV64 with `XTheadBb`, the compiler can select `th.tstnbz` for a zero-byte
+test such as the following.
+
+```c
+int has_zero(unsigned long x) {
+  return ((x - 0x0101010101010101UL) & ~x & 0x8080808080808080UL) != 0;
+}
+```
+
+Subtraction may propagate a borrow from a zero byte into the next byte.
+Only the boolean test is interchangeable with a test of the instruction
+result. The original subtraction mask remains observable if returned.
+For exact masks, the instruction produces `0xff` in every zero byte and
+zero elsewhere. [The tests](tests/zero-bytes.c) show the supported
+low-seven-bit addition and unrolled per-byte forms.
+
+Use `-mcpu=thead-c906` or include `xtheadbb` in an explicit `-march`.
+Tuning with `-mtune=thead-c906` alone leaves the ISA unchanged.
 
 ### Masked operations and the last active lane
 
