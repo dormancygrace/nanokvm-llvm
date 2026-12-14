@@ -215,9 +215,18 @@ See [LICENSE.TXT](LICENSE.TXT) for LLVM terms and third-party notices.
 
 The native IR interface includes full-group unit-stride `vlseg2e.v` through
 `vlseg8e.v` and the corresponding stores. See `tests/segments.py` for tuple
-signatures and legal groups (NF × LMUL ≤ 8). Selection requires an explicit
-intrinsic. The scheduler uses hot byte streams as its reference for each
-tuple. Five to eight fields were particularly expensive on SG2002.
+signatures and legal groups (NF × LMUL ≤ 8). The C906 pass also
+recognizes complete integer field splits, joins and permutations in
+fixed-width shuffle networks. Loads and stores stay in their original
+positions and retain their access widths. Use a pointer-sized induction
+variable to avoid wrapped field offsets that can prevent LLVM from
+forming a complete interleaved group.
+
+The default selects e8 and e16, and e32 up to four fields. Eight-field
+permutations stay on the original path. Use `-mllvm -riscv-c906-segments=true`
+to try all legal shapes, or `false` to disable the automatic selection.
+The vectorizer cost accounts for width and field count. The scheduling
+reference for explicit tuple pseudos remains a hot byte stream.
 
 For a truncated product shifted right by exactly one input width, the C906
 pass selects `vmulh`, `vmulhu` or `vmulhsu` from the extensions of the factors.

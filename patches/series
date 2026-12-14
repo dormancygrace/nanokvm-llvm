@@ -19,3 +19,4 @@ xtv-fp-reduce.patch
 xtv-compress.patch
 xtv-fixed.patch
 xtv-half.patch
+xtv-auto-segments.patch

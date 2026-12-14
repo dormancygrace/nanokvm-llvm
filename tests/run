@@ -233,3 +233,12 @@ for level in 2 3; do
   "$emu" -cpu c906fdv "./half-$level"
   echo "FP16 O$level without Zfh PASS"
 done
+for level in 2 3; do
+  for width in 16 32; do
+    check_loop auto-segments "$level" "$width" vlseg3e.v vsseg3e.v
+    for pair in split:l join:s reverse:l reverse:s; do
+      sed -n "/<${pair%:*}>:/,/^$/p" auto-segments.dump >part.dump
+      grep -Fq "th.v${pair#*:}seg3e.v" part.dump
+    done
+  done
+done

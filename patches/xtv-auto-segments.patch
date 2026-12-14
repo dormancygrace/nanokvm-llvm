@@ -1,0 +1,293 @@
+--- a/llvm/lib/Target/RISCV/RISCVXTheadVector071.h
++++ b/llvm/lib/Target/RISCV/RISCVXTheadVector071.h
+@@ -33,6 +33,15 @@
+ static cl::opt<bool> C906VectorHalf(
+     "riscv-c906-vector-half", cl::Hidden, cl::init(false),
+     cl::desc("Allow C906 vector half arithmetic without scalar Zfh"));
++static cl::opt<cl::boolOrDefault> C906Segments(
++    "riscv-c906-segments", cl::Hidden, cl::init(cl::boolOrDefault::BOU_UNSET),
++    cl::desc("Select C906 segment operations beyond the measured default"));
++bool allowC906Segments(unsigned SEW, unsigned NF) {
++  if (C906Segments != cl::boolOrDefault::BOU_UNSET)
++    return C906Segments == cl::boolOrDefault::BOU_TRUE;
++  // On short hot streams e64 and high-field e32 can lose to scalar code.
++  return SEW < 32 || (SEW == 32 && NF <= 4);
++}
+ static cl::opt<bool> C906Indexed(
+     "riscv-c906-index-loads", cl::Hidden, cl::init(false),
+     cl::desc("Select indexed loads for cache-resident C906 tables"));
+@@ -2042,6 +2051,7 @@
+   }
+ };
+
++#include "RISCVXTVInterleave.h"
+ #include "RISCVXTVLast.h"
+ } // namespace
+
+@@ -2093,13 +2103,13 @@
+         if (C906Strip::run(F, &BB))
+           return true;
+     }
++    bool Changed = lowerXTVSegments(F);
+     SmallVector<StoreInst *> Stores;
+     for (auto &BB : F)
+       for (auto &I : BB)
+         if (auto *S = dyn_cast<StoreInst>(&I))
+           if (isa<FixedVectorType>(S->getValueOperand()->getType()))
+             Stores.push_back(S);
+-    bool Changed = false;
+     for (StoreInst *S : Stores)
+       Changed |= C906Tree(*S, ST).lower(*S);
+     if (C906Last == LastMethod::Prefix || C906Last == LastMethod::Reduce)
+--- /dev/null
++++ b/llvm/lib/Target/RISCV/RISCVXTVInterleave.h
+@@ -0,0 +1,202 @@
++// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
++// Included in the private namespace of RISCVXTheadVector071.h.
++// Match complete shuffle networks built by LLVM's fixed-width vectorizer.
++// Emit memory operations at their original instructions. A successful match
++// never widens an access, crosses an aliasing store or reads a missing field.
++struct XTVSegment {
++  unsigned NF, M, E;
++  static bool simple(Instruction *I, unsigned E) {
++    if (auto *L = dyn_cast<LoadInst>(I))
++      return L->isSimple() && !L->getPointerAddressSpace() &&
++             L->getAlign().value() * 8 >= E;
++    auto *S = cast<StoreInst>(I);
++    return S->isSimple() && !S->getPointerAddressSpace() &&
++           S->getAlign().value() * 8 >= E;
++  }
++
++  static std::optional<XTVSegment> get(Type *T, unsigned NF) {
++    auto *VT = dyn_cast<FixedVectorType>(T);
++    if (!VT || !VT->getElementType()->isIntegerTy() || NF < 2 || NF > 8)
++      return std::nullopt;
++    unsigned E = VT->getScalarSizeInBits();
++    if (!is_contained({8u, 16u, 32u, 64u}, E) || !allowC906Segments(E, NF))
++      return std::nullopt;
++    uint64_t Bits = VT->getPrimitiveSizeInBits().getFixedValue();
++    if (Bits % 128 || Bits > 1024 || (Bits / 128) * NF > 8)
++      return std::nullopt;
++    return XTVSegment{NF, unsigned(Bits / 128), E};
++  }
++
++  Value *mode(IRBuilder<> &B) const {
++    return B.getInt64(((Log2_32(E) - 3) << 2) | Log2_32(M));
++  }
++  Type *carrier(IRBuilder<> &B) const {
++    return ScalableVectorType::get(B.getInt8Ty(), 8 * M);
++  }
++  Value *load(LoadInst *L, bool Tuple) const {
++    using namespace Intrinsic;
++    static constexpr ID IDs[] = {
++        xtheadvector_vle_v,     xtheadvector_vlseg2e_v, xtheadvector_vlseg3e_v,
++        xtheadvector_vlseg4e_v, xtheadvector_vlseg5e_v, xtheadvector_vlseg6e_v,
++        xtheadvector_vlseg7e_v, xtheadvector_vlseg8e_v};
++    IRBuilder<> B(L);
++    return B.CreateIntrinsic(IDs[Tuple ? NF - 1 : 0], {carrier(B)},
++                             {L->getPointerOperand(), mode(B)});
++  }
++  void store(StoreInst *S, ArrayRef<Value *> Fields) const {
++    using namespace Intrinsic;
++    static constexpr ID IDs[] = {
++        xtheadvector_vse_v,     xtheadvector_vsseg2e_v, xtheadvector_vsseg3e_v,
++        xtheadvector_vsseg4e_v, xtheadvector_vsseg5e_v, xtheadvector_vsseg6e_v,
++        xtheadvector_vsseg7e_v, xtheadvector_vsseg8e_v};
++    IRBuilder<> B(S);
++    SmallVector<Value *> Args(Fields);
++    Args.append({S->getPointerOperand(), mode(B)});
++    B.CreateIntrinsic(IDs[Fields.size() - 1], {carrier(B)}, Args);
++    S->eraseFromParent();
++  }
++
++  static bool split(LoadInst *L) {
++    auto *T = dyn_cast<FixedVectorType>(L->getType());
++    if (!T || L->hasOneUse() || L->use_empty())
++      return false;
++    auto *First = dyn_cast<ShuffleVectorInst>(*L->user_begin());
++    if (!First || !isa<FixedVectorType>(First->getType()))
++      return false;
++    unsigned Count = First->getShuffleMask().size();
++    auto Seg = get(First->getType(), T->getNumElements() / Count);
++    if (!Seg || !simple(L, Seg->E) || T->getNumElements() != Count * Seg->NF ||
++        !L->hasNUses(Seg->NF))
++      return false;
++    SmallVector<StoreInst *> Out(Seg->NF, nullptr);
++    for (User *U : L->users()) {
++      auto *Sh = dyn_cast<ShuffleVectorInst>(U);
++      if (!Sh || Sh->getType() != First->getType() || Sh->getOperand(0) != L ||
++          !Sh->hasOneUse())
++        return false;
++      auto *S = dyn_cast<StoreInst>(*Sh->user_begin());
++      unsigned Field = Sh->getMaskValue(0);
++      if (!S || S->getParent() != L->getParent() || !simple(S, Seg->E) ||
++          Field >= Seg->NF || Out[Field])
++        return false;
++      for (unsigned I = 0; I != Count; ++I)
++        if (Sh->getMaskValue(I) != int(Field + Seg->NF * I))
++          return false;
++      Out[Field] = S;
++    }
++    Value *Tuple = Seg->load(L, true);
++    for (unsigned I = 0; I != Seg->NF; ++I) {
++      auto *Sh = cast<ShuffleVectorInst>(Out[I]->getValueOperand());
++      Seg->store(Out[I], {IRBuilder<>(Out[I]).CreateExtractValue(Tuple, I)});
++      Sh->eraseFromParent();
++    }
++    L->eraseFromParent();
++    return true;
++  }
++
++  // Walk concatenation and padding shuffles. Every defined result lane
++  // must originate at exactly the right lane of a full load.
++  static LoadInst *origin(Value *V, unsigned &Lane) {
++    for (unsigned Depth = 0; Depth < 8; ++Depth) {
++      auto *Sh = dyn_cast<ShuffleVectorInst>(V);
++      if (!Sh)
++        return dyn_cast<LoadInst>(V);
++      if (!Sh->hasOneUse())
++        return nullptr;
++      int Index = Sh->getMaskValue(Lane);
++      if (Index < 0)
++        return nullptr;
++      unsigned N =
++          cast<FixedVectorType>(Sh->getOperand(0)->getType())->getNumElements();
++      V = Sh->getOperand(unsigned(Index) / N);
++      Lane = unsigned(Index) % N;
++    }
++    return nullptr;
++  }
++
++  static bool join(StoreInst *S) {
++    auto *Sh = dyn_cast<ShuffleVectorInst>(S->getValueOperand());
++    if (!Sh || !isa<FixedVectorType>(Sh->getType()) || !Sh->hasOneUse())
++      return false;
++    unsigned Total = Sh->getShuffleMask().size();
++    if (Total > 128)
++      return false;
++    for (unsigned NF = 2; NF <= 8; ++NF) {
++      if (Total % NF)
++        continue;
++      auto *Field =
++          FixedVectorType::get(Sh->getType()->getScalarType(), Total / NF);
++      auto Seg = get(Field, NF);
++      if (!Seg || !simple(S, Seg->E))
++        continue;
++      unsigned Offset = 0;
++      LoadInst *First = origin(Sh, Offset);
++      if (!First)
++        return false;
++      bool Reorder = First->getType() == Sh->getType();
++      SmallVector<LoadInst *> Inputs(NF, nullptr);
++      SmallVector<unsigned> Map(NF);
++      bool OK = true;
++      for (unsigned I = 0; I < Total; ++I) {
++        unsigned Lane = I, F = I % NF;
++        LoadInst *L = origin(Sh, Lane);
++        if (!L || !simple(L, Seg->E) || L->getParent() != S->getParent() ||
++            !L->hasOneUse() || (Reorder ? L != First : L->getType() != Field)) {
++          OK = false;
++          break;
++        }
++        if (I < NF) {
++          Inputs[F] = L;
++          Map[F] = Reorder ? Lane % NF : 0;
++        }
++        if (L != Inputs[F] ||
++            Lane != (Reorder ? (I / NF) * NF + Map[F] : I / NF)) {
++          OK = false;
++          break;
++        }
++      }
++      if (!OK)
++        continue;
++      // Eight-field permutations pay for two serialized segment operations
++      // plus the register moves. Keep the original shuffle by default.
++      if (Reorder && NF == 8 && C906Segments != cl::boolOrDefault::BOU_TRUE)
++        return false;
++      SmallVector<Value *> Args;
++      if (Reorder) {
++        auto *Tuple = Seg->load(First, true);
++        IRBuilder<> B(S);
++        for (unsigned F : Map)
++          Args.push_back(B.CreateExtractValue(Tuple, F));
++      } else {
++        DenseMap<LoadInst *, Value *> Loaded;
++        for (LoadInst *L : Inputs) {
++          auto &V = Loaded[L];
++          if (!V)
++            V = Seg->load(L, false);
++          Args.push_back(V);
++        }
++      }
++      Seg->store(S, Args);
++      RecursivelyDeleteTriviallyDeadInstructions(Sh);
++      return true;
++    }
++    return false;
++  }
++};
++
++static bool lowerXTVSegments(Function &F) {
++  bool Changed = false;
++  for (auto &BB : F) {
++    SmallVector<LoadInst *> Loads;
++    for (auto &I : BB)
++      if (auto *L = dyn_cast<LoadInst>(&I))
++        if (isa<FixedVectorType>(L->getType()))
++          Loads.push_back(L);
++    for (auto *L : Loads)
++      Changed |= XTVSegment::split(L);
++    for (auto &I : make_early_inc_range(BB))
++      if (auto *S = dyn_cast<StoreInst>(&I))
++        Changed |= XTVSegment::join(S);
++  }
++  return Changed;
++}
+--- a/llvm/lib/Target/RISCV/RISCVTargetTransformInfo.cpp
++++ b/llvm/lib/Target/RISCV/RISCVTargetTransformInfo.cpp
+@@ -1163,6 +1163,34 @@
+     unsigned Opcode, Type *VecTy, unsigned Factor, ArrayRef<unsigned> Indices,
+     Align Alignment, unsigned AddressSpace, TTI::TargetCostKind CostKind,
+     bool UseMaskForCond, bool UseMaskForGaps) const {
++
++  // PCIe SG2002, hot unit-stride groups. Five or more fields issue at
++  // one element per cycle. The loop vectorizer charges each group once.
++  if (useC906V071(*ST) && !AddressSpace && !UseMaskForCond && !UseMaskForGaps &&
++      Factor >= 2 && Factor <= 8 && Indices.size() == Factor &&
++      isa<FixedVectorType>(VecTy) && VecTy->getScalarType()->isIntegerTy()) {
++    unsigned Lanes = cast<FixedVectorType>(VecTy)->getNumElements();
++    unsigned E = VecTy->getScalarSizeInBits();
++    if (Lanes % Factor == 0 && Alignment.value() * 8 >= E &&
++        is_contained({8u, 16u, 32u, 64u}, E)) {
++      unsigned M = c906Group(FixedVectorType::get(VecTy->getScalarType(),
++                                                  Lanes / Factor));
++      if (M && Factor * M <= 8 && allowC906Segments(E, Factor)) {
++        if (CostKind == TTI::TCK_CodeSize)
++          return 1;
++        switch (Factor) {
++        case 2:
++          return 8 * M;
++        case 3:
++          return (E >= 32 ? 10 : 14) * M;
++        case 4:
++          return (Opcode == Instruction::Load ? 16 : 12) * M;
++        default:
++          return Lanes;
++        }
++      }
++    }
++  }
+
+   // The interleaved memory access pass will lower (de)interleave ops combined
+   // with an adjacent appropriate memory to vlseg/vsseg intrinsics. vlseg/vsseg
+--- a/llvm/lib/Target/RISCV/RISCVTargetTransformInfo.h
++++ b/llvm/lib/Target/RISCV/RISCVTargetTransformInfo.h
+@@ -31,6 +31,7 @@
+ bool c906UseShortTail(const Function &F);
+ bool useC906V071(const RISCVSubtarget &ST);
+ bool enableC906IndexedLoads();
++bool allowC906Segments(unsigned SEW, unsigned NF);
+
+ class RISCVTTIImpl final : public BasicTTIImplBase<RISCVTTIImpl> {
+   using BaseT = BasicTTIImplBase<RISCVTTIImpl>;
