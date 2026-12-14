@@ -1,0 +1,130 @@
+--- a/llvm/lib/Target/RISCV/RISCVTargetMachine.cpp
++++ b/llvm/lib/Target/RISCV/RISCVTargetMachine.cpp
+@@ -11,6 +11,8 @@
+ //===----------------------------------------------------------------------===//
+
+ #include "RISCVTargetMachine.h"
++#include "llvm/Analysis/LoopAccessAnalysis.h"
++#include "llvm/Transforms/Utils/LoopUtils.h"
+ #include "RISCVXTheadVector071.h"
+ #include "RISCVXTVExpand.h"
+ #include "MCTargetDesc/RISCVBaseInfo.h"
+@@ -683,6 +685,12 @@
+ #define GET_PASS_REGISTRY "RISCVPassRegistry.def"
+ #include "llvm/Passes/TargetPassRegistry.inc"
+
++  PB.registerVectorizerStartEPCallback(
++      [this](FunctionPassManager &FPM, OptimizationLevel Level) {
++        if (Level == OptimizationLevel::O2 || Level == OptimizationLevel::O3)
++          FPM.addPass(C906LastPolicy(*this));
++      });
++
+   PB.registerLateLoopOptimizationsEPCallback([=](LoopPassManager &LPM,
+                                                  OptimizationLevel Level) {
+     if (Level != OptimizationLevel::O0)
+--- a/llvm/lib/Target/RISCV/RISCVXTVLast.h
++++ b/llvm/lib/Target/RISCV/RISCVXTVLast.h
+@@ -10,6 +10,103 @@
+                           "Masked vid and unsigned max"),
+                clEnumValN(LastMethod::Prefix, "prefix",
+                           "Exclusive prefix and first match")));
++
++// Fixed-width FindIV reductions can be vectorized even when instruction
++// selection will expand every lane back to scalar code. Make the decision
++// while the load, induction and carried index still belong to one loop.
++struct C906LastPolicy : OptionalPassInfoMixin<C906LastPolicy> {
++  const RISCVTargetMachine &TM;
++  explicit C906LastPolicy(const RISCVTargetMachine &TM) : TM(TM) {}
++
++  static unsigned matchScan(Loop &L) {
++    if (L.getNumBlocks() != 1)
++      return 0;
++    auto *IV = L.getCanonicalInductionVariable();
++    if (!IV)
++      return 0;
++    BasicBlock *BB = L.getHeader();
++    PHINode *Prev = nullptr;
++    for (PHINode &Phi : BB->phis()) {
++      if (&Phi == IV)
++        continue;
++      if (Prev)
++        return 0;
++      Prev = &Phi;
++    }
++    if (!Prev || !Prev->hasOneUse() || !Prev->getType()->isIntegerTy() ||
++        !is_contained({32u, 64u}, Prev->getType()->getIntegerBitWidth()))
++      return 0;
++    auto *Update = dyn_cast<SelectInst>(Prev->getIncomingValueForBlock(BB));
++    if (!Update || !Update->hasNUses(2) || Update->getParent() != BB)
++      return 0;
++    auto *Cmp = dyn_cast<ICmpInst>(Update->getCondition());
++    if (!Cmp || !Cmp->hasOneUse() || !Cmp->isEquality() ||
++        !PatternMatch::match(Cmp->getOperand(1), PatternMatch::m_Zero()))
++      return 0;
++    Value *Index = Update->getTrueValue();
++    if (Index == Prev)
++      Index = Update->getFalseValue();
++    if (Index != IV) {
++      auto *Trunc = dyn_cast<TruncInst>(Index);
++      if (!Trunc || Trunc->getOperand(0) != IV || !Trunc->hasOneUse() ||
++          !Trunc->hasNoUnsignedWrap())
++        return 0;
++    }
++    auto *Load = dyn_cast<LoadInst>(Cmp->getOperand(0));
++    if (!Load || !Load->isSimple() || Load->getParent() != BB ||
++        !Load->hasOneUse() || Load->getPointerAddressSpace() ||
++        !Load->getType()->isIntegerTy())
++      return 0;
++    unsigned W = Load->getType()->getIntegerBitWidth();
++    unsigned E = Prev->getType()->getIntegerBitWidth();
++    auto *Addr = dyn_cast<GetElementPtrInst>(Load->getPointerOperand());
++    if (!is_contained({8u, 16u, 32u, 64u}, W) || W > E ||
++        Load->getAlign().value() * 8 < W || !Addr || !Addr->hasOneUse() ||
++        Addr->getNumIndices() != 1 || Addr->getOperand(1) != IV ||
++        !L.isLoopInvariant(Addr->getPointerOperand()) ||
++        BB->getDataLayout().getTypeAllocSizeInBits(
++            Addr->getSourceElementType()) != W)
++      return 0;
++
++    // Do not disable or widen unrelated work in a mixed loop.
++    auto *Branch = dyn_cast<BranchInst>(BB->getTerminator());
++    if (!Branch || !Branch->isConditional())
++      return 0;
++    Value *Next = IV->getIncomingValueForBlock(BB);
++    for (Instruction &I : *BB)
++      if (&I != IV && &I != Prev && &I != Update && &I != Index && &I != Cmp &&
++          &I != Load && &I != Addr && &I != Next && &I != Branch &&
++          &I != Branch->getCondition() && !isa<DbgInfoIntrinsic>(I))
++        return 0;
++    return E;
++  }
++
++  PreservedAnalyses run(Function &F, FunctionAnalysisManager &AM) {
++    if (C906Last != LastMethod::Off ||
++        VectorizerParams::VectorizationFactor.getKnownMinValue() ||
++        VectorizerParams::isInterleaveForced() ||
++        !useC906V071(*TM.getSubtargetImpl(F)))
++      return PreservedAnalyses::all();
++
++    bool Changed = false;
++    for (Loop *L : AM.getResult<LoopAnalysis>(F).getLoopsInPreorder()) {
++      if (hasVectorizeTransformation(L) != TM_Unspecified ||
++          hasDisableAllTransformsHint(L) ||
++          findOptionMDForLoop(L, "llvm.loop.vectorize.width") ||
++          findOptionMDForLoop(L, "llvm.loop.interleave.count") ||
++          findOptionMDForLoop(L, "llvm.loop.isvectorized") || !matchScan(*L))
++        continue;
++      addStringMetadataToLoop(L, "llvm.loop.vectorize.width", 1);
++      addStringMetadataToLoop(L, "llvm.loop.interleave.count", 1);
++      Changed = true;
++    }
++    if (!Changed)
++      return PreservedAnalyses::all();
++    PreservedAnalyses PA;
++    PA.preserveSet<CFGAnalyses>();
++    return PA;
++  }
++};
+
+ // Keep the empty predicate separate. Lane zero is a valid result, and an
+ // extract must never see an out-of-bounds index on the empty path.

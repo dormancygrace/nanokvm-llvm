@@ -79,3 +79,19 @@ if grep -Eq 'th\.(vmpopc|viota|vid|vmfirst)\.' auto.dump; then exit 1; fi
 "$bin/llvm-objdump" -d -M no-aliases auto.o >auto.dump
 test "$(grep -c 'th.vid.v.*v0.t' auto.dump)" = 4
 test "$(grep -c 'th.vredmaxu.vs' auto.dump)" = 4
+
+# A vectorized IR loop can turn into a larger scalar loop without any
+# vector opcodes. Compare the four functions with scalar code generation.
+for kind in off scalar; do
+  options=()
+  if [[ $kind == scalar ]]; then options=(-fno-vectorize -fno-slp-vectorize); fi
+  "$bin/clang" "${flags[@]}" "${options[@]}" -O3 -ffunction-sections \
+    -mllvm -riscv-c906-vlast=off -c "$d/masked.c" -o "$kind.o"
+  for fn in last last32 last8 last16; do
+    riscv64-linux-gnu-objcopy -O binary -j ".text.$fn" "$kind.o" "$kind-$fn.bin"
+    test -s "$kind-$fn.bin"
+  done
+done
+for fn in last last32 last8 last16; do
+  cmp "off-$fn.bin" "scalar-$fn.bin"
+done
