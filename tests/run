@@ -231,3 +231,30 @@ for level in 2 3; do
     done
   done
 done
+(
+  xt+=(-ffast-math -fno-unroll-loops)
+  for level in 2 3; do
+    for width in 4 8; do
+      check_loop fp-reduce "$level" "$width" vfredmin.vs vfredmax.vs
+      for fn in {,seed}{lo,hi}{32,64}; do
+        op=min
+        if [[ $fn == *hi* ]]; then op=max; fi
+        sed -n "/<$fn>:/,/^$/p" fp-reduce.dump >part.dump
+        grep -Fwq "th.vfred$op.vs" part.dump
+      done
+    done
+  done
+)
+"$cc" "${isa[@]}" "${xt[@]}" -O3 -mllvm -force-vector-width=4 -S "$d/fp-reduce.c" -o strict.s
+if grep -Eq 'th.vfred(m(in|ax))' strict.s; then exit 1; fi
+# Feed the same vectorized reductions to the backend, omitting one
+# required fast-math flag at a time.
+"$cc" "${isa[@]}" "${xt[@]}" -O3 -ffast-math -S -emit-llvm "$d/fp-reduce.c" -o fast.ll
+for flags in fast 'nnan ninf nsz arcp contract afn' 'reassoc ninf nsz arcp contract afn' 'reassoc nnan ninf arcp contract afn'; do
+  sed "s/call fast /call $flags /g" fast.ll >flags.ll
+  test "$(grep -c 'call .*@llvm.vector.reduce.fm' flags.ll)" = 8
+  "$tool/bin/llc" -mattr=+m,+a,+f,+d,+c,+xtheadvector -verify-machineinstrs flags.ll -o flags.s
+  if [[ $flags == fast ]]; then
+    test "$(grep -c 'th.vfredm' flags.s)" = 8
+  elif grep -Fq th.vfredm flags.s; then exit 1; fi
+done

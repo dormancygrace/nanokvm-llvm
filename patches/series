@@ -15,3 +15,4 @@ xtv-narrow.patch
 xtv-index-load.patch
 xtv-segments.patch
 xtv-high-mul.patch
+xtv-fp-reduce.patch
