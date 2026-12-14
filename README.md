@@ -235,7 +235,12 @@ to try all legal shapes, or `false` to disable the automatic selection.
 The default retains normal shuffle costs because the vectorizer cost hook
 cannot inspect field consumers. Forcing segment selection also enables
 measured costs by width and field count. That can make arithmetic consumers
-such as RGB to gray more expensive. The scheduling reference for explicit
+such as RGB to gray more expensive. The weighted byte path separately recognizes
+the high byte of a 16-bit sum of unsigned byte products over two to four
+consecutive fields. For example, `(77*r + 150*g + 29*b) >> 8` on packed RGB
+can use a 16-pixel segment load, widening multiply-accumulate and a
+narrowing shift. It validates all lanes independently of the width hint.
+The scheduling reference for explicit
 tuple pseudos remains a hot byte stream.
 
 For a truncated product shifted right by exactly one input width, the C906

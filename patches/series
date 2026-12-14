@@ -22,3 +22,4 @@ xtv-half.patch
 xtv-auto-segments.patch
 xtv-auto-fixed.patch
 xtv-dynamic-vl.patch
+xtv-segment-math.patch
