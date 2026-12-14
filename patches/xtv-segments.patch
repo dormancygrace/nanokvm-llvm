@@ -175,8 +175,13 @@
  #define XTV_WIDTH(OP, E)                                                       \
    case RISCV::PseudoXTV_##OP##_E##E##_M1:                                      \
    case RISCV::PseudoXTV_##OP##_E##E##_M2:                                      \
-@@ -517,6 +529,10 @@
+@@ -515,8 +527,15 @@
+           if (Masked && J == 1)
+             continue;
            auto MO = MI.getOperand(J);
++          // The copy still points at MI. Never relink its register uses
++          // when rebasing tuples or LMUL groups to a physical V register.
++          MO.clearParent();
            if (MO.isReg()) {
              auto R = MO.getReg();
 +            if (SegmentSub && J == 0) {
@@ -186,14 +191,33 @@
              if (RISCV::VRM2RegClass.contains(R) ||
                  RISCV::VRM4RegClass.contains(R) ||
                  RISCV::VRM8RegClass.contains(R))
-@@ -528,6 +544,13 @@
+@@ -528,6 +547,32 @@
            MIB.addReg(RISCV::X0);
          else if (N - Masked < TII.get(Real).getNumOperands())
            MIB.addReg(0);
++        // Whole-register spills may implicitly use a partially defined
++        // tuple. Preserve that dependency and the full groups read or
++        // written by the spill, reload or copy after register allocation.
++        if (WholeType >= 0) {
++          for (const MachineOperand &MO : MI.implicit_operands())
++            MIB.add(MO);
++          for (unsigned J = 0; J < N; ++J) {
++            auto Group = MI.getOperand(J);
++            if (!Group.isReg() || !Group.getReg() ||
++                !(RISCV::VRM2RegClass.contains(Group.getReg()) ||
++                  RISCV::VRM4RegClass.contains(Group.getReg()) ||
++                  RISCV::VRM8RegClass.contains(Group.getReg())))
++              continue;
++            Group.clearParent();
++            Group.setImplicit();
++            MIB.add(Group);
++          }
++        }
 +        // Encoding names only the first register. Keep the complete tuple
 +        // live across any post-RA copies, including fields after the first.
 +        if (SegmentSub) {
 +          auto Tuple = MI.getOperand(0);
++          Tuple.clearParent();
 +          Tuple.setImplicit();
 +          MIB.add(Tuple);
 +        }

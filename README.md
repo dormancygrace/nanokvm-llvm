@@ -62,9 +62,14 @@ authentication or nonce management.
 | xtv-last-cost | C906 loop width selection and signed last-index reductions |
 | xtv-mask-carry | C906 mask copies, vector configuration reuse and scan threshold |
 | xtv-scalar | Integer vector-scalar and immediate operands, SEW-aware multiply latency |
-| xtv-wide-mac | Widening multiply-add on loaded accumulators with signed, unsigned or mixed factors |
-| xtv-index-load | Opt-in indexed loads for cache-resident tables |
+| xtv-wide-mac | Widening multiply-add on loaded accumulators at destination LMUL ≥ 2 |
 | xtv-narrow | Narrowing shifts inside integer vector expressions |
+| xtv-index-load | Opt-in indexed loads for cache-resident tables |
+
+Widening MAC needs a destination group of at least m2. The default
+128-bit vector width (m1) is too small. Use
+`-mllvm -riscv-c906-lmul=2` or `-mllvm -riscv-c906-auto-lmul`. The loop
+vectorizer must still pick a wide enough group.
 
 The grouped pass is disabled by default. Set `-mllvm -riscv-c906-group-blocks=4`
 for a vector-only control. Use `-mllvm -riscv-c906-strip-io=0` to disable
@@ -78,7 +83,9 @@ and kernel-managed vector context.
 Use `-mllvm -riscv-c906-index-loads` for small resident tables. A full
 gather from a scalar base and a loaded vector of offsets can use
 `th.vlxbu.v`, `th.vlxhu.v` or `th.vlxwu.v`. The SG2002 sign-extends
-byte offsets. The unsigned suffix describes the loaded element. An
+byte offsets. The gather must feed a single store directly or through
+one zero extension. Arithmetic consumers, reductions and dynamic masks
+keep generic pricing and lowering. The unsigned suffix describes the loaded element. An
 unconstrained unsigned 32-bit index needs more than 32 signed bits.
 Partial masks and unsupported address expressions go through the LLVM
 scalarizer. The pinned emulator differs on negative sub-XLEN indices.
