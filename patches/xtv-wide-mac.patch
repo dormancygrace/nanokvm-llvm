@@ -1,0 +1,208 @@
+--- a/llvm/include/llvm/IR/IntrinsicsXTV.td
++++ b/llvm/include/llvm/IR/IntrinsicsXTV.td
+@@ -99,6 +99,14 @@
+   def int_xtheadvector_#op : Intrinsic<[llvm_anyvector_ty],
+       [LLVMMatchType<0>, llvm_i64_ty, llvm_i64_ty],
+       [IntrHasSideEffects, ImmArg<ArgIndex<1>>, ImmArg<ArgIndex<2>>]>;
++foreach op = ["vwmacc_vv", "vwmaccu_vv", "vwmaccsu_vv"] in
++  def int_xtheadvector_#op : Intrinsic<[llvm_anyvector_ty],
++      [LLVMMatchType<0>, llvm_anyvector_ty, LLVMMatchType<1>, llvm_i64_ty],
++      [IntrHasSideEffects, ImmArg<ArgIndex<3>>]>;
++foreach op = ["vwmacc_vx", "vwmaccu_vx", "vwmaccsu_vx", "vwmaccus_vx"] in
++  def int_xtheadvector_#op : Intrinsic<[llvm_anyvector_ty],
++      [LLVMMatchType<0>, llvm_i64_ty, llvm_anyvector_ty, llvm_i64_ty],
++      [IntrHasSideEffects, ImmArg<ArgIndex<3>>]>;
+ def int_xtheadvector_vslidedown_vx : Intrinsic<[llvm_anyvector_ty],
+     [LLVMMatchType<0>, llvm_i64_ty, llvm_i64_ty],
+     [IntrHasSideEffects, ImmArg<ArgIndex<2>>]>;
+--- a/llvm/lib/Target/RISCV/RISCVISelDAGToDAG.cpp
++++ b/llvm/lib/Target/RISCV/RISCVISelDAGToDAG.cpp
+@@ -1161,7 +1161,9 @@
+ #undef XTV_LMUL
+       if (!Pseudo)
+         report_fatal_error("invalid e8 FP operation");
+-      if (Kind=='W' && (Group==3 || Type>=12))
++      bool WideMAC = Kind == 'F' || Kind == 'T';
++      bool Wide = WideMAC || Kind == 'W';
++      if (Wide && (Group == 3 || Type >= 12))
+         report_fatal_error("invalid widening group");
+       // A scalable i8 carrier denotes a complete group. Never select a
+       // register class based solely on an untrusted immediate in input IR.
+@@ -1170,7 +1172,7 @@
+       bool MaskResult = Kind == 'C' || Kind == 'Y' || Kind == 'K';
+       if (Kind != 'S' && Kind != 'E' && Kind != 'P' &&
+           Node->getValueType(0) !=
+-              (MaskResult ? MVT::nxv8i1 : Groups[Group + (Kind == 'W')]))
++              (MaskResult ? MVT::nxv8i1 : Groups[Group + Wide]))
+         report_fatal_error("invalid XTheadVector result register group");
+       SmallVector<SDValue> Ops;
+       for(unsigned I=2;I<Last;++I) {
+@@ -1178,7 +1180,7 @@
+         bool Mask = Kind == 'P' || Kind == 'J' || Kind == 'K' ||
+                     (Kind == 'D' && I == 3) ||
+                     (Kind == 'G' && I == 4) || (Kind == 'M' && I == 5);
+-        if (VT.isVector() && VT != (Mask ? MVT::nxv8i1 : Groups[Group]))
++        if (VT.isVector() && VT != (Mask ? MVT::nxv8i1 : Groups[Group + (WideMAC && I == 2)]))
+           report_fatal_error("invalid XTheadVector operand register group");
+         if (Kind=='I' && I==3 && !isInt<5>(int64_t(Node->getConstantOperandVal(I))))
+           report_fatal_error("invalid XTheadVector signed immediate");
+--- a/llvm/lib/Target/RISCV/RISCVSchedC906.td
++++ b/llvm/lib/Target/RISCV/RISCVSchedC906.td
+@@ -118,6 +118,15 @@
+     TH_VMACC_VV, TH_VMACC_VX, TH_VMADD_VV, TH_VMADD_VX,
+     TH_VMULHSU_VV, TH_VMULHSU_VX, TH_VMULHU_VV, TH_VMULHU_VX,
+     TH_VMULH_VV, TH_VMULH_VX, TH_VMUL_VV, TH_VMUL_VX)>;
++// Widening MAC is limited by the double-width accumulator group.
++def : InstRW<[WriteVIWMulAddV_M1], (instrs TH_VWMACC_VV, TH_VWMACCU_VV,
++    TH_VWMACCSU_VV)>;
++def : InstRW<[WriteVIWMulAddX_M1], (instrs TH_VWMACC_VX, TH_VWMACCU_VX,
++    TH_VWMACCSU_VX, TH_VWMACCUS_VX)>;
++foreach m = [1, 2, 4] in
++  foreach op = ["WriteVIWMulAddV", "WriteVIWMulAddX"] in
++    def : C906Pipe<!cast<SchedWrite>(op#"_M"#m), !if(!eq(m,1),5,!mul(4,m)),
++                   C906VM, !mul(4,m)>;
+ def : InstRW<[WriteVRGatherVV_M1_E32], (instrs
+     TH_VRGATHER_VV)>;
+ def : InstRW<[WriteVLD1R], (instrs TH_VLB_V, TH_VLBU_V, TH_VLH_V, TH_VLHU_V,
+--- a/llvm/lib/Target/RISCV/RISCVXTV.def
++++ b/llvm/lib/Target/RISCV/RISCVXTV.def
+@@ -125,3 +125,10 @@
+ XTV(VSLL_VI, vsll_vi, Q)
+ XTV(VSRL_VI, vsrl_vi, Q)
+ XTV(VSRA_VI, vsra_vi, Q)
++XTV(VWMACC_VV, vwmacc_vv, F)
++XTV(VWMACCU_VV, vwmaccu_vv, F)
++XTV(VWMACCSU_VV, vwmaccsu_vv, F)
++XTV(VWMACC_VX, vwmacc_vx, T)
++XTV(VWMACCU_VX, vwmaccu_vx, T)
++XTV(VWMACCSU_VX, vwmaccsu_vx, T)
++XTV(VWMACCUS_VX, vwmaccus_vx, T)
+--- a/llvm/lib/Target/RISCV/RISCVXTVPseudos.td
++++ b/llvm/lib/Target/RISCV/RISCVXTVPseudos.td
+@@ -1374,3 +1374,20 @@
+     }
+   }
+ }
++
++// Only m1/m2/m4 narrow groups are legal. Selection rejects m8.
++let hasSideEffects = 1, mayLoad = 0, mayStore = 0,
++    Constraints = "@earlyclobber $dst, $old = $dst" in
++foreach m = [1, 2, 4, 8] in {
++  defvar RC = !cast<RegisterClass>(!if(!eq(m, 1), "VRNoV0", "VRM"#m#"NoV0"));
++  defvar W = !cast<RegisterClass>("VRM"#!if(!eq(m, 8), 8, !mul(m, 2))#"NoV0");
++  defvar g = !if(!eq(m, 8), 4, m);
++  foreach op = ["VWMACC", "VWMACCU", "VWMACCSU"] in
++    def PseudoXTV_#op#_VV_M#m : Pseudo<(outs W:$dst),
++        (ins W:$old, RC:$x, RC:$y, uimm5:$vtype), []>,
++        Sched<[!cast<SchedWrite>("WriteVIWMulAddV_M"#g)]>;
++  foreach op = ["VWMACC", "VWMACCU", "VWMACCSU", "VWMACCUS"] in
++    def PseudoXTV_#op#_VX_M#m : Pseudo<(outs W:$dst),
++        (ins W:$old, GPR:$x, RC:$y, uimm5:$vtype), []>,
++        Sched<[!cast<SchedWrite>("WriteVIWMulAddX_M"#g)]>;
++}
+--- a/llvm/lib/Target/RISCV/RISCVXTheadVector071.h
++++ b/llvm/lib/Target/RISCV/RISCVXTheadVector071.h
+@@ -650,6 +650,69 @@
+     record(VX, D, L, S);
+     return D;
+   }
++  // Match a single-use 2*SEW product. The first multiplier is vs1/rs1,
++  // which determines the signed operand for the mixed forms in RVV 0.7.1.
++  unsigned wideMAC(BinaryOperator *Mul, Value *Acc) {
++    if (!Mul || Mul->getOpcode() != Instruction::Mul || !Mul->hasOneUse() ||
++        SEW < 16 || M < 2)
++      return 0;
++    struct Source {
++      Value *V;
++      bool Signed;
++      bool Scalar;
++    };
++    auto source = [&](Value *V) -> std::optional<Source> {
++      Value *S = getSplatValue(V);
++      auto *Ext = dyn_cast<Operator>(S ? S : V);
++      if (!Ext || (Ext->getOpcode() != Instruction::ZExt &&
++                   Ext->getOpcode() != Instruction::SExt))
++        return std::nullopt;
++      Value *In = Ext->getOperand(0);
++      if (In->getType()->getScalarSizeInBits() * 2 != SEW)
++        return std::nullopt;
++      if (!S)
++        S = getSplatValue(In);
++      if (!S && (!isa<LoadInst>(In) || !canSink(cast<LoadInst>(In))))
++        return std::nullopt;
++      return Source{S ? S : In, Ext->getOpcode() == Instruction::SExt,
++                    S != nullptr};
++    };
++    auto X = source(Mul->getOperand(0)), Y = source(Mul->getOperand(1));
++    if (!X || !Y || (X->Scalar && Y->Scalar))
++      return 0;
++    if (Y->Scalar || (!X->Scalar && !X->Signed && Y->Signed))
++      std::swap(X, Y);
++    auto *Old = dyn_cast<LoadInst>(Acc);
++    if (!Old || !canSink(Old))
++      return 0;
++    unsigned A =
++        input(X->Scalar ? X->V : cast<LoadInst>(X->V)->getPointerOperand());
++    unsigned B = input(cast<LoadInst>(Y->V)->getPointerOperand());
++    unsigned Sum = load(Old);
++    if (!A || !B || !Sum)
++      return 0;
++    Group = M / 2;
++    Width = SEW / 2;
++    unsigned U = X->Scalar ? A : alloc(), V = alloc(), D = alloc();
++    if (!X->Scalar)
++      scalarOp(7, 7, 1, U, A);
++    scalarOp(7, 7, 1, V, B);
++    using namespace Intrinsic;
++    ID Op;
++    if (X->Scalar)
++      Op = X->Signed
++               ? (Y->Signed ? xtheadvector_vwmacc_vx : xtheadvector_vwmaccsu_vx)
++               : (Y->Signed ? xtheadvector_vwmaccus_vx
++                            : xtheadvector_vwmaccu_vx);
++    else
++      Op = !X->Signed ? xtheadvector_vwmaccu_vv
++                      : (Y->Signed ? xtheadvector_vwmacc_vv
++                                   : xtheadvector_vwmaccsu_vv);
++    record(Op, D, Sum, U, V);
++    Group = M;
++    Width = SEW;
++    return D;
++  }
+   unsigned build(Value *V) {
+     if (auto *LI = dyn_cast<LoadInst>(V))
+       return load(LI);
+@@ -672,6 +735,11 @@
+           if (auto *S = dyn_cast<SelectInst>(Op->getOperand(Side)))
+             if (isNeutral(Op, S, Side))
+               return select(S, Op, Side);
++    if (I->getOpcode() == Instruction::Add && M >= 2)
++      for (unsigned J : {0u, 1u})
++        if (unsigned D = wideMAC(dyn_cast<BinaryOperator>(I->getOperand(J)),
++                                 I->getOperand(1 - J)))
++          return D;
+     if (M >= 2 &&
+         (I->getOpcode() == Instruction::Mul ||
+          I->getOpcode() == Instruction::Add ||
+@@ -962,7 +1030,7 @@
+       }
+       auto *T = ScalableVectorType::get(B.getInt8Ty(), O.M * 8);
+       SmallVector<Type *> Types;
+-      if (Shape == 'W')
++      if (Shape == 'W' || Shape == 'F' || Shape == 'T')
+         Types.push_back(ScalableVectorType::get(B.getInt8Ty(), O.M * 16));
+       Types.push_back(T);
+       SmallVector<Value *> Args;
+@@ -996,6 +1064,12 @@
+       case 'M':
+         Args.append({Values[O.A], Values[O.B], Values[O.C], Values[0]});
+         break;
++      case 'T':
++        Args.append({Values[O.A], B.CreateZExtOrTrunc(Inputs[O.B - 1],
++                                                     B.getInt64Ty()),
++                     Values[O.C]});
++        break;
++      case 'F':
+       case 'A':
+       case 'G':
+         Args.append({Values[O.A], Values[O.B], Values[O.C]});
