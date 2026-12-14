@@ -136,6 +136,7 @@ define i64 @direct(i64 %v) {
 IR
 grep -Fwq orc.b direct.s
 if grep -Ewq 'not|th\.tstnbz' direct.s; then exit 1; fi
+python3 "$d/scalar.py" "$tool/bin/llc"
 echo "Mixed Zbb and XTheadBb direct orc.b PASS"
 
 # Exercise the actual loop transform and compare every signedness combination
@@ -156,5 +157,11 @@ check_loop() {
 for level in 2 3; do
   for width in 4 8 16; do
     check_loop wide-mac "$level" "$width" vwmacc{,u,su}.vv vwmacc{,u,su,us}.vx
+    for fn in mv vm; do
+      sed -n "/<$fn>:/,/^$/p" wide-mac.dump >part.dump
+      grep -Fwq th.vwmaccsu.vv part.dump
+    done
   done
+  check_loop wide-mac "$level" 2
+  if grep -Fq th.vwmacc wide-mac.dump; then exit 1; fi
 done
