@@ -158,3 +158,8 @@ for level in 2 3; do
     check_loop wide-mac "$level" "$width" vwmacc{,u,su}.vv vwmacc{,u,su,us}.vx
   done
 done
+for level in 2 3; do
+  for width in 8 16 32; do
+    check_loop narrow "$level" "$width" vnsrl.vi vnsra.vx vnsrl.vv
+  done
+done
