@@ -1,5 +1,5 @@
 diff --git a/llvm/lib/Target/RISCV/RISCVXTVExpand.h b/llvm/lib/Target/RISCV/RISCVXTVExpand.h
-index a21323e..da95631 100644
+index e3bc3f7..e2fb1eb 100644
 --- a/llvm/lib/Target/RISCV/RISCVXTVExpand.h
 +++ b/llvm/lib/Target/RISCV/RISCVXTVExpand.h
 @@ -308,6 +308,35 @@ class XTVExpand : public MachineFunctionPass {
@@ -38,7 +38,7 @@ index a21323e..da95631 100644
    static bool mix(MachineBasicBlock &BB, const TargetRegisterInfo &TRI) {
      bool Changed = false;
      for (auto It = BB.begin(); It != BB.end(); ++It) {
-@@ -733,6 +762,9 @@ public:
+@@ -736,6 +765,9 @@ public:
          hoistSelfLoops(MF, TRI, Shared);
        if (C906VL == cl::boolOrDefault::BOU_TRUE || !MaskConfigs.empty())
          simplifyVL(MF, TRI, MaskConfigs);
