@@ -7,7 +7,13 @@ __attribute__((noinline)) unsigned fold(const v4ui *p, unsigned long n) {
   for (unsigned long i=0; i<n; ++i) acc ^= p[i];
   return __builtin_reduce_xor(acc);
 }
+__attribute__((noinline)) unsigned sum(const v4ui *p, unsigned long n) {
+  v4ui acc = {~0u, ~0u, ~0u, ~0u};
+  for (unsigned long i=0; i<n; ++i) acc += p[i];
+  return __builtin_reduce_add(acc);
+}
 int main(void) {
-  return fold(data,0) != 0 || fold(data,1) != 4 ||
+  return sum(data,0) != ~3u || sum(data,1) != 6 ||
+         sum(data,2) != 182 || fold(data,0) != 0 || fold(data,1) != 4 ||
          fold(data,2) != (4 ^ 11 ^ 44 ^ 55 ^ 66);
 }

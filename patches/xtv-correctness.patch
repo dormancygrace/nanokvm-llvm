@@ -1,16 +1,41 @@
 --- a/llvm/lib/Target/RISCV/RISCVXTheadVector071.h
 +++ b/llvm/lib/Target/RISCV/RISCVXTheadVector071.h
-@@ -906,7 +906,9 @@
+@@ -836,7 +836,7 @@
+ public:
+   C906Tree(Instruction &S, const RISCVSubtarget &Sub) : Store(S), ST(Sub) {}
+   // Reduce each full chunk with a scalar carry. Only fold a single, closed
+-  // recurrence with an exact neutral splat; keep the vectorizer's epilogue.
++  // recurrence with a constant splat. Keep the vectorizer's epilogue.
+   bool reduce(IntrinsicInst &Red) {
+     unsigned F, Op = Instruction::Call;
+     Intrinsic::ID MinMax = Intrinsic::not_intrinsic;
+@@ -905,13 +905,24 @@
+       auto *Init =
            dyn_cast_or_null<Constant>(getSplatValue(P->getIncomingValue(1 - K)));
        if (!Init || isa<UndefValue>(Init) ||
-           (FP && !PatternMatch::match(Init, PatternMatch::m_AnyZeroFP())) ||
+-          (FP && !PatternMatch::match(Init, PatternMatch::m_AnyZeroFP())) ||
 -          (!FP && F == 0 && !Init->isNullValue()))
-+          // A scalar carry includes a splat seed once. XOR of the even
-+          // number of lanes in a full group cancels a nonzero splat.
-+          (!FP && (F == 0 || F == 3) && !Init->isNullValue()))
++          (FP && !PatternMatch::match(Init, PatternMatch::m_AnyZeroFP())))
          return false;
        C906Tree Seq(*Step, ST);
 
+       if (!Seq.setup(P->getType()))
+         return false;
++      // A scalar carry represents the reduction of all initial lanes.
++      // Full C906 groups have an even number of lanes. XOR cancels, and
++      // addition repeats the seed once per lane with element-width wrap.
++      if (!FP && (F == 0 || F == 3) && !Init->isNullValue()) {
++        auto *Seed = dyn_cast<ConstantInt>(Init);
++        if (!Seed)
++          return false;
++        unsigned Lanes = cast<FixedVectorType>(P->getType())->getNumElements();
++        Init = F == 3 ? Constant::getNullValue(Init->getType())
++                      : ConstantInt::get(Init->getType(),
++                                         Seed->getValue() * Lanes);
++      }
+       unsigned Data = Seq.emit(Step->getOperand(1 - N)), D = Seq.alloc();
+       if (!Data || !D || Seq.Inputs.size() >= 8)
+         return false;
 --- a/llvm/lib/Target/RISCV/AsmParser/RISCVAsmParser.cpp
 +++ b/llvm/lib/Target/RISCV/AsmParser/RISCVAsmParser.cpp
 @@ -2160,7 +2160,12 @@

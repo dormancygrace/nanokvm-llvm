@@ -45,11 +45,14 @@ grep -q 'assembled_snippet: .*5770800057848402' snippet.yml
 echo "MCA cost table and llvm-exegesis XTheadVector snippet assembly PASS (no hardware counters)"
 python3 "$d/matrix.py" "$bin"
 
-# Exercise both the default scalar carry fallback and the vector-carry option.
+# Exercise splat folding with both settings of the vector-carry option.
 for mode in false true; do
   "$bin/clang" "${flags[@]}" -fno-unroll-loops -mllvm -verify-machineinstrs \
     -mllvm -riscv-c906-vector-carry="$mode" -c "$d/xor-splat.c" -o xor-splat.o
+  "$bin/llvm-objdump" -d xor-splat.o >xor-splat.dump
+  grep -q 'th.vredxor.vs' xor-splat.dump
+  grep -q 'th.vredsum.vs' xor-splat.dump
   "$bin/ld.lld" -static start.o xor-splat.o -o xor-splat
   "$emu" -cpu c906fdv ./xor-splat
 done
-echo "Nonzero XOR splat reduction PASS"
+echo "Nonzero XOR and wrapping sum splat reductions PASS"
