@@ -25,4 +25,21 @@ grep -q th.vred "$out/loops.asm"
 "$tool/bin/ld.lld" -r --lto-O3 -mllvm=-mattr=+f,+d -mllvm=-vectorize-slp=false -mllvm=-vectorize-loops=false -mllvm=-riscv-c906-group-blocks=5 -mllvm=-riscv-c906-reuse-vl -mllvm=-riscv-c906-mix -mllvm=-verify-machineinstrs "$out/test.bc" -o "$out/test.o"
 "$tool/bin/llvm-objdump" --mattr=+xtheadvector -d "$out/test.o" >"$out/test.asm"
 test "$(grep -Fc th.vsse.v "$out/test.asm")" = 16
+# Open ThinLTO bitcode with our target parser. Stock tools can succeed
+# while warning that they ignored a target feature.
+checked() {
+  local command=$1
+  shift
+  "$tool/bin/$command" "$@" 2>"$out/tool.err" || { cat "$out/tool.err" >&2; return 1; }
+  if test -s "$out/tool.err"; then cat "$out/tool.err" >&2; return 1; fi
+}
+checked llvm-ar rc "$out/libtest.a" "$out/test.bc"
+checked llvm-ranlib "$out/libtest.a"
+checked llvm-nm "$out/libtest.a" >"$out/symbols"
+grep -qw example "$out/symbols"
+checked llvm-objcopy "$out/test.o" "$out/copy.o"
+checked llvm-strip --strip-debug "$out/copy.o"
+checked llvm-readelf -h "$out/copy.o" >"$out/header"
+grep -q RISC-V "$out/header"
+checked llvm-size "$out/copy.o"
 echo 'C906 code generation checks passed'

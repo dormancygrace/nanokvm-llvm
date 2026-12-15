@@ -21,8 +21,9 @@ bash build/package "$PWD/out" "$PWD/out/nanokvm-llvm.tar.zst"
 ```
 
 The download script checks both SHA-256 digests. The package includes Clang,
-LLD, llc, llvm-mc, llvm-objdump, llvm-mca, llvm-exegesis and Clang resource
-headers. Linux applications still need a RISC-V sysroot and C library.
+LLD, llc, llvm-mc, llvm-objdump, llvm-mca, llvm-exegesis, llvm-ar, llvm-ranlib,
+llvm-nm, llvm-objcopy, llvm-strip, llvm-readobj, llvm-readelf, llvm-size and
+Clang resource headers. Linux applications still need a RISC-V sysroot and C library.
 Use the original distribution for llvm-profdata and other unmodified utilities.
 
 ## Code generation

@@ -1,0 +1,120 @@
+--- a/llvm/lib/Target/RISCV/RISCVXTVFixed.h
++++ b/llvm/lib/Target/RISCV/RISCVXTVFixed.h
+@@ -244,9 +244,8 @@
+   auto *Pre = L.getLoopPreheader();
+   auto *IV = dyn_cast<PHINode>(&L.getHeader()->front());
+   auto *BB = L.getHeader();
+-  auto *Br = dyn_cast<BranchInst>(BB->getTerminator());
+-  if (!Pre || !IV || !IV->getType()->isIntegerTy(64) || !Br ||
+-      !Br->isConditional())
++  auto *Br = dyn_cast<CondBrInst>(BB->getTerminator());
++  if (!Pre || !IV || !IV->getType()->isIntegerTy(64) || !Br)
+     return false;
+   auto *Cmp = dyn_cast<ICmpInst>(Br->getCondition());
+   auto *Next = dyn_cast<BinaryOperator>(IV->getIncomingValueForBlock(BB));
+@@ -315,9 +314,9 @@
+       if (!isa<Instruction>(U) || !L.contains(cast<Instruction>(U)))
+         return false;
+   }
+-  auto *Jump = dyn_cast<BranchInst>(Pre->getTerminator());
++  auto *Jump = dyn_cast<UncondBrInst>(Pre->getTerminator());
+   auto *Exit = Br->getSuccessor(0);
+-  if (!Jump || Jump->isConditional() || Exit == BB || Exit->isEHPad())
++  if (!Jump || Exit == BB || Exit->isEHPad())
+     return false;
+   if (Map) {
+     IRBuilder<> B(Jump);
+--- a/llvm/lib/Target/RISCV/RISCVXTVFold.h
++++ b/llvm/lib/Target/RISCV/RISCVXTVFold.h
+@@ -54,8 +54,8 @@
+     if (PatternMatch::match(V, PatternMatch::m_Zero())) {
+       // The short input bypasses the full loop.
+       auto *Gate =
+-          dyn_cast<BranchInst>(Start->getIncomingBlock(I)->getTerminator());
+-      if (!Gate || !Gate->isConditional() || Gate->getSuccessor(0) != Pre ||
++          dyn_cast<CondBrInst>(Start->getIncomingBlock(I)->getTerminator());
++      if (!Gate || Gate->getSuccessor(0) != Pre ||
+           Gate->getSuccessor(1) == Pre)
+         return false;
+       auto *Test = dyn_cast<ICmpInst>(Gate->getCondition());
+@@ -192,9 +192,9 @@
+   if (!Pre || !Exit || Exit->isEHPad() || BB->hasAddressTaken() ||
+       BB->getSingleSuccessor() || !L.isLoopLatch(BB))
+     return false;
+-  auto *Jump = dyn_cast<BranchInst>(Pre->getTerminator());
+-  auto *Br = dyn_cast<BranchInst>(BB->getTerminator());
+-  if (!Jump || Jump->isConditional() || !Br || !Br->isConditional() ||
++  auto *Jump = dyn_cast<UncondBrInst>(Pre->getTerminator());
++  auto *Br = dyn_cast<CondBrInst>(BB->getTerminator());
++  if (!Jump || !Br ||
+       Br->getSuccessor(1) != BB || Br->getSuccessor(0) != Exit)
+     return false;
+   auto *Cmp = dyn_cast<ICmpInst>(Br->getCondition());
+--- a/llvm/lib/Target/RISCV/RISCVXTheadVector071.h
++++ b/llvm/lib/Target/RISCV/RISCVXTheadVector071.h
+@@ -2303,8 +2303,8 @@
+   }
+   static PHINode *induction(BasicBlock *B, BasicBlock *Pre, BasicBlock *Latch,
+                             Value *&Bound) {
+-    auto *Br = dyn_cast<BranchInst>(Latch->getTerminator());
+-    if (!Br || !Br->isConditional() || Br->getSuccessor(1) != B)
++    auto *Br = dyn_cast<CondBrInst>(Latch->getTerminator());
++    if (!Br || Br->getSuccessor(1) != B)
+       return nullptr;
+     auto *Cmp = dyn_cast<ICmpInst>(Br->getCondition());
+     if (!Cmp || Cmp->getPredicate() != ICmpInst::ICMP_EQ ||
+@@ -2338,15 +2338,15 @@
+     if ((Group != 4 && Group != 5) || Loop->hasAddressTaken() ||
+         !Loop->getTerminator() || pred_size(Loop) != 2)
+       return false;
+-    auto *Br = dyn_cast<BranchInst>(Loop->getTerminator());
+-    if (!Br || !Br->isConditional() || Br->getSuccessor(1) != Loop)
++    auto *Br = dyn_cast<CondBrInst>(Loop->getTerminator());
++    if (!Br || Br->getSuccessor(1) != Loop)
+       return false;
+     auto *E = Br->getSuccessor(0);
+     auto *H = *pred_begin(Loop);
+     if (H == Loop)
+       H = *std::next(pred_begin(Loop));
+     if (H == Loop || H == E || E == Loop || pred_size(H) != 2 ||
+-        !isa<BranchInst>(H->getTerminator()) ||
++        !isa<UncondBrInst>(H->getTerminator()) ||
+         H->getSingleSuccessor() != Loop || E->getSinglePredecessor() != Loop ||
+         H->hasAddressTaken() || E->hasAddressTaken() || H->isEHPad() ||
+         E->isEHPad() || Loop->isEHPad())
+@@ -2355,7 +2355,7 @@
+     if (Pre == E)
+       Pre = *std::next(pred_begin(H));
+     if (Pre == E || Pre == H || Pre == Loop || Pre->getSingleSuccessor() != H ||
+-        !isa<BranchInst>(Pre->getTerminator()))
++        !isa<UncondBrInst>(Pre->getTerminator()))
+       return false;
+     Value *N = nullptr, *Rounds = nullptr;
+     auto *Index = induction(H, Pre, E, N);
+@@ -2366,7 +2366,7 @@
+         cast<ConstantInt>(Rounds)->getZExtValue() < 2 ||
+         cast<ConstantInt>(Rounds)->getZExtValue() > 128)
+       return false;
+-    auto *Exit = cast<BranchInst>(E->getTerminator())->getSuccessor(0);
++    auto *Exit = cast<CondBrInst>(E->getTerminator())->getSuccessor(0);
+     if (Exit == E || Exit == Loop || Exit == Pre || Exit == H ||
+         !Exit->phis().empty())
+       return false;
+@@ -2391,7 +2391,7 @@
+     SmallVector<Instruction *, 128> Body;
+     auto *Inc = R->getIncomingValueForBlock(Loop);
+     if (!Index->getIncomingValueForBlock(E)->hasNUses(2) ||
+-        !cast<BranchInst>(E->getTerminator())->getCondition()->hasOneUse() ||
++        !cast<CondBrInst>(E->getTerminator())->getCondition()->hasOneUse() ||
+         !R->hasOneUse() || !Inc->hasNUses(2))
+       return false;
+     for (auto &I : *Loop) {
+@@ -2770,7 +2770,7 @@
+               O.CreateLoad(W, O.CreateConstGEP1_32(W, Tmp, 4 * J + K));
+       for (auto &I : *E)
+         if (!I.isTerminator() && &I != Index->getIncomingValueForBlock(E) &&
+-            &I != cast<BranchInst>(E->getTerminator())->getCondition() &&
++            &I != cast<CondBrInst>(E->getTerminator())->getCondition() &&
+             !Scalars[K].count(&I))
+           duplicate(O, I, Scalars[K]);
+     }
