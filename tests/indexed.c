@@ -8,6 +8,8 @@ typedef unsigned U;
 TABLE(zero16, H, B, B);
 TABLE(sign16, H, B, signed char);
 TABLE(zero8, B, B, B);
+TABLE(bias, B, B, B);
+TABLE(consumer, U, U, B);
 TABLE(full16, H, H, H);
 PROTO(byte, B, B);
 PROTO(half, H, B);
@@ -36,6 +38,11 @@ int main(void) {
     zero8(b, bytes, ix, n);
     for (U i = 0; i < n; ++i)
       if (h[i] != bytes[ix[i]] || b[i] != h[i]) return 3;
+    bias(b, bytes, ix, n);
+    consumer(out, words, ix, n);
+    for (U i = 0; i < n; ++i)
+      if (b[i] != (B)(bytes[ix[i]] + 17) || out[i] != words[ix[i]] + 3)
+        return 6;
     sign16(h, bytes, s, n);
     for (U i = 0; i < n; ++i) if (h[i] != bytes[s[i]]) return 4;
     full16(h, halves, ids, n);
@@ -88,6 +95,12 @@ TABLE(stepout, U, U, B) {
 void indirect(U *restrict d, const U **table, const B *x, U n) {
   const U *a = *table;
   for (U i = 0; i < n; ++i) d[i] = a[x[i]];
+}
+TABLE(bias, B, B, B) {
+  for (U i = 0; i < n; ++i) d[i] = a[x[i]] + 17;
+}
+TABLE(divide, U, U, B) {
+  for (U i = 0; i < n; ++i) d[i] = a[x[i]] / 7;
 }
 TABLE(consumer, U, U, B) {
   for (U i = 0; i < n; ++i) d[i] = a[x[i]] + 3;

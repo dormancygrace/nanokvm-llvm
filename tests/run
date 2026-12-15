@@ -249,11 +249,11 @@ for level in 2 3; do
   sed -n "/<zero8>:/,/^$/p" lut.dump >part.dump
   grep -Fwq th.vsb.v part.dump
   grep -Fq e16 part.dump
-  for name in zero16 zero8 byte half word; do
+  for name in zero16 zero8 byte half word bias consumer; do
     sed -n "/<$name>:/,/^$/p" lut.dump >part.dump
     grep -Fq 'th.vlx' part.dump
   done
-  for name in sign16 full16 high masked reverse stepin stepout indirect consumer; do
+  for name in sign16 full16 high masked reverse stepin stepout indirect divide; do
     sed -n "/<$name>:/,/^$/p" lut.dump >part.dump
     sed -n "/^define .*@$name(/,/^}/p" lut.ll >part.ll
     grep -Fq 'store ' part.ll

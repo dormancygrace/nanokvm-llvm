@@ -1,0 +1,178 @@
+diff --git a/llvm/lib/Target/RISCV/RISCVTargetTransformInfo.cpp b/llvm/lib/Target/RISCV/RISCVTargetTransformInfo.cpp
+index a345a59..f53f68f 100644
+--- a/llvm/lib/Target/RISCV/RISCVTargetTransformInfo.cpp
++++ b/llvm/lib/Target/RISCV/RISCVTargetTransformInfo.cpp
+@@ -1334,8 +1334,7 @@ InstructionCost RISCVTTIImpl::getInterleavedMemoryOpCost(
+   return MemCost + ShuffleCost;
+ }
+ 
+-// Only price a gather as VLX when the scalar loop has the direct
+-// lookup (optionally zero extended) -> store shape handled by lowerGather.
++// Match the lookup, optional extension and scalar arithmetic in lowerGather.
+ // Unknown contexts, including SLP address bundles, keep the generic cost.
+ static unsigned c906LookupGroup(const MemIntrinsicCostAttributes &MICA) {
+   auto *L = dyn_cast_or_null<LoadInst>(MICA.getInst());
+@@ -1357,12 +1356,9 @@ static unsigned c906LookupGroup(const MemIntrinsicCostAttributes &MICA) {
+   if (!Idx || !Idx->isSimple() || Idx->getPointerAddressSpace() ||
+       Idx->getParent() != L->getParent())
+     return 0;
+-  const Value *V = L;
+-  if (auto *Z = dyn_cast<ZExtInst>(*L->user_begin())) {
+-    if (!Z->hasOneUse())
+-      return 0;
+-    V = Z;
+-  }
++  auto *V = c906LookupResult(*L);
++  if (!V)
++    return 0;
+   auto *S = dyn_cast<StoreInst>(*V->user_begin());
+   unsigned SEW = V->getType()->getIntegerBitWidth();
+   unsigned Bits = Idx->getType()->getIntegerBitWidth();
+diff --git a/llvm/lib/Target/RISCV/RISCVTargetTransformInfo.h b/llvm/lib/Target/RISCV/RISCVTargetTransformInfo.h
+index 7ecffd8..1944362 100644
+--- a/llvm/lib/Target/RISCV/RISCVTargetTransformInfo.h
++++ b/llvm/lib/Target/RISCV/RISCVTargetTransformInfo.h
+@@ -36,6 +36,7 @@ unsigned autoC906Width(const Function &F);
+ bool c906UseShortTail(const Function &F);
+ bool useC906V071(const RISCVSubtarget &ST);
+ bool enableC906IndexedLoads(const Function &F);
++const Value *c906LookupResult(const Instruction &Lookup);
+ bool allowC906Index(const GetElementPtrInst &G);
+ bool forceC906Segments();
+ 
+diff --git a/llvm/lib/Target/RISCV/RISCVXTheadVector071.h b/llvm/lib/Target/RISCV/RISCVXTheadVector071.h
+index 43da9f2..98e7b51 100644
+--- a/llvm/lib/Target/RISCV/RISCVXTheadVector071.h
++++ b/llvm/lib/Target/RISCV/RISCVXTheadVector071.h
+@@ -114,6 +114,50 @@ bool isC906HalfArithmetic(const Instruction *I) {
+           I->getOpcode() == Instruction::FMul ||
+           I->getOpcode() == Instruction::FDiv) && loaded(0) && loaded(1);
+ }
++// Cost and select the same one-use chain. Only lane-wise operations
++// that commute with truncation may run at e16 for a byte result.
++static Intrinsic::ID lookupOp(const BinaryOperator &Op) {
++  using namespace Intrinsic;
++  switch (Op.getOpcode()) {
++  case Instruction::Add:
++    return xtheadvector_vadd_vx;
++  case Instruction::Sub:
++    return xtheadvector_vsub_vx;
++  case Instruction::Mul:
++    return xtheadvector_vmul_vx;
++  case Instruction::And:
++    return xtheadvector_vand_vx;
++  case Instruction::Or:
++    return xtheadvector_vor_vx;
++  case Instruction::Xor:
++    return xtheadvector_vxor_vx;
++  default:
++    return not_intrinsic;
++  }
++}
++
++const Value *c906LookupResult(const Instruction &Lookup) {
++  if (!Lookup.hasOneUse())
++    return nullptr;
++  const Instruction *V = &Lookup;
++  if (auto *Z = dyn_cast<ZExtInst>(*V->user_begin())) {
++    if (!Z->hasOneUse() || Z->getParent() != Lookup.getParent())
++      return nullptr;
++    V = Z;
++  }
++  if (auto *Op = dyn_cast<BinaryOperator>(*V->user_begin())) {
++    if (!lookupOp(*Op) || !Op->hasOneUse() || Op->getOperand(0) != V ||
++        Op->getParent() != Lookup.getParent())
++      return nullptr;
++    const Value *K = Op->getOperand(1);
++    if (K->getType()->isVectorTy())
++      K = getSplatValue(K);
++    if (!K || !isa<ConstantInt, Argument>(K))
++      return nullptr;
++    V = Op;
++  }
++  return V;
++}
+ // Only an unsigned byte index into a fixed base proves a footprint of
+ // at most 256 entries (1 KiB for words). Keep this proof local to the
+ // particular lookup, even when another lookup in the function qualifies.
+@@ -127,7 +171,7 @@ bool allowC906Index(const GetElementPtrInst &G) {
+   auto *Idx = Z ? dyn_cast<LoadInst>(Z->getOperand(0)) : nullptr;
+   if (!Idx || !Idx->getType()->getScalarType()->isIntegerTy(8))
+     return false;
+-  // The vector tree checks the full mask and the direct store itself.
++  // The vector tree checks the full mask and the result chain itself.
+   if (Idx->getType()->isVectorTy())
+     return true;
+   auto *Table = G.hasOneUse() ? dyn_cast<LoadInst>(*G.user_begin()) : nullptr;
+@@ -136,12 +180,9 @@ bool allowC906Index(const GetElementPtrInst &G) {
+       Table->getParent() != Idx->getParent() ||
+       !Table->getType()->isIntegerTy())
+     return false;
+-  const Value *V = Table;
+-  if (auto *Ext = dyn_cast<ZExtInst>(*Table->user_begin())) {
+-    if (!Ext->hasOneUse())
+-      return false;
+-    V = Ext;
+-  }
++  auto *V = c906LookupResult(*Table);
++  if (!V)
++    return false;
+   auto *Out = dyn_cast<StoreInst>(*V->user_begin());
+   return Out && Out->getValueOperand() == V &&
+          c906ForwardStream(*Idx, *Out);
+@@ -1244,10 +1285,7 @@ private:
+       auto *S = dyn_cast<StoreInst>(&Store);
+       if (!S || I->getFunction()->hasOptSize())
+         return 0;
+-      Value *Data = S->getValueOperand();
+-      if (auto *Z = dyn_cast<ZExtInst>(Data))
+-        Data = Z->getOperand(0);
+-      if (Data != I)
++      if (c906LookupResult(*I) != S->getValueOperand())
+         return 0;
+     }
+     unsigned E = I->getType()->getScalarSizeInBits();
+@@ -1936,16 +1974,19 @@ public:
+     return false;
+   }
+   bool lowerGather(StoreInst &S) {
+-    Value *V = S.getValueOperand();
++    Value *Root = S.getValueOperand();
++    auto *Op = dyn_cast<BinaryOperator>(Root);
++    Value *V = Op ? Op->getOperand(0) : Root;
+     if (auto *Z = dyn_cast<ZExtInst>(V))
+       V = Z->getOperand(0);
+     auto *G = dyn_cast<IntrinsicInst>(V);
+-    if (!G || G->getIntrinsicID() != Intrinsic::masked_gather)
++    if (!G || G->getIntrinsicID() != Intrinsic::masked_gather ||
++        (Op && c906LookupResult(*G) != Root))
+       return false;
+     // SG2002 sign-extends byte offsets. For an unsigned byte index use
+     // e16 for both loads and store only the low byte of each result.
+     auto *VT = dyn_cast<FixedVectorType>(V->getType());
+-    if (V == S.getValueOperand() && VT && VT->getElementType()->isIntegerTy(8) &&
++    if (VT && Root->getType() == VT && VT->getElementType()->isIntegerTy(8) &&
+         S.isSimple() && !S.getPointerAddressSpace()) {
+       auto *Ptr = dyn_cast<GetElementPtrInst>(G->getArgOperand(0));
+       if (!Ptr || Ptr->getNumIndices() != 1)
+@@ -1959,11 +2000,19 @@ public:
+       unsigned R = indexed(G), Out = input(S.getPointerOperand());
+       if (!R || !Out)
+         return false;
++      if (Op) {
++        auto *Scalar = getSplatValue(Op->getOperand(1));
++        unsigned K = input(Scalar), Result = alloc();
++        if (!K || !Result)
++          return false;
++        record(lookupOp(*Op), Result, R, K);
++        R = Result;
++      }
+       scalarOp(39, memWidth(8), 1, R, Out);
+       IRBuilder<> B(&S);
+       finish(B);
+       S.eraseFromParent();
+-      RecursivelyDeleteTriviallyDeadInstructions(G);
++      RecursivelyDeleteTriviallyDeadInstructions(Root);
+       return true;
+     }
+     return lower(S);

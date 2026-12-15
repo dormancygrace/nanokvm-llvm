@@ -105,9 +105,10 @@ Use `-mllvm -riscv-c906-index-loads=false` to disable the optimization or
 `true` for the wider experimental policy on known resident tables. A full
 gather from a scalar base and a loaded vector of offsets can use
 `th.vlxbu.v`, `th.vlxhu.v` or `th.vlxwu.v`. The SG2002 sign-extends
-byte offsets. The gather must feed a single store directly or through
-one zero extension. Arithmetic consumers, reductions and dynamic masks
-keep generic pricing and lowering. The unsigned suffix describes the loaded element. An
+byte offsets. A lookup may feed a single store through a zero extension and one
+add, subtract, multiply, AND, OR or XOR with a constant or scalar argument
+on the right. Byte outputs keep the low eight bits after e16 arithmetic.
+Reductions, division and dynamic masks keep generic pricing and lowering. The unsigned suffix describes the loaded element. An
 unconstrained unsigned 32-bit index needs more than 32 signed bits.
 Partial masks and unsupported address expressions go through the LLVM
 scalarizer. The pinned emulator differs on negative sub-XLEN indices.
