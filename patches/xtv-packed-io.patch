@@ -1,0 +1,76 @@
+diff --git a/llvm/lib/Target/RISCV/RISCVXTheadVector071.h b/llvm/lib/Target/RISCV/RISCVXTheadVector071.h
+index e873903..cbc4f76 100644
+--- a/llvm/lib/Target/RISCV/RISCVXTheadVector071.h
++++ b/llvm/lib/Target/RISCV/RISCVXTheadVector071.h
+@@ -977,9 +977,11 @@ class C906Tree {
+   // Move loads only within the same block. Do not cross stores, fences,
+   // potentially throwing calls, volatile operations or lifetime boundaries.
+ public:
+-  bool canSink(LoadInst *LI, IntrinsicInst *Gather = nullptr) const {
++  bool canSink(LoadInst *LI, IntrinsicInst *Gather = nullptr,
++               bool ByteTransfer = false) const {
+     if (!LI->isSimple() || LI->getPointerAddressSpace() ||
+-        !c906AlignedLoad(*LI) || LI->getParent() != Store.getParent() ||
++        (!ByteTransfer && !c906AlignedLoad(*LI)) ||
++        LI->getParent() != Store.getParent() ||
+         !LI->comesBefore(&Store))
+       return false;
+     unsigned Scan = 0;
+@@ -1027,9 +1029,19 @@ private:
+   unsigned memWidth(unsigned E) const {
+     return E == SEW ? 7 : E == 8 ? 0 : E == 16 ? 5 : 6;
+   }
++  // A complete group has the same byte footprint at every SEW. Transfer
++  // exactly those bytes at e8, then consume the little-endian lanes with
++  // the original mode. No overread, rounded address or element alignment.
++  bool fullBytes(Type *T) const {
++    auto *V = dyn_cast<FixedVectorType>(T);
++    return V && V->getElementType()->isIntegerTy(Width) &&
++           V->getNumElements() * Width == 128 * Group;
++  }
+   unsigned load(LoadInst *LI, bool Signed = false,
+                 IntrinsicInst *Gather = nullptr) {
+-    if (!LI || !canSink(LI, Gather))
++    bool Bytes = LI && !Gather && !c906AlignedLoad(*LI) &&
++                 fullBytes(LI->getType());
++    if (!LI || !canSink(LI, Gather, Bytes))
+       return 0;
+     unsigned E = LI->getType()->getScalarSizeInBits();
+     if (!is_contained({8u, 16u, 32u, 64u}, E) || E > SEW)
+@@ -1037,7 +1049,10 @@ private:
+     unsigned X = input(LI->getPointerOperand()), D = alloc();
+     if (!X || !D)
+       return 0;
+-    scalarOp(7, memWidth(E), Signed ? 9 : 1, D, X);
++    if (Bytes)
++      Ops.push_back({Intrinsic::xtheadvector_vle_v, D, X, 0, 0, Group, 8});
++    else
++      scalarOp(7, memWidth(E), Signed ? 9 : 1, D, X);
+     return D;
+   }
+   static Intrinsic::ID maskedOp(unsigned Op) {
+@@ -2236,8 +2251,10 @@ public:
+         Root = Tr->getOperand(0);
+     }
+     if (!S.isSimple() || S.getPointerAddressSpace() ||
+-        !is_contained({8u, 16u, 32u, 64u}, E) || S.getAlign().value() * 8 < E ||
+-        !setup(Root->getType()))
++        !is_contained({8u, 16u, 32u, 64u}, E) || !setup(Root->getType()))
++      return false;
++    bool Bytes = S.getAlign().value() * 8 < E;
++    if (Bytes && !fullBytes(Old->getType()))
+       return false;
+     unsigned R;
+     if (Fixed) {
+@@ -2255,7 +2272,10 @@ public:
+     unsigned Out = input(S.getPointerOperand());
+     if (!R || !Out)
+       return false;
+-    scalarOp(39, memWidth(E), 1, R, Out);
++    if (Bytes)
++      Ops.push_back({Intrinsic::xtheadvector_vse_v, 0, R, Out, 0, Group, 8});
++    else
++      scalarOp(39, memWidth(E), 1, R, Out);
+     IRBuilder<> B(&Store);
+     finish(B);
+     S.eraseFromParent();
