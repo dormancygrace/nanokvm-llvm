@@ -10,7 +10,8 @@ TABLE(sign16, H, B, signed char);
 TABLE(zero8, B, B, B);
 TABLE(bias, B, B, B);
 TABLE(times7, B, B, B);
-B global_table[256];
+B global_table[256], global_ix[131];
+void global_index(B *, const B *, U);
 void sub8(B *, const B *, const B *, U, B);
 TABLE(and8, B, B, B);
 TABLE(or8, B, B, B);
@@ -38,10 +39,16 @@ int main(void) {
   for (U j = 0; j < n; ++j) if (out[j] != a[ix[j]]) return 1
   for (U i = 0; i < 131; ++i) {
     if (i < 4) u[i] = ix[i] = (B[]){0, 127, 128, 255}[i];
+    global_ix[i] = ix[i];
     ids[i] = ix[i];
     s[i] = ix[i] & 127;
   }
   for (U n = 0; n <= 131; ++n) {
+    b[n] = 42;
+    global_index(b, bytes, n);
+    if (b[n] != 42) return 8;
+    for (U i = 0; i < n; ++i)
+      if (b[i] != bytes[ix[i]]) return 9;
     zero16(h, bytes, ix, n);
     b[n] = 42;
     zero8(b, bytes, ix, n);
@@ -99,6 +106,10 @@ int main(void) {
 READ(zero16, H, B, B)
 READ(sign16, H, B, signed char)
 READ(zero8, B, B, B)
+extern B global_ix[131];
+void global_index(B *restrict d, const B *a, U n) {
+  for (U i = 0; i < n; ++i) d[i] = a[global_ix[i]];
+}
 READ(full16, H, H, H)
 #define LOOKUP(name, T, I) PROTO(name, T, I) {                                 \
     for (U i = 0; i < n; ++i) d[i] = a[indices[i]];                            \
