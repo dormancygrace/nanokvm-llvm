@@ -438,3 +438,11 @@ For a zero-seeded reduction with a separate empty-input check, the
 short-input edge handles one SAD element or up to two dot product
 elements directly. This trades code size for fewer instructions on
 tiny inputs. It adds no test along the full-group path.
+
+Auto LMUL also selects m4 when byte SAD and the sum of squares of
+either input share a loop. Both sums must start at zero and use the
+same width. The recognizer checks the complete loop body and rejects
+a third stream, additional accumulators and unrelated calculations.
+Each partial sum stays in vector registers until the loop exit.
+Auto LMUL can also keep a standalone zero-seeded byte sum of squares
+in a vector accumulator at the width chosen by the loop vectorizer.
