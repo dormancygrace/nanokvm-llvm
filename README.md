@@ -75,10 +75,12 @@ Auto LMUL estimates local integer pressure in units of the narrowest load or sto
 single-block recurrences and live-outs, accounts for widening,
 counts physical vector groups and reserves space for masks and temporary
 values. For simple widening arithmetic the pressure heuristic stops at m2
-so LLVM can still maximize bandwidth. A select or call can lead to per-lane
-code, so these blocks keep the lower limit of m1. The smaller epilogue
-group is considered in single-loop functions for simple byte and halfword
-binary streams. This favors long runs at a code size and short-run cost.
+so LLVM can still maximize bandwidth. Selects and calls that may expand
+per lane, including integer absolute value, keep the lower limit of m1.
+Annotations, integer min/max and saturating add/subtract retain the
+widening policy. The smaller epilogue group is considered in single-loop
+functions for simple byte and halfword binary streams. This favors long
+runs at a code size and short-run cost.
 An explicit LMUL cap still applies. Supply the option to the linker as
 well for ThinLTO.
 
