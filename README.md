@@ -444,9 +444,13 @@ either input share a loop. Both sums must start at zero and use the
 same width. The recognizer checks the complete loop body and rejects
 a third stream, additional accumulators and unrelated calculations.
 Each partial sum stays in vector registers until the loop exit.
+Auto LMUL can also keep a standalone zero-seeded byte sum of squares
+in a vector accumulator at the width chosen by the loop vectorizer.
 
 For auto LMUL, the same bounded-tail proof can select m4 when a
 smaller group cannot cover every incoming length. The maximum
 remainder is 63, 31 or 15 lanes for saturating e8, e16 or e32
 arithmetic, and 31 byte lookups with e16 offsets. A simple byte
-lookup can skip the extra vector epilogue and use this path directly.
+lookup can skip the extra vector epilogue for at most 32 iterations
+per vector step with direct, distinct index and noalias output arguments.
+The table itself may be global.
