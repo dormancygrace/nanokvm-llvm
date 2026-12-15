@@ -6,7 +6,7 @@ typedef unsigned U1 __attribute__((aligned(1), may_alias));
 typedef unsigned long L1 __attribute__((aligned(1), may_alias));
 
 #ifdef ORACLE
-#define ADD(name, T, D, C)                                                     \
+#define MAP(name, T, D, C, OP)                                                 \
   void name(D *, const T *, const T *, U);                                     \
   static int check_##name(void) {                                              \
     B a[536], b[536], d[536];                                                  \
@@ -24,31 +24,45 @@ typedef unsigned long L1 __attribute__((aligned(1), may_alias));
         if (((B *)z)[-1] != 57 || z[n] != 42)                                  \
           return 1;                                                            \
         for (U i = 0; i < n; ++i)                                              \
-          if (z[i] != (D)(C)(x[i] + y[i]))                                     \
+          if (z[i] != (D)(C)((x[i] + 0u) OP y[i]))                             \
             return 1;                                                          \
       }                                                                        \
     }                                                                          \
     return 0;                                                                  \
   }
 #else
-#define ADD(name, T, D, C)                                                     \
+#define MAP(name, T, D, C, OP)                                                 \
   void name(D *restrict d, const T *a, const T *b, U n) {                      \
     for (U i = 0; i < n; ++i)                                                  \
-      d[i] = (C)(a[i] + b[i]);                                                 \
+      d[i] = (C)((a[i] + 0u) OP b[i]);                                         \
   }
 #endif
-ADD(add16, H1, H1, H1)
-ADD(add32, U1, U1, U1)
-ADD(add64, L1, L1, L1)
-ADD(wide_u, H1, U1, unsigned short)
-ADD(wide_s, H1, U1, short)
+MAP(add16, H1, H1, H1, +)
+MAP(add32, U1, U1, U1, +)
+MAP(add64, L1, L1, L1, +)
+MAP(wide_u, H1, U1, unsigned short, +)
+MAP(wide_s, H1, U1, short, +)
+MAP(wide_sub, H1, U1, short, -)
+MAP(wide_mul, H1, U1, short, *)
+MAP(wide_and, H1, U1, short, &)
+MAP(wide_or, H1, U1, short, |)
+MAP(wide_xor, H1, U1, short, ^)
 #ifdef ORACLE
 int main(void) {
   return check_add16() || check_add32() || check_add64() || check_wide_u() ||
-         check_wide_s();
+         check_wide_s() || check_wide_sub() || check_wide_mul() ||
+         check_wide_and() || check_wide_or() || check_wide_xor();
 }
 #endif
 #ifndef ORACLE
+// Two independent loops must each get a complete narrow group.
+void wide_pair(U1 *restrict d, U1 *restrict e, const H1 *a, const H1 *b, U n) {
+  for (U i = 0; i < n; ++i)
+    d[i] = (unsigned short)(a[i] + b[i]);
+  for (U i = 0; i < n; ++i)
+    e[i] = (short)(a[i] - b[i]);
+}
+
 typedef unsigned v4 __attribute__((vector_size(16), aligned(1)));
 void unaligned(v4 *d, const v4 *a, const v4 *b) { *d = *a + *b; }
 #endif

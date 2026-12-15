@@ -173,11 +173,15 @@ for level in 2 3; do
       grep -Fq 'e8, m' part.dump
       grep -Fq "e${fn#add}, m" part.dump
     done
-    for op in wide_u:vwaddu wide_s:vwadd; do
+    for op in wide_u:vwaddu wide_s:vwadd wide_sub:vwadd wide_mul:vwadd \
+              wide_and:vwadd wide_or:vwadd wide_xor:vwadd; do
       sed -n "/<${op%:*}>:/,/^$/p" packed.dump >part.dump
       grep -Fwq "th.${op#*:}.vv" part.dump
       grep -Fq 'e8, m' part.dump
     done
+    sed -n "/<wide_pair>:/,/^$/p" packed.dump >part.dump
+    grep -Fwq th.vwaddu.vv part.dump
+    grep -Fwq th.vwadd.vv part.dump
     "$ld" -static ../start.o packed-ref.o packed.o -o packed-test
     "$emu" -cpu c906fdv ./packed-test
   done
