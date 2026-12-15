@@ -1,8 +1,8 @@
 diff --git a/llvm/lib/Target/RISCV/RISCVXTVFold.h b/llvm/lib/Target/RISCV/RISCVXTVFold.h
-index f4abcb2..2039310 100644
+index e257afc..5b57172 100644
 --- a/llvm/lib/Target/RISCV/RISCVXTVFold.h
 +++ b/llvm/lib/Target/RISCV/RISCVXTVFold.h
-@@ -190,6 +190,78 @@ static bool foldByteTail(Loop &L) {
+@@ -213,6 +213,87 @@ static bool foldByteTail(Loop &L) {
          return false;
      }
    }
@@ -22,8 +22,17 @@ index f4abcb2..2039310 100644
 +      if (!PatternMatch::match(Seed->getIncomingValueForBlock(Gate),
 +                               PatternMatch::m_Zero()))
 +        continue;
-+      auto *Entry = cast<CondBrInst>(Gate->getTerminator());
-+      auto *N = cast<ICmpInst>(Entry->getCondition())->getOperand(0);
++      auto *Entry = dyn_cast<CondBrInst>(Gate->getTerminator());
++      if (!Entry || Entry->getSuccessor(0) != Pre ||
++          Entry->getSuccessor(1) == Pre)
++        continue;
++      auto *Limit = dyn_cast<ICmpInst>(Entry->getCondition());
++      if (!Limit || Limit->getPredicate() != ICmpInst::ICMP_ULT)
++        continue;
++      auto *N = Limit->getOperand(0);
++      if (N != End &&
++          (!isa<ZExtInst>(End) || cast<ZExtInst>(End)->getOperand(0) != N))
++        continue;
 +      // Bypass only a PHI-only preheader reached after a zero check.
 +      auto *Pred = Gate->getSinglePredecessor();
 +      auto *Guard =

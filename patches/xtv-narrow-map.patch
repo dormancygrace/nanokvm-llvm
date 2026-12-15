@@ -1,19 +1,25 @@
 diff --git a/llvm/lib/Target/RISCV/RISCVXTheadVector071.h b/llvm/lib/Target/RISCV/RISCVXTheadVector071.h
-index 51db7d5..5815999 100644
+index 51db7d5..2097ff1 100644
 --- a/llvm/lib/Target/RISCV/RISCVXTheadVector071.h
 +++ b/llvm/lib/Target/RISCV/RISCVXTheadVector071.h
-@@ -54,6 +54,33 @@ bool useC906Half(const Function &F) {
+@@ -54,6 +54,39 @@ bool useC906Half(const Function &F) {
    return C906VectorHalf && !F.hasFnAttribute(Attribute::StrictFP);
  }
  
 +static bool c906ForwardStream(const LoadInst &L, const StoreInst &S);
++
++static bool c906AlignedLoad(const LoadInst &Load) {
++  return Load.getAlign().value() * 8 >= Load.getType()->getScalarSizeInBits();
++}
 +
 +// Low bits of these operations depend only on low bits of both inputs.
 +// Use exactly the same operation set for profitability and lowering.
 +static Intrinsic::ID wrappedOpcode(const BinaryOperator &Op) {
 +  using namespace Intrinsic;
 +  if (!is_contained({8u, 16u}, Op.getType()->getScalarSizeInBits()) ||
-+      !isa<LoadInst>(Op.getOperand(0)) || !isa<LoadInst>(Op.getOperand(1)))
++      !isa<LoadInst>(Op.getOperand(0)) || !isa<LoadInst>(Op.getOperand(1)) ||
++      !c906AlignedLoad(*cast<LoadInst>(Op.getOperand(0))) ||
++      !c906AlignedLoad(*cast<LoadInst>(Op.getOperand(1))))
 +    return not_intrinsic;
 +  switch (Op.getOpcode()) {
 +  case Instruction::Add:
@@ -36,7 +42,7 @@ index 51db7d5..5815999 100644
  // The fixed vector tree lowers a store as a unit. A lane-only producer
  // also loses the contiguous vector memory operations. Limit this query to
  // a direct result or one arithmetic consumer, without following PHIs,
-@@ -70,9 +97,12 @@ bool c906ScalarProducer(const Instruction *I) {
+@@ -70,9 +103,14 @@ bool c906ScalarProducer(const Instruction *I) {
        S->getPointerAddressSpace())
      return false;
    if (isa<ZExtInst, SExtInst>(I)) {
@@ -44,6 +50,8 @@ index 51db7d5..5815999 100644
 -    // narrow operation cannot be folded into that memory access.
      auto *Op = dyn_cast<BinaryOperator>(I->getOperand(0));
 +    if (Op && wrappedOpcode(*Op) &&
++        S->getAlign().value() * 8 >=
++            S->getValueOperand()->getType()->getScalarSizeInBits() &&
 +        is_contained({16u, 32u}, I->getType()->getIntegerBitWidth()) &&
 +        c906ForwardStream(*cast<LoadInst>(Op->getOperand(0)), *S) &&
 +        c906ForwardStream(*cast<LoadInst>(Op->getOperand(1)), *S))
@@ -51,7 +59,18 @@ index 51db7d5..5815999 100644
      return Op && Op->getType()->getIntegerBitWidth() >= 8 &&
             Op->getParent() == S->getParent();
    }
-@@ -1403,6 +1433,36 @@ private:
+@@ -899,8 +937,8 @@ class C906Tree {
+ public:
+   bool canSink(LoadInst *LI, IntrinsicInst *Gather = nullptr) const {
+     if (!LI->isSimple() || LI->getPointerAddressSpace() ||
+-        LI->getAlign().value() * 8 < LI->getType()->getScalarSizeInBits() ||
+-        LI->getParent() != Store.getParent() || !LI->comesBefore(&Store))
++        !c906AlignedLoad(*LI) || LI->getParent() != Store.getParent() ||
++        !LI->comesBefore(&Store))
+       return false;
+     unsigned Scan = 0;
+     for (auto *I = LI->getNextNode(); I != &Store; I = I->getNextNode()) {
+@@ -1403,6 +1441,36 @@ private:
    // Byte differences fit in signed i32. Work at the accumulator width:
    // two zero-extending loads and an unsigned max/min pair avoid both
    // lane extraction and a narrowing accumulator that wraps at 257 bytes.
@@ -88,7 +107,7 @@ index 51db7d5..5815999 100644
    unsigned byteDifference(Value *V) {
      if (SEW != 32 || !valid(V->getType()))
        return 0;
-@@ -1475,6 +1535,8 @@ private:
+@@ -1475,6 +1543,8 @@ private:
        return emit(I->getOperand(0));
      case Instruction::SExt:
      case Instruction::ZExt:
