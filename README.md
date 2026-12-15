@@ -306,8 +306,10 @@ later LMUL options. With several loops, only eligible loops get width
 and interleave hints.
 
 The backend preserves `vxrm` and sticky `vxsat`. In simple single-block
-loops with one such instruction, a dedicated entry and exit, and free
-scratch registers, save and restore surround the loop. This also applies
+loops with matching rounding requirements, a dedicated entry and exit,
+and free scratch registers, save and restore surround the loop. A group
+of two or more operations can also move an unchanged full VL to the
+preheader. Calls and unknown CSR effects prevent sharing. This also applies
 to saturating additions and subtractions. Small inputs can still be
 slower when setup or a scalar tail dominates.
 

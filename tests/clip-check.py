@@ -36,11 +36,14 @@ for key, value in [('vectorize.width', 16), ('interleave.count', 1)]:
     for loop in loops:
         assert re.search(rf'^{loop} = distinct .*{tag}\b', dump, re.M)
 
-# Exercise hoistSat independently of the vectorizer. A call or a second
-# saturating instruction must keep each CSR pair next to its operation.
+# A call prevents hoisting. Two operations with identical rounding can
+# share state outside the loop, unless a barrier separates them.
 v, w = '<vscale x 8 x i8>', '<vscale x 16 x i8>'
 op = f'call {v} @llvm.xtheadvector.vnclip.vi.nxv8i8.nxv16i8({w} %x, i64 3, i64 0)'
-for extra, count in [('call void @barrier()', 1), ('%other = ' + op, 2)]:
+for extra, count, share in [('call void @barrier()', 1, False),
+                            ('%other = ' + op, 2, True),
+                            ('%other = ' + op.replace('i64 3', 'i64 0'), 2, False),
+                            ('call void @barrier()\n  %other = ' + op, 2, False)]:
     ir = f"""declare void @barrier()
 define void @loop(ptr %a, i64 %n) {{
 entry:
@@ -59,9 +62,48 @@ exit:
     asm = sp.check_output([llc, '-mtriple=riscv64', '-mattr=+xtheadvector,+m,+a,+f,+d,+c',
                            '-mtune=thead-c906', '-verify-machineinstrs', '-o', '-'],
                           input=ir, text=True)
-    assert asm.count('th.vxsat') == asm.count('th.vxrm') == 2 * count, asm
+    assert asm.count('th.vxsat') == (2 if share else 2 * count), asm
+    mixed = 'i64 0, i64 0' in extra
+    assert asm.count('th.vxrm') == (2 if share or mixed else 2 * count), asm
     assert asm.count('th.vnclip.vi') == count, asm
+    if share:
+        assert asm.index('csrrwi') < asm.index('.LBB', asm.index('csrrwi')) < asm.index('th.vnclip.vi')
+        assert asm.rindex('th.vnclip.vi') < asm.index('csrw\tth.vxrm')
+        continue
+    if mixed:
+        continue
     assert len(re.findall(r'csrrwi[^\n]+\s+th\.vnclip\.vi[^\n]+\s+csrw\s+th.vxrm,', asm)) == count, asm
+
+
+# A stable e8 loop shares just the sticky state. Reuse controls whether
+# its only vsetvli is in the preheader or inside the backedge.
+for flags in [(), ('-mllvm', '-riscv-c906-reuse-vl=false')]:
+    body = compile_c(*flags).stdout.split('\npair:')[1].split('.Lfunc_end')[0]
+    assert body.count('th.vxsat') == 2 and 'th.vxrm' not in body, body
+    assert body.count('th.vsetvli') == 1, body
+    loop = re.search(r'^(\.LBB\w+):[^\n]*\n((?:(?!\.LBB).)*?th\.vsadd\.vv.*?'
+                     r'th\.vssub\.vv.*?\bbne\s+[^\n]+, \1\n)', body, re.M | re.S)
+    assert loop and ('th.vsetvli' in loop[2]) == bool(flags), body
+    assert body.index('th.vxsat') < loop.start() < loop.end() < body.rindex('th.vxsat')
+
+# Pin a killed input to each CSR scratch. Both saves happen before the op.
+for reg in ['x5', 'x6']:
+    for name, ty, mode in [('vsmul.vx', v, 0),
+                                 ('vnclip.vx', w, 5)]:
+        suffix = '.nxv8i8' + ('.nxv16i8' if ty == w else '')
+        load = 'nxv8i8' if ty == v else 'nxv16i8'
+        ir = f"""define void @pin(ptr %p, ptr %d) {{
+  %v = call {ty} @llvm.xtheadvector.vle.v.{load}(ptr %p, i64 {mode})
+  %k = call i64 asm sideeffect "li $0, 3", "={{{reg}}}"()
+  %r = call {v} @llvm.xtheadvector.{name}{suffix}({ty} %v, i64 %k, i64 0)
+  call void @llvm.xtheadvector.vse.v.nxv8i8({v} %r, ptr %d, i64 0)
+  ret void
+}}"""
+        asm = sp.check_output([llc, '-mtriple=riscv64', '-mattr=+xtheadvector,+m,+a,+f,+d,+c',
+                               '-mtune=thead-c906', '-verify-machineinstrs', '-o', '-'],
+                              input=ir, text=True)
+        scalar = re.search(r'th\.' + re.escape(name) + r'\s+v\d+, v\d+, (\w+)', asm)
+        assert scalar and scalar[1] not in ('t0', 't1'), asm
 
 # A wrapping 2E bias cannot be replaced by a rounded clip.
 wrap = [*cc, '-O3', '-S', '-fwrapv', '-mllvm', '-force-vector-width=8',

@@ -66,12 +66,15 @@ CHECK(high, S, short, SAT((x + 128) >> 8))
 CHECK(plain, S, short, SAT(x))
 CHECK(add, S, S, SAT(x + y))
 CHECK(sub, S, S, SAT(x - y))
+static inline S saturate(int value) { return SAT(value); }
+CHECK(pair, S, S, saturate(saturate(x + y) - y))
 CHECK(bias, S, short, SAT((x + 3) >> 3))
 CHECK(wrap, U, W, USAT((W)(x + 4) >> 3))
 CHECK(bound, S, S, ((x * y + 64) >> 7) > 126 ? 126 : ((x * y + 64) >> 7))
 #ifdef ORACLE
 int main(void) {
-  return check_svx() || check_uvx() || check_svv() || check_uvv() ||
+  asm volatile(".word 0x00007057" ::: "memory");
+  return check_pair() || check_svx() || check_uvx() || check_svv() || check_uvv() ||
          check_offbyone() || check_qmul() || check_qscale() || check_clip() ||
          check_clipu() || check_high() || check_plain() || check_add() ||
          check_sub() || check_bias() || check_wrap() || check_bound();
