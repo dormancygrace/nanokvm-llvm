@@ -1,6 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 typedef unsigned char B;
 typedef unsigned U;
+typedef unsigned long L;
+L sad64(const B *, const B *, U);
+L selected64(const B *, const B *, U);
+L seeded64(const B *, const B *, U, L);
 U dot8(const B *, const B *, U);
 U sad(const B *, const B *, U);
 U selected(const B *, const B *, U);
@@ -35,11 +39,22 @@ int main(void) {
     for (U i = 0; i < n; ++i)
       if (d[i] != (U)(short)((U)x[i] * y[i]))
         return 3;
+    L high = 0x12345678fffffff0UL;
+    if (sad64(a, b, n) != sum || selected64(a, b, n) != sum ||
+        seeded64(a, b, n, high) != high + sum)
+      return 4;
     if (dot8(a, b, n) != dot ||
         sad(a, b, n) != sum || selected(a, b, n) != sum ||
         seeded(a, b, n, seed) != seed + sum ||
         swapped(a, b, n) != 0u - sum)
       return 1;
   }
+  // The reduced sum crosses 2^32 even though each lane still fits in i32.
+  enum { N = 0x01010110 };
+  static B zeros[N], ones[N];
+  for (U i = 0; i < N; ++i)
+    ones[i] = 255;
+  if (sad64(ones, zeros, N) != 255UL * N)
+    return 5;
   return 0;
 }

@@ -136,3 +136,33 @@ typedef U UnalignedU __attribute__((aligned(1)));
 PACKED(packed_a, U, UnalignedH, H)
 PACKED(packed_b, U, H, UnalignedH)
 PACKED(packed_out, UnalignedU, H, H)
+
+typedef unsigned long L;
+L sad64(const B *a, const B *b, U n) {
+  L s = 0;
+  for (U i = 0; i < n; ++i)
+    s += __builtin_abs((int)a[i] - b[i]);
+  return s;
+}
+
+L selected64(const B *a, const B *b, U n) {
+  L s = 0;
+  for (U i = 0; i < n; ++i)
+    s += a[i] > b[i] ? a[i] - b[i] : b[i] - a[i];
+  return s;
+}
+
+L seeded64(const B *a, const B *b, U n, L seed) {
+  for (U i = 0; i < n; ++i)
+    seed += __builtin_abs((int)a[i] - b[i]);
+  return seed;
+}
+
+L sad_energy64(const B *a, const B *b, U n) {
+  L sad = 0, energy = 0;
+  for (U i = 0; i < n; ++i) {
+    sad += __builtin_abs((int)a[i] - b[i]);
+    energy += a[i] * a[i];
+  }
+  return sad ^ energy;
+}

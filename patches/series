@@ -41,3 +41,4 @@ xtv-lookup-tail.patch
 xtv-fold-tail.patch
 xtv-narrow-map.patch
 xtv-tiny-fold.patch
+xtv-sad64.patch
