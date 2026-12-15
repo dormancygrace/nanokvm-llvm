@@ -229,6 +229,10 @@ control masked arithmetic.
 
 ## Validation
 
+The build runs a host-side TTI check linked against the patched target.
+It queries the m1 packed load and store costs and the VF 4 and 8 extension
+costs on scalar IR. The test executable stays outside the release archive.
+
 The code generation check verifies scalar fallback, vector instruction counts,
 reductions and ThinLTO. For execution tests install RISC-V GNU cross GCC and
 binutils, Meson, GLib development files, pkg-config and a native C compiler.

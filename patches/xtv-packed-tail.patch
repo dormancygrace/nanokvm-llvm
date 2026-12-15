@@ -108,10 +108,10 @@ index 8c95080..92ee025 100644
          if (Binary && stripTail(*L, *S, *Binary))
            return PreservedAnalyses::none();
 diff --git a/llvm/lib/Target/RISCV/RISCVXTheadVector071.h b/llvm/lib/Target/RISCV/RISCVXTheadVector071.h
-index 6426e3f..a34ddc0 100644
+index e266d51..818fe67 100644
 --- a/llvm/lib/Target/RISCV/RISCVXTheadVector071.h
 +++ b/llvm/lib/Target/RISCV/RISCVXTheadVector071.h
-@@ -469,7 +469,7 @@ unsigned autoC906Width(const Function &F) {
+@@ -476,7 +476,7 @@ unsigned autoC906Width(const Function &F) {
  // Only discard the m1 epilogue for streams that can be rebased by
  // stripTail. A constant offset or a loaded pointer is not a direct base.
  static bool c906BoundedStreams(const StoreInst &S, const LoadInst *A,
@@ -120,7 +120,7 @@ index 6426e3f..a34ddc0 100644
    const Function &F = *S.getFunction();
    if (!A || !B || F.hasFnAttribute(Attribute::NoImplicitFloat) ||
        F.hasFnAttribute(Attribute::StrictFP) || !c906ForwardStream(*A, S) ||
-@@ -482,10 +482,10 @@ static bool c906BoundedStreams(const StoreInst &S, const LoadInst *A,
+@@ -489,10 +489,10 @@ static bool c906BoundedStreams(const StoreInst &S, const LoadInst *A,
    unsigned Bits = S.getValueOperand()->getType()->getScalarSizeInBits();
    auto input = [&](const LoadInst *I) {
      const auto *Src = base(I->getPointerOperand());
@@ -134,7 +134,7 @@ index 6426e3f..a34ddc0 100644
  }
  
  // The scalar index stream must be recoverable from the same arguments
-@@ -546,7 +546,8 @@ bool c906UseShortTail(const Function &F, unsigned Iters) {
+@@ -553,7 +553,8 @@ bool c906UseShortTail(const Function &F, unsigned Iters) {
                              Instruction::Or, Instruction::Xor}, Op->getOpcode())) {
              auto *A = dyn_cast<LoadInst>(Op->getOperand(0));
              auto *B = dyn_cast<LoadInst>(Op->getOperand(1));

@@ -30,4 +30,7 @@ common=group([S/'llvm/lib/IR/Intrinsics.cpp',S/'llvm/lib/TargetParser/RISCVISAIn
 for tool,files,extra in [('llvm-mca',sorted((T/'llvm-mca').rglob('*.cpp')),''),('llvm-exegesis',[T/'llvm-exegesis/llvm-exegesis.cpp',*sorted((T/'llvm-exegesis/lib/RISCV').glob('*.cpp'))],''),('llvm-mc',list((T/'llvm-mc').glob('*.cpp')),''),('llc',list((T/'llc').glob('*.cpp')),''),('llvm-objdump',[O/'llvm_objdump-main.cpp',*(T/'llvm-objdump').glob('*.cpp')],''),('clang',[O/'clang-main.cpp',*(S/'clang/tools/driver').glob('*.cpp')],'libclang*.a'),('ld.lld',[O/'lld-main.cpp',S/'lld/tools/lld/lld.cpp'],'liblld*.a')]:
  objs=group(files)
  out.append(f'build tool/bin/{tool}: link {objs} {common}\n  extra = '+(str(X/'lib'/extra) if extra else ''))
+# The cost check needs the patched target objects, not the SDK's stock TTI.
+probe=group([Path(__file__).resolve().parents[1]/'tests/packed-cost.cpp'])
+out.append(f'build packed-cost: link {probe} {common}\n')
 Path('build.ninja').write_text('\n'.join(out)+'\n')
