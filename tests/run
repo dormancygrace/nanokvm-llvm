@@ -162,6 +162,11 @@ for level in 2 3; do
     if [[ $mode == auto ]]; then flags=(-mllvm -riscv-c906-auto-lmul); fi
     "$cc" "${isa[@]}" "${xt[@]}" -O"$level" "${flags[@]}" -c "$d/packed.c" -o packed.o
     "$tool/bin/llvm-objdump" -d packed.o >packed.dump
+    sed -n "/<unaligned>:/,/^$/p" packed.dump >explicit.dump
+    test "$(grep -Fc th.vle.v explicit.dump)" -eq 2
+    grep -Fq th.vse.v explicit.dump
+    grep -Fq th.vadd.vv explicit.dump
+    test "$(grep -Fc 'e8, m1' explicit.dump)" -eq 2
     for fn in add16 add32 add64; do
       sed -n "/<$fn>:/,/^$/p" packed.dump >part.dump
       grep -Fq th.vadd.vv part.dump

@@ -43,3 +43,7 @@ ADD(add64, L1, L1, L1)
 #ifdef ORACLE
 int main(void) { return check_add16() || check_add32() || check_add64(); }
 #endif
+#ifndef ORACLE
+typedef unsigned v4 __attribute__((vector_size(16), aligned(1)));
+void unaligned(v4 *d, const v4 *a, const v4 *b) { *d = *a + *b; }
+#endif
