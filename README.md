@@ -408,6 +408,13 @@ current pipeline. Clang skips the hints with `-fno-vectorize` or
 Later SLP packing remains possible. This policy leaves explicit
 widths, reductions and native load extensions alone.
 
+Short integer transforms can expand into many scalar instructions when
+LLVM unrolls the vectorized loop. The C906 cost policy keeps two fixed
+shapes scalar at loop vectorization time. It recognizes eight-trip
+in-place butterflies and 64-trip sign-dependent quantizers with a
+narrow store and either reciprocal shifts or signed divides. Explicit
+vectorization hints and LMUL choices take precedence.
+
 ### Partial pixel groups
 
 Unsigned weighted sums of two, three or four interleaved bytes can
