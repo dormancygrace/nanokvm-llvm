@@ -771,13 +771,11 @@ for level in 2 3; do
     grep -Fq "th.vlseg${item#*:}e.v" part.dump
     grep -Fq 'th.vwmaccu.vx' part.dump
     grep -Eq 'th\.vsetvli[[:space:]]+zero, [ast][0-9]+, e8, m1' part.dump
-      fi
   done
   for fn in wrong_shift signed_fields gray5 offset too_wide; do
     sed -n "/<$fn>:/,/^$/p" weighted.dump >part.dump
     test -s part.dump
     if grep -Eq 'th\.vsetvli[[:space:]]+zero, [ast][0-9]+, e8, m1' part.dump; then
-      fi
       echo "Unexpected weighted tail in $fn" >&2
       exit 1
     fi
@@ -859,7 +857,6 @@ python3 "$d/clip-check.py" "$tool/bin/llc" "$cc" "${isa[@]}" "${xt[@]}"
 for fn in add sub pair; do
   sed -n "/<$fn>:/,/^$/p" sat-tail.dump >part.dump
   grep -Eq 'th\.vsetvli[[:space:]]+zero, [ast][0-9]+, e8, m1' part.dump
-      fi
 done
 "$ld" -static start.o auto-fixed-ref.o sat-tail.o -o sat-tail
 "$emu" -cpu c906fdv ./sat-tail
