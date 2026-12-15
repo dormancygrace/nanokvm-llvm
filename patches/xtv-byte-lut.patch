@@ -1,0 +1,65 @@
+diff --git a/llvm/lib/Target/RISCV/RISCVTargetTransformInfo.cpp b/llvm/lib/Target/RISCV/RISCVTargetTransformInfo.cpp
+index 176845f..a345a59 100644
+--- a/llvm/lib/Target/RISCV/RISCVTargetTransformInfo.cpp
++++ b/llvm/lib/Target/RISCV/RISCVTargetTransformInfo.cpp
+@@ -1367,13 +1367,15 @@ static unsigned c906LookupGroup(const MemIntrinsicCostAttributes &MICA) {
+   unsigned SEW = V->getType()->getIntegerBitWidth();
+   unsigned Bits = Idx->getType()->getIntegerBitWidth();
+   unsigned Shift = Log2_32(Bytes);
++  unsigned Width = SEW == 8 && Bits == 8 && Zero ? 16 : SEW;
+   if (!is_contained({8u, 16u, 32u, 64u}, SEW) ||
+       !S || !S->isSimple() || S->getValueOperand() != V ||
+       S->getPointerAddressSpace() || S->getParent() != L->getParent() ||
+       S->getAlign().value() * 8 < SEW || Idx->getAlign().value() * 8 < Bits ||
+-      !fitsC906Index(Bits, Shift, Zero, SEW))
++      !fitsC906Index(Bits, Shift, Zero, Width))
+     return 0;
+-  return c906RawGroup(FixedVectorType::get(V->getType(), VT->getNumElements()));
++  return c906RawGroup(FixedVectorType::get(
++      IntegerType::get(V->getContext(), Width), VT->getNumElements()));
+ }
+ 
+ InstructionCost
+diff --git a/llvm/lib/Target/RISCV/RISCVXTheadVector071.h b/llvm/lib/Target/RISCV/RISCVXTheadVector071.h
+index 0027db1..632e1d7 100644
+--- a/llvm/lib/Target/RISCV/RISCVXTheadVector071.h
++++ b/llvm/lib/Target/RISCV/RISCVXTheadVector071.h
+@@ -144,7 +144,6 @@ bool allowC906Index(const GetElementPtrInst &G) {
+   }
+   auto *Out = dyn_cast<StoreInst>(*V->user_begin());
+   return Out && Out->getValueOperand() == V &&
+-         V->getType()->getIntegerBitWidth() >= 16 &&
+          c906ForwardStream(*Idx, *Out);
+ }
+ bool enableC906IndexedLoads(const Function &F) {
+@@ -1928,6 +1927,30 @@ public:
+     auto *G = dyn_cast<IntrinsicInst>(V);
+     if (!G || G->getIntrinsicID() != Intrinsic::masked_gather)
+       return false;
++    // SG2002 sign-extends byte offsets. For an unsigned byte index use
++    // e16 for both loads and store only the low byte of each result.
++    auto *VT = dyn_cast<FixedVectorType>(V->getType());
++    if (V == S.getValueOperand() && VT && VT->getElementType()->isIntegerTy(8) &&
++        S.isSimple() && !S.getPointerAddressSpace()) {
++      auto *Ptr = dyn_cast<GetElementPtrInst>(G->getArgOperand(0));
++      if (!Ptr || Ptr->getNumIndices() != 1)
++        return false;
++      auto *Z = dyn_cast<ZExtInst>(Ptr->getOperand(1));
++      if (!Z || !Z->getSrcTy()->getScalarType()->isIntegerTy(8))
++        return lower(S);
++      if (!setup(FixedVectorType::get(Type::getInt16Ty(S.getContext()),
++                                      VT->getNumElements())))
++        return false;
++      unsigned R = indexed(G), Out = input(S.getPointerOperand());
++      if (!R || !Out)
++        return false;
++      scalarOp(39, memWidth(8), 1, R, Out);
++      IRBuilder<> B(&S);
++      finish(B);
++      S.eraseFromParent();
++      RecursivelyDeleteTriviallyDeadInstructions(G);
++      return true;
++    }
+     return lower(S);
+   }
+   unsigned fixedPoint(const XTVFixed &P) {

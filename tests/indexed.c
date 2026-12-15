@@ -27,6 +27,7 @@ int main(void) {
   name(out, a, ids, n);                                                        \
   for (U j = 0; j < n; ++j) if (out[j] != a[ix[j]]) return 1
   for (U i = 0; i < 131; ++i) {
+    if (i < 4) u[i] = ix[i] = (B[]){0, 127, 128, 255}[i];
     ids[i] = ix[i];
     s[i] = ix[i] & 127;
   }
