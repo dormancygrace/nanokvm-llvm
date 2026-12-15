@@ -489,3 +489,7 @@ maps, loads and stores use the remaining byte count. Arithmetic still
 uses the element count. The proof requires direct input arguments and
 a distinct noalias output. Saturating and floating-point operations
 keep their alignment requirements.
+
+Packed AND, OR and XOR of complete integer groups can stay at e8
+throughout. The same holds for bounded tails, including 64-bit elements.
+This does not apply to arithmetic with carries or to scalar broadcasts.

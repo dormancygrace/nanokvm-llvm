@@ -44,6 +44,9 @@ MAP(sub16, H1, H1, H1, -)
 MAP(sub32, U1, U1, U1, -)
 MAP(or16, H1, H1, H1, |)
 MAP(or32, U1, U1, U1, |)
+MAP(xor16, H1, H1, H1, ^)
+MAP(and32, U1, U1, U1, &)
+MAP(or64, L1, L1, L1, |)
 MAP(wide_u, H1, U1, unsigned short, +)
 MAP(wide_s, H1, U1, short, +)
 MAP(wide_sub, H1, U1, short, -)
@@ -56,7 +59,8 @@ int main(void) {
   return check_add16() || check_add32() || check_add64() || check_wide_u() ||
          check_wide_s() || check_wide_sub() || check_wide_mul() ||
          check_wide_and() || check_wide_or() || check_wide_xor() ||
-         check_sub16() || check_sub32() || check_or16() || check_or32();
+         check_sub16() || check_sub32() || check_or16() || check_or32() ||
+         check_xor16() || check_and32() || check_or64();
 }
 #endif
 #ifndef ORACLE

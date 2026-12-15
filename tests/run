@@ -180,6 +180,14 @@ for level in 2 3; do
         done
       fi
     done
+    for op in xor16:vxor and32:vand or64:vor; do
+      sed -n "/<${op%:*}>:/,/^$/p" packed.dump >part.dump
+      grep -Fwq "th.${op#*:}.vv" part.dump
+      if [[ $op != or64:* || $mode == auto ]]; then
+        grep -Eq 'th\.vsetvli[[:space:]]+zero, [ast][0-9]+, e8, m1' part.dump
+      fi
+      if grep -E 'th\.vsetvli.*e(16|32|64),' part.dump; then exit 1; fi
+    done
     for fn in sub16 sub32 or16 or32; do
       sed -n "/<$fn>:/,/^$/p" packed.dump >part.dump
       grep -Eq 'th\.vsetvli[[:space:]]+zero, [ast][0-9]+, e8, m1' part.dump
