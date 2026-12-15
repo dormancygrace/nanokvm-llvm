@@ -79,6 +79,15 @@ exit:
 # its only vsetvli is in the preheader or inside the backedge.
 for flags in [(), ('-mllvm', '-riscv-c906-reuse-vl=false')]:
     body = compile_c(*flags).stdout.split('\npair:')[1].split('.Lfunc_end')[0]
+    # Check the full loop and the dynamic tail independently. Each
+    # partial operation owns a local save/restore of the sticky bit.
+    assert 'th.vxrm' not in body, body
+    split = re.search(r'th\.vsetvli\s+zero, [ast]\d+, e8, m1', body)
+    assert split, body
+    body, tail = body[:split.start()], body[split.start():]
+    assert tail.count('th.vsetvli') == 1 and tail.count('th.vxsat') == 4, tail
+    assert re.findall(r'csrr\s+t0, th\.vxsat\s+th\.(vs\w+)\.vv[^\n]+'
+                      r'\s+csrw\s+th\.vxsat, t0', tail) == ['vsadd', 'vssub'], tail
     assert body.count('th.vxsat') == 2 and 'th.vxrm' not in body, body
     assert body.count('th.vsetvli') == 1, body
     loop = re.search(r'^(\.LBB\w+):[^\n]*\n((?:(?!\.LBB).)*?th\.vsadd\.vv.*?'

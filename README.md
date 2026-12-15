@@ -409,3 +409,7 @@ length covers the loads, widening products, sum and narrowing shift.
 The matcher requires all fields of the same pixel and a separate
 noalias output. It also recognizes adjacent byte pairs packed by SLP.
 Use `-mllvm -riscv-c906-dynamic-vl=false` to disable dynamic tails.
+
+Signed and unsigned saturating add and subtract can use the bounded
+m1 tail at e8, e16 and e32. A second operation may reuse either input.
+The expansion preserves the caller's sticky saturation state.

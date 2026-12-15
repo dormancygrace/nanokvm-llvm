@@ -690,6 +690,15 @@ for level in 2 3; do
   done
 done
 python3 "$d/clip-check.py" "$tool/bin/llc" "$cc" "${isa[@]}" "${xt[@]}"
+# Execute the unforced tail under the CSR sentinel checks as well.
+"$cc" "${isa[@]}" "${xt[@]}" -O3 -c "$d/auto-fixed.c" -o sat-tail.o
+"$tool/bin/llvm-objdump" -d sat-tail.o >sat-tail.dump
+for fn in add sub pair; do
+  sed -n "/<$fn>:/,/^$/p" sat-tail.dump >part.dump
+  grep -Eq 'th\.vsetvli[[:space:]]+zero, [ast][0-9]+, e8, m1' part.dump
+done
+"$ld" -static start.o auto-fixed-ref.o sat-tail.o -o sat-tail
+"$emu" -cpu c906fdv ./sat-tail
 riscv64-linux-gnu-gcc -march=rv64gc -mabi=lp64d -O2 -ffreestanding -DORACLE \
   -c "$d/fixed-wide.c" -o fixed-wide-ref.o
 for level in 2 3; do
