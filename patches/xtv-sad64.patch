@@ -14,7 +14,7 @@ index 06f8589..3a83ff2 100644
          Changed = true;
          continue;
 diff --git a/llvm/lib/Target/RISCV/RISCVXTVFold.h b/llvm/lib/Target/RISCV/RISCVXTVFold.h
-index 2039310..a4376ed 100644
+index 5b57172..000d5f4 100644
 --- a/llvm/lib/Target/RISCV/RISCVXTVFold.h
 +++ b/llvm/lib/Target/RISCV/RISCVXTVFold.h
 @@ -7,6 +7,12 @@
@@ -30,8 +30,8 @@ index 2039310..a4376ed 100644
    auto *Sel = dyn_cast<SelectInst>(V);
    auto *Abs = dyn_cast<IntrinsicInst>(V);
    if (!Sel && (!Abs || Abs->getIntrinsicID() != Intrinsic::abs))
-@@ -86,17 +92,17 @@ static Argument *byteInput(LoadInst *I, PHINode *IV) {
-   return dyn_cast<Argument>(G->getPointerOperand());
+@@ -109,17 +115,17 @@ static bool onlyByteSAD(BasicBlock &BB, PHINode &IV, BinaryOperator &Add) {
+   });
  }
  
 -static bool preferByteSAD(Loop &L) {
@@ -52,10 +52,10 @@ index 2039310..a4376ed 100644
          !PatternMatch::match(P.getIncomingValueForBlock(Pre),
                               PatternMatch::m_Zero()))
        continue;
-@@ -108,10 +114,10 @@ static bool preferByteSAD(Loop &L) {
+@@ -131,10 +137,10 @@ static bool preferByteSAD(Loop &L) {
          continue;
        auto [X, Y] = byteDiffInputs(Add->getOperand(!I));
-       if (byteInput(X, IV) && byteInput(Y, IV))
+       if (byteInput(X, IV) && byteInput(Y, IV) && onlyByteSAD(*BB, *IV, *Add))
 -        return true;
 +        return 512 / P.getType()->getIntegerBitWidth();
      }
@@ -66,10 +66,10 @@ index 2039310..a4376ed 100644
  
  // After LV, a remainder of a VF32 dot product can use m4 for up to 16
 diff --git a/llvm/lib/Target/RISCV/RISCVXTheadVector071.h b/llvm/lib/Target/RISCV/RISCVXTheadVector071.h
-index 5815999..77d8acf 100644
+index 2097ff1..002e39d 100644
 --- a/llvm/lib/Target/RISCV/RISCVXTheadVector071.h
 +++ b/llvm/lib/Target/RISCV/RISCVXTheadVector071.h
-@@ -1464,7 +1464,7 @@ private:
+@@ -1472,7 +1472,7 @@ private:
      return Out;
    }
    unsigned byteDifference(Value *V) {

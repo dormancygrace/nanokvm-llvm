@@ -49,7 +49,7 @@ int main(void) {
         swapped(a, b, n) != 0u - sum)
       return 1;
   }
-  // Cross the 32-bit boundary in the vector accumulator itself.
+  // The reduced sum crosses 2^32 even though each lane still fits in i32.
   enum { N = 0x01010110 };
   static B zeros[N], ones[N];
   for (U i = 0; i < N; ++i)
