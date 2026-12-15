@@ -211,6 +211,13 @@ for level in 2 3; do
     fi
   done
 done
+# Default m1 cleanup must be a bounded load and store, even for words.
+"$cc" "${isa[@]}" "${xt[@]}" -O3 -S "$d/auto-lmul.c" -o bounded.s
+for pair in bytes:8 words:32; do
+  sed -n "/^${pair%:*}:/,/^\.Lfunc_end/p" bounded.s >part.s
+  grep -Eq "th\.vsetvli[[:space:]]+zero, [ast][0-9]+, e${pair#*:}, m1" part.s
+  test "$(grep -Fc th.vse.v part.s)" -eq 2
+done
 # Force the wider indexed policy. A full-width unsigned index can wrap in a
 # signed SEW-sized byte offset. Dynamic masks must stay predicated or scalar.
 (
