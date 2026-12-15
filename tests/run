@@ -203,7 +203,7 @@ for level in 2 3; do
     fi
   done
 done
-# Indexed table loads are opt-in. A full-width unsigned index can wrap in a
+# Force the wider indexed policy. A full-width unsigned index can wrap in a
 # signed SEW-sized byte offset. Dynamic masks must stay predicated or scalar.
 (
   xt+=(-mllvm -riscv-c906-index-loads)
@@ -226,6 +226,51 @@ done
     done
   done
 )
+# Default lookup policy, without a forced width or indexed flag.
+for level in 2 3; do
+  "$cc" "${isa[@]}" "${xt[@]}" -O"$level" -c "$d/indexed.c" -o lut.o
+  "$tool/bin/llvm-objdump" -d -M no-aliases lut.o >lut.dump
+  "$cc" "${isa[@]}" "${xt[@]}" -O"$level" -S -emit-llvm "$d/indexed.c" -o lut.ll
+  for name in zero16 byte half word; do
+    sed -n "/<$name>:/,/^$/p" lut.dump >part.dump
+    grep -Fq 'th.vlx' part.dump
+  done
+  for name in sign16 zero8 full16 high masked reverse stepin stepout indirect consumer; do
+    sed -n "/<$name>:/,/^$/p" lut.dump >part.dump
+    sed -n "/^define .*@$name(/,/^}/p" lut.ll >part.ll
+    grep -Fq 'store ' part.ll
+    test -s part.dump
+    if grep -Eq 'th\.vlx|llvm\.masked\.gather' part.dump part.ll; then exit 1; fi
+  done
+  "$ld" -static start.o indexed-ref.o lut.o -o "lut-$level"
+  "$emu" -cpu c906fdv "./lut-$level"
+done
+# A full m1 byte index makes even the reverse shuffle legal. Check the
+# exact same vectorized streams with and without the experimental policy.
+for policy in default explicit; do
+  flags=(-mllvm -force-vector-width=16 -mllvm -riscv-c906-lmul=4)
+  if [[ $policy == explicit ]]; then flags+=(-mllvm -riscv-c906-index-loads); fi
+  for opt in -O3 -Os; do
+    "$cc" "${isa[@]}" "${xt[@]}" "$opt" "${flags[@]}" -S -emit-llvm "$d/indexed.c" -o forced.ll
+    names=(fixed)
+    if [[ $opt == -O3 ]]; then names+=(reverse stepin stepout); fi
+    for name in "${names[@]}"; do
+      sed -n "/^define .*@$name(/,/^}/p" forced.ll >part.ll
+      grep -Eq 'load <(16|32) x i8>' part.ll
+      if [[ $policy == explicit || ($name == fixed && $opt == -O3) ]]; then
+        grep -Fq '@llvm.masked.gather.v16i32' part.ll
+      elif grep -Fq '@llvm.masked.gather' part.ll; then
+        exit 1
+      fi
+    done
+  done
+done
+for mode in off size; do
+  flags=(-O3 -mllvm -riscv-c906-index-loads=false)
+  if [[ $mode == size ]]; then flags=(-Os); fi
+  "$cc" "${isa[@]}" "${xt[@]}" "${flags[@]}" -S "$d/indexed.c" -o lut-control.s
+  if grep -Fq 'th.vlx' lut-control.s; then exit 1; fi
+done
 python3 "$d/segments.py"
 "$tool/bin/llc" -mtriple=riscv64-linux-gnu -mattr=+xtheadvector,+m,+a,+f,+d,+c -mtune=thead-c906 -verify-machineinstrs -filetype=obj segments.ll -o segments.o
 "$tool/bin/llvm-objdump" -d -M no-aliases segments.o >segments.asm

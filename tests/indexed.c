@@ -69,3 +69,26 @@ PROTO(masked, B, U) {
   for (U i = 0; i < n; i++) d[i] = indices[i] < 256 ? a[indices[i]] : 0;
 }
 #endif
+
+#ifndef ORACLE
+// Exact multiple of VF so optsize can vectorize without a scalar epilogue.
+void fixed(U *restrict d, const U *a, const B *x) {
+  for (unsigned long i = 0; i < 1024; ++i) d[i] = a[x[i]];
+}
+TABLE(reverse, U, U, B) {
+  for (unsigned long i = n; i--;) d[i] = a[x[i]];
+}
+TABLE(stepin, U, U, B) {
+  for (unsigned long i = 0; i < n; ++i) d[i] = a[x[2*i]];
+}
+TABLE(stepout, U, U, B) {
+  for (unsigned long i = 0; i < n; ++i) d[2*i] = a[x[i]];
+}
+void indirect(U *restrict d, const U **table, const B *x, U n) {
+  const U *a = *table;
+  for (U i = 0; i < n; ++i) d[i] = a[x[i]];
+}
+TABLE(consumer, U, U, B) {
+  for (U i = 0; i < n; ++i) d[i] = a[x[i]] + 3;
+}
+#endif
