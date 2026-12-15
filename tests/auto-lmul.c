@@ -54,6 +54,14 @@ void wrap8(U *restrict out, const B *a, const B *b, U n) {
   for (U i = 0; i < n; ++i)
     out[i] = (B)(a[i] + b[i]);
 }
+void imm8(U *restrict out, const B *a, U n) {
+  for (U i = 0; i < n; ++i)
+    out[i] = (B)(a[i] + 7);
+}
+void signed16(U *restrict out, const H *a, const H *b, U n) {
+  for (U i = 0; i < n; ++i)
+    out[i] = (short)((U)a[i] * b[i]);
+}
 void diff8(U *restrict out, const B *a, const B *b, U n) {
   for (U i = 0; i < n; ++i)
     out[i] = __builtin_abs((int)a[i] - b[i]);
@@ -93,12 +101,12 @@ void swap32(U *restrict d, const U *a, U n) {
 void hinted(U *restrict d, const B *a, const B *b, U n) {
 #pragma clang loop vectorize(enable)
   for (U i = 0; i < n; ++i)
-    d[i] = (B)(a[i] + b[i]);
+    d[i] = (B)(a[i] + 7);
 }
 
 void both(U *restrict d, const B *a, const B *b, U n, U m) {
   for (U i = 0; i < n; ++i)
-    d[i] = (B)(a[i] + b[i]);
+    d[i] = (B)(a[i] + 7);
   for (U i = 0; i < m; ++i)
     d[i] ^= b[i];
 }
@@ -116,3 +124,15 @@ U sad_energy(const B *a, const B *b, U n) {
   }
   return sad ^ energy;
 }
+
+// Legal vector IR, but the wrapped tree requires element alignment.
+typedef H UnalignedH __attribute__((aligned(1)));
+typedef U UnalignedU __attribute__((aligned(1)));
+#define PACKED(name, D, X, Y)                                                  \
+  void name(D *restrict d, const X *a, const Y *b, U n) {                      \
+    for (U i = 0; i < n; ++i)                                                  \
+      d[i] = (H)(a[i] + b[i]);                                                \
+  }
+PACKED(packed_a, U, UnalignedH, H)
+PACKED(packed_b, U, H, UnalignedH)
+PACKED(packed_out, UnalignedU, H, H)
