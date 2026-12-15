@@ -25,7 +25,7 @@ index 0ef20f4..c6271c0 100644
  unsigned autoC906Width(const Function &F);
  bool c906UseShortTail(const Function &F);
 diff --git a/llvm/lib/Target/RISCV/RISCVXTheadVector071.h b/llvm/lib/Target/RISCV/RISCVXTheadVector071.h
-index 01164b9..de68cb2 100644
+index 01164b9..d96d580 100644
 --- a/llvm/lib/Target/RISCV/RISCVXTheadVector071.h
 +++ b/llvm/lib/Target/RISCV/RISCVXTheadVector071.h
 @@ -13,6 +13,7 @@
@@ -44,7 +44,7 @@ index 01164b9..de68cb2 100644
  unsigned chooseC906LMUL(const Function &F) {
    if (F.hasFnAttribute("c906-clip-tail"))
      return 2;
-@@ -95,8 +97,86 @@ unsigned chooseC906LMUL(const Function &F) {
+@@ -95,8 +97,96 @@ unsigned chooseC906LMUL(const Function &F) {
    unsigned Demand = 0, Chosen = 1;
    for (const BasicBlock &B : F) {
      unsigned Loads = 0, Stores = 0, ALU = 0, Rec = 0, Expand = 1;
@@ -56,9 +56,19 @@ index 01164b9..de68cb2 100644
 +    DenseMap<const Instruction *, unsigned> Uses, Live;
 +    unsigned Narrow = 64, Pressure = 0, Peak = 0;
      for (const Instruction &I : B) {
-+      // Select trees and calls (including integer abs) can fall back
-+      // to per-lane code. Do not force a wider VF for these blocks.
-+      MayScalarize |= isa<SelectInst, CallBase>(I) && !isa<DbgInfoIntrinsic>(I);
++      // Selects and calls such as llvm.abs may expand per lane. Annotations
++      // and native integer min/max and saturating operations need no such cap.
++      if (const auto *II = dyn_cast<IntrinsicInst>(&I)) {
++        if (!II->isAssumeLikeIntrinsic() &&
++            !is_contained({Intrinsic::umin, Intrinsic::umax, Intrinsic::smin,
++                           Intrinsic::smax, Intrinsic::uadd_sat,
++                           Intrinsic::usub_sat, Intrinsic::sadd_sat,
++                           Intrinsic::ssub_sat},
++                          II->getIntrinsicID()))
++          MayScalarize = true;
++      } else if (isa<SelectInst, CallBase>(I)) {
++        MayScalarize = true;
++      }
 +      Type *MemTy = nullptr;
 +      if (auto *S = dyn_cast<StoreInst>(&I))
 +        MemTy = S->getValueOperand()->getType();
@@ -132,7 +142,7 @@ index 01164b9..de68cb2 100644
        if (const auto *L = dyn_cast<LoadInst>(&I)) {
          Loads += L->isSimple();
          FP |= L->getType()->isFloatingPointTy();
-@@ -104,8 +184,6 @@ unsigned chooseC906LMUL(const Function &F) {
+@@ -104,8 +194,6 @@ unsigned chooseC906LMUL(const Function &F) {
          Stores += S->isSimple();
        } else if (isa<BinaryOperator>(I)) {
          ++ALU;
@@ -141,7 +151,7 @@ index 01164b9..de68cb2 100644
        } else if (const auto *C = dyn_cast<IntrinsicInst>(&I)) {
          Rotate |= C->getIntrinsicID() == Intrinsic::fshl ||
                    C->getIntrinsicID() == Intrinsic::fshr;
-@@ -129,6 +207,17 @@ unsigned chooseC906LMUL(const Function &F) {
+@@ -129,6 +217,17 @@ unsigned chooseC906LMUL(const Function &F) {
        M = 2;
      else if (Expand == 2 || (!Stores && Loads == 2 && Rec <= 2))
        M = 8;
@@ -159,7 +169,7 @@ index 01164b9..de68cb2 100644
      if (Weight > Demand || (Weight == Demand && M < Chosen)) {
        Demand = Weight;
        Chosen = M;
-@@ -142,7 +231,10 @@ unsigned autoC906Width(const Function &F) {
+@@ -142,7 +241,10 @@ unsigned autoC906Width(const Function &F) {
  bool c906UseShortTail(const Function &F) {
    if (F.hasFnAttribute("c906-clip-tail"))
      return true;
@@ -171,7 +181,7 @@ index 01164b9..de68cb2 100644
      return false;
    // A resumed FindIV epilogue no longer starts at lane zero. The TTI
    // hook is per function, so suppress it before considering other loops.
-@@ -150,6 +242,32 @@ bool c906UseShortTail(const Function &F) {
+@@ -150,6 +252,32 @@ bool c906UseShortTail(const Function &F) {
      if (MDNode *ID = B.getTerminator()->getMetadata(LLVMContext::MD_loop))
        if (findOptionMDForLoopID(ID, "llvm.loop.c906.last"))
          return false;
