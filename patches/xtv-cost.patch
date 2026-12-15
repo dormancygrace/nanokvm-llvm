@@ -1,0 +1,170 @@
+diff --git a/llvm/lib/Target/RISCV/RISCVTargetMachine.cpp b/llvm/lib/Target/RISCV/RISCVTargetMachine.cpp
+index e47bfd1..95e5313 100644
+--- a/llvm/lib/Target/RISCV/RISCVTargetMachine.cpp
++++ b/llvm/lib/Target/RISCV/RISCVTargetMachine.cpp
+@@ -700,6 +700,7 @@ void RISCVTargetMachine::registerPassBuilderCallbacks(PassBuilder &PB) {
+   PB.registerVectorizerStartEPCallback(
+       [this](FunctionPassManager &FPM, OptimizationLevel Level) {
+         if (Level >= OptimizationLevel::O2) {
++          FPM.addPass(C906StorePolicy(*this));
+           FPM.addPass(C906HalfWidth(*this));
+           FPM.addPass(C906WeightedWidth(*this));
+           FPM.addPass(C906ClipWidth(*this));
+diff --git a/llvm/lib/Target/RISCV/RISCVTargetTransformInfo.cpp b/llvm/lib/Target/RISCV/RISCVTargetTransformInfo.cpp
+index f53f68f..ae87108 100644
+--- a/llvm/lib/Target/RISCV/RISCVTargetTransformInfo.cpp
++++ b/llvm/lib/Target/RISCV/RISCVTargetTransformInfo.cpp
+@@ -1564,6 +1564,12 @@ RISCVTTIImpl::getIntrinsicInstrCost(const IntrinsicCostAttributes &ICA,
+   if (useC906V071(*ST) && ICA.getID() == Intrinsic::sqrt &&
+       !ICA.getReturnType()->isVectorTy() && CostKind != TTI::TCK_CodeSize)
+     return ICA.getReturnType()->isDoubleTy() ? 34 : 19;
++  // A lane-local operation plus extraction and insertion. This estimate
++  // also applies when an explicit width bypasses C906StorePolicy.
++  if (auto *VT = dyn_cast<FixedVectorType>(ICA.getReturnType());
++      VT && useC906V071(*ST) && CostKind == TTI::TCK_RecipThroughput &&
++      c906ScalarProducer(ICA.getInst()))
++    return VT->getNumElements() * (2 + TTI::TCC_Expensive);
+   if (auto *T = ICA.getReturnType(); useC906V071(*ST) && c906Group(T)) {
+     switch (ICA.getID()) {
+     case Intrinsic::sqrt:
+@@ -2055,6 +2061,9 @@ InstructionCost RISCVTTIImpl::getCastInstrCost(unsigned Opcode, Type *Dst,
+         (Opcode == Instruction::SIToFP || Opcode == Instruction::UIToFP) &&
+         Dst->getScalarSizeInBits() == Src->getScalarSizeInBits())
+       return c906Cost(Dst, CostKind);
++    if (CostKind == TTI::TCK_RecipThroughput && c906ScalarProducer(I))
++      return cast<FixedVectorType>(Dst)->getNumElements() *
++             (2 + TTI::TCC_Expensive);
+     if (CCH == TTI::CastContextHint::Normal &&
+         (((Opcode == Instruction::SExt || Opcode == Instruction::ZExt) &&
+           c906Group(Dst)) ||
+diff --git a/llvm/lib/Target/RISCV/RISCVTargetTransformInfo.h b/llvm/lib/Target/RISCV/RISCVTargetTransformInfo.h
+index 1944362..8044428 100644
+--- a/llvm/lib/Target/RISCV/RISCVTargetTransformInfo.h
++++ b/llvm/lib/Target/RISCV/RISCVTargetTransformInfo.h
+@@ -37,6 +37,7 @@ bool c906UseShortTail(const Function &F);
+ bool useC906V071(const RISCVSubtarget &ST);
+ bool enableC906IndexedLoads(const Function &F);
+ const Value *c906LookupResult(const Instruction &Lookup);
++bool c906ScalarProducer(const Instruction *I);
+ bool allowC906Index(const GetElementPtrInst &G);
+ bool forceC906Segments();
+ 
+diff --git a/llvm/lib/Target/RISCV/RISCVXTVFixed.h b/llvm/lib/Target/RISCV/RISCVXTVFixed.h
+index b29575b..cad4464 100644
+--- a/llvm/lib/Target/RISCV/RISCVXTVFixed.h
++++ b/llvm/lib/Target/RISCV/RISCVXTVFixed.h
+@@ -510,3 +510,65 @@ struct C906ClipWidth : OptionalPassInfoMixin<C906ClipWidth> {
+     return PA;
+   }
+ };
++// LV can choose a fixed VF before querying the cost of an individual
++// scalarized recipe. For an unhinted straight-line map, reject the vector
++// plan when the only result necessarily goes through scalar lanes.
++struct C906StorePolicy : OptionalPassInfoMixin<C906StorePolicy> {
++  const RISCVTargetMachine &TM;
++  explicit C906StorePolicy(const RISCVTargetMachine &TM) : TM(TM) {}
++  PreservedAnalyses run(Function &F, FunctionAnalysisManager &AM) {
++    if (!useC906V071(*TM.getSubtargetImpl(F)) || F.hasOptSize() ||
++        C906LMUL.getNumOccurrences() ||
++        F.hasFnAttribute(Attribute::NoImplicitFloat) ||
++        VectorizerParams::VectorizationFactor.getKnownMinValue() ||
++        VectorizerParams::isInterleaveForced())
++      return PreservedAnalyses::all();
++    auto Loops = AM.getResult<LoopAnalysis>(F).getLoopsInPreorder();
++    // Avoid interfering with cross-loop policies, including last-index scans.
++    if (Loops.size() != 1)
++      return PreservedAnalyses::all();
++    bool Changed = false;
++    for (Loop *L : Loops) {
++      if (L->getNumBlocks() != 1 ||
++          hasVectorizeTransformation(L) != TM_Unspecified ||
++          hasDisableAllTransformsHint(L) ||
++          findOptionMDForLoop(L, "llvm.loop.vectorize.width") ||
++          findOptionMDForLoop(L, "llvm.loop.interleave.count") ||
++          findOptionMDForLoop(L, "llvm.loop.isvectorized"))
++        continue;
++      StoreInst *S = nullptr;
++      for (auto &I : *L->getHeader()) {
++        if (I.mayHaveSideEffects()) {
++          if (S || !isa<StoreInst>(I)) {
++            S = nullptr;
++            break;
++          }
++          S = cast<StoreInst>(&I);
++        }
++      }
++      if (!S || !L->getCanonicalInductionVariable() ||
++          !hasSingleElement(L->getHeader()->phis()))
++        continue;
++      auto *Root = dyn_cast<Instruction>(S->getValueOperand());
++      auto *Bin = dyn_cast_or_null<BinaryOperator>(Root);
++      auto lane = [](const Value *V) {
++        return c906ScalarProducer(dyn_cast<Instruction>(V));
++      };
++      if (!c906ScalarProducer(Root) &&
++          (!Bin || (!lane(Bin->getOperand(0)) && !lane(Bin->getOperand(1)))))
++        continue;
++      addStringMetadataToLoop(L, "llvm.loop.vectorize.width", 1);
++      // Keep independent scalar work in flight. On SG2002 a rolled loop
++      // lost throughput on long arrays. Beyond 16 copies, the byte maps
++      // roughly doubled in size without a corresponding cycle reduction.
++      unsigned Count = C906Auto ? 16 : 4;
++      addStringMetadataToLoop(L, "llvm.loop.interleave.count", Count);
++      Changed = true;
++    }
++    if (!Changed)
++      return PreservedAnalyses::all();
++    PreservedAnalyses PA;
++    PA.preserveSet<CFGAnalyses>();
++    return PA;
++  }
++};
+diff --git a/llvm/lib/Target/RISCV/RISCVXTheadVector071.h b/llvm/lib/Target/RISCV/RISCVXTheadVector071.h
+index 98e7b51..7c39202 100644
+--- a/llvm/lib/Target/RISCV/RISCVXTheadVector071.h
++++ b/llvm/lib/Target/RISCV/RISCVXTheadVector071.h
+@@ -54,6 +54,44 @@ bool useC906Half(const Function &F) {
+   return C906VectorHalf && !F.hasFnAttribute(Attribute::StrictFP);
+ }
+ 
++// The fixed vector tree lowers a store as a unit. A lane-only producer
++// also loses the contiguous vector memory operations. Limit this query to
++// a direct result or one arithmetic consumer, without following PHIs,
++// reductions, special narrowing patterns or other basic blocks.
++bool c906ScalarProducer(const Instruction *I) {
++  if (!I || !I->getParent() || !I->getType()->isIntegerTy() || !I->hasOneUse())
++    return false;
++  auto *User = dyn_cast<Instruction>(*I->user_begin());
++  if (auto *Bin = dyn_cast_or_null<BinaryOperator>(User);
++      Bin && Bin->hasOneUse() && Bin->getParent() == I->getParent())
++    User = dyn_cast<Instruction>(*Bin->user_begin());
++  auto *S = dyn_cast_or_null<StoreInst>(User);
++  if (!S || S->getParent() != I->getParent() || !S->isSimple() ||
++      S->getPointerAddressSpace())
++    return false;
++  if (isa<ZExtInst, SExtInst>(I)) {
++    // C906Tree::build folds an extension into a load. An intervening
++    // narrow operation cannot be folded into that memory access.
++    auto *Op = dyn_cast<BinaryOperator>(I->getOperand(0));
++    return Op && Op->getType()->getIntegerBitWidth() >= 8 &&
++           Op->getParent() == S->getParent();
++  }
++  auto *II = dyn_cast<IntrinsicInst>(I);
++  if (!II)
++    return false;
++  switch (II->getIntrinsicID()) {
++  case Intrinsic::abs:
++  case Intrinsic::bswap:
++    return true;
++  case Intrinsic::fshl:
++  case Intrinsic::fshr:
++    return !C906Rotate || II->getArgOperand(0) != II->getArgOperand(1) ||
++           !isa<ConstantInt>(II->getArgOperand(2));
++  default:
++    return false;
++  }
++}
++
+ // Before LV, require both streams to advance by one element in the
+ // same single-block loop. A shuffle, interleave or predicate would break
+ // the direct vector load -> operation -> store pattern after LV.

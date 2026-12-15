@@ -49,3 +49,12 @@ U sad(const B *a, const B *b, U n) {
     s += __builtin_abs((int)a[i] - b[i]);
   return s;
 }
+
+void wrap8(U *restrict out, const B *a, const B *b, U n) {
+  for (U i = 0; i < n; ++i)
+    out[i] = (B)(a[i] + b[i]);
+}
+void diff8(U *restrict out, const B *a, const B *b, U n) {
+  for (U i = 0; i < n; ++i)
+    out[i] = __builtin_abs((int)a[i] - b[i]);
+}
