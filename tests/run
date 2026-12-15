@@ -159,6 +159,14 @@ for cap in auto 2; do
     test "$(groups pressure)" = $'e16,m2\ne32,m4'
     test "$(groups two)" = $'e8,m4\ne32,m4'
     "$cc" "${isa[@]}" "${xt[@]}" -O3 "${flags[@]}" -S -emit-llvm "$d/auto-lmul.c" -o auto-lmul.ll
+    # Tiny zero-seeded reductions load only the bytes they consume.
+    for fn in dot8 sad; do
+      sed -n "/^define .*@$fn(/,/^}/p" auto-lmul.ll >part.ll
+      limit=1
+      if [[ $fn == dot8 ]]; then limit=2; fi
+      grep -Eq "icmp ule i32 .*, $limit$" part.ll
+      test "$(grep -c 'load i8,' part.ll)" -eq "$((2 * limit))"
+    done
     for pair in dot8:32 pressure:16 sad:16; do
       sed -n "/^define .*@${pair%:*}(/,/^}/p" auto-lmul.ll >part.ll
       grep -Fq "load <${pair#*:} x i" part.ll

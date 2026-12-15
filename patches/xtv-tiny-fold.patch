@@ -1,0 +1,83 @@
+diff --git a/llvm/lib/Target/RISCV/RISCVXTVFold.h b/llvm/lib/Target/RISCV/RISCVXTVFold.h
+index f4abcb2..2039310 100644
+--- a/llvm/lib/Target/RISCV/RISCVXTVFold.h
++++ b/llvm/lib/Target/RISCV/RISCVXTVFold.h
+@@ -190,6 +190,78 @@ static bool foldByteTail(Loop &L) {
+         return false;
+     }
+   }
++  // Only split the short-input edge. A full group, with or without
++  // a remainder, still runs the exact same dispatch as before.
++  auto *Seed = dyn_cast<PHINode>(Sum->getIncomingValueForBlock(Pre));
++  if (Seed && Seed->getParent() == Pre && &*Pre->getFirstNonPHIIt() == Jump &&
++      llvm::all_of(Exit->phis(), [&](PHINode &P) {
++        auto *V = P.getIncomingValueForBlock(BB);
++        return V == Add || isa<Constant, Argument>(V);
++      })) {
++    for (unsigned I = 0; I < Start->getNumIncomingValues(); ++I) {
++      if (!PatternMatch::match(Start->getIncomingValue(I),
++                               PatternMatch::m_Zero()))
++        continue;
++      auto *Gate = Start->getIncomingBlock(I);
++      if (!PatternMatch::match(Seed->getIncomingValueForBlock(Gate),
++                               PatternMatch::m_Zero()))
++        continue;
++      auto *Entry = cast<CondBrInst>(Gate->getTerminator());
++      auto *N = cast<ICmpInst>(Entry->getCondition())->getOperand(0);
++      // Bypass only a PHI-only preheader reached after a zero check.
++      auto *Pred = Gate->getSinglePredecessor();
++      auto *Guard =
++          Pred ? dyn_cast<CondBrInst>(Pred->getTerminator()) : nullptr;
++      if (!Guard || Guard->getSuccessor(1) != Gate ||
++          Guard->getSuccessor(0) == Gate ||
++          !PatternMatch::match(
++              Guard->getCondition(),
++              PatternMatch::m_SpecificICmp(ICmpInst::ICMP_EQ,
++                                           PatternMatch::m_Specific(N),
++                                           PatternMatch::m_Zero())))
++        continue;
++      auto *Test = BasicBlock::Create(BB->getContext(), "xtv.tiny",
++                                      BB->getParent(), Pre);
++      auto *One =
++          BasicBlock::Create(BB->getContext(), "xtv.one", BB->getParent(), Pre);
++      Entry->setSuccessor(0, Test);
++      Pre->replacePhiUsesWith(Gate, Test);
++      IRBuilder<> Check(Test);
++      Check.CreateCondBr(
++          Check.CreateICmpULE(N, ConstantInt::get(N->getType(), SAD ? 1 : 2)),
++          One, Pre);
++      IRBuilder<> R(One);
++      auto load = [&](Value *Ptr) {
++        return R.CreateZExt(R.CreateLoad(R.getInt8Ty(), Ptr), R.getInt32Ty());
++      };
++      auto *Left = load(X), *Right = load(Y);
++      Value *Result =
++          SAD ? R.CreateBinaryIntrinsic(Intrinsic::abs,
++                                        R.CreateSub(Left, Right), R.getFalse())
++              : R.CreateMul(Left, Right);
++      if (!SAD) {
++        auto *Two = BasicBlock::Create(BB->getContext(), "xtv.two",
++                                       BB->getParent(), Pre);
++        R.CreateCondBr(R.CreateICmpEQ(N, ConstantInt::get(N->getType(), 1)),
++                       Exit, Two);
++        R.SetInsertPoint(Two);
++        Value *Next =
++            R.CreateMul(load(R.CreateConstGEP1_32(R.getInt8Ty(), X, 1)),
++                        load(R.CreateConstGEP1_32(R.getInt8Ty(), Y, 1)));
++        Value *Both = R.CreateAdd(Result, Next);
++        for (auto &P : Exit->phis()) {
++          auto *Old = P.getIncomingValueForBlock(BB);
++          P.addIncoming(Old == Add ? Both : Old, Two);
++        }
++      }
++      R.CreateBr(Exit);
++      for (auto &P : Exit->phis()) {
++        auto *Old = P.getIncomingValueForBlock(BB);
++        P.addIncoming(Old == Add ? Result : Old, One);
++      }
++      break;
++    }
++  }
+   IRBuilder<> Top(Jump);
+   auto *AVL = Top.CreateSub(End, Start);
+   auto group = [&](unsigned M) {
