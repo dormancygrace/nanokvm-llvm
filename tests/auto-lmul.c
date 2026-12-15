@@ -69,3 +69,9 @@ U seeded(const B *a, const B *b, U n, U seed) {
     seed += __builtin_abs((int)a[i] - b[i]);
   return seed;
 }
+
+void offset(B *restrict d, const B *a, const B *b, U n) {
+  d += 8;
+  for (U i = 0; i < n; ++i)
+    d[i] = a[i] ^ b[i];
+}

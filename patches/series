@@ -30,3 +30,4 @@ xtv-mix-index.patch
 xtv-half-casts.patch
 xtv-sad.patch
 xtv-byte-lut.patch
+xtv-adaptive.patch
