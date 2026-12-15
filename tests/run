@@ -143,11 +143,14 @@ for cap in auto 2; do
     for op in vmaxu.vv vminu.vv vsub.vv vadd.vv vredsum.vs; do
       grep -Fwq "th.$op" sad.s
     done
-    test "$(groups dot8)" = 'e32,m8'
+    test "$(groups dot8)" = $'e32,m8\ne32,m4\ne32,m8'
+    for m in 1 4; do
+      grep -Eq "th.vsetvli[[:space:]]+zero, [ast][0-9]+, e32, m$m" sad.s
+    done
     test "$(groups pressure)" = $'e16,m2\ne32,m4'
     test "$(groups two)" = $'e8,m4\ne32,m4'
     "$cc" "${isa[@]}" "${xt[@]}" -O3 "${flags[@]}" -S -emit-llvm "$d/auto-lmul.c" -o auto-lmul.ll
-    for pair in dot8:32 pressure:16 sad:4; do
+    for pair in dot8:32 pressure:16 sad:16; do
       sed -n "/^define .*@${pair%:*}(/,/^}/p" auto-lmul.ll >part.ll
       grep -Fq "load <${pair#*:} x i" part.ll
     done
@@ -176,7 +179,7 @@ import re, sys
 from pathlib import Path
 log = Path('policy.log').read_text()
 count = int(sys.argv[1])
-for fn in ['wrap8', 'diff8', 'swap32', 'both', 'hinted', 'load8']:
+for fn in ['wrap8', 'diff8', 'swap32', 'both', 'hinted', 'load8', 'sad_energy']:
     expected = count if fn in ('wrap8', 'diff8', 'swap32') else 0
     dump = log.split('LoopVectorizePass on ' + fn + ' ***')[1].split('*** IR Dump')[0]
     body = dump.split('@' + fn + '(')[1].split('}')[0]

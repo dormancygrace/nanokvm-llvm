@@ -107,3 +107,12 @@ void load8(U *restrict d, const B *a, U n) {
   for (U i = 0; i < n; ++i)
     d[i] = a[i];
 }
+
+U sad_energy(const B *a, const B *b, U n) {
+  U sad = 0, energy = 0;
+  for (U i = 0; i < n; ++i) {
+    sad += __builtin_abs((int)a[i] - b[i]);
+    energy += a[i] * a[i];
+  }
+  return sad ^ energy;
+}
