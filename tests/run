@@ -187,6 +187,11 @@ for cap in auto 2; do
       grep -Eq "icmp ule i32 .*, $limit$" part.ll
       test "$(grep -c 'load i8,' part.ll)" -eq "$((2 * limit))"
     done
+    for fn in sad_energy sad_energy64; do
+      sed -n "/^$fn:/,/^\\.Lfunc_end/p" auto-lmul.s >energy.s
+      test "$(grep -Fc 'th.vredsum.vs' energy.s)" -eq 2
+      grep -Fwq th.vmul.vv energy.s
+    done
     for pair in dot8:32 pressure:16 sad:16 sad64:8; do
       sed -n "/^define .*@${pair%:*}(/,/^}/p" auto-lmul.ll >part.ll
       grep -Fq "load <${pair#*:} x i" part.ll
@@ -217,8 +222,11 @@ from pathlib import Path
 log = Path('policy.log').read_text()
 count = int(sys.argv[1])
 scalar = ['imm8', 'diff8', 'swap32', 'packed_a', 'packed_b', 'packed_out']
-for fn in scalar + ['wrap8', 'both', 'hinted', 'load8', 'sad_energy', 'sad_energy64']:
+for fn in scalar + ['wrap8', 'both', 'hinted', 'load8', 'sad_energy', 'sad_energy64', 'sad_foreign', 'sad_three']:
     expected = count if fn in scalar else 0
+    width = 1
+    if count == 16 and fn in ('sad_energy', 'sad_energy64'):
+        expected, width = 1, 8 if fn.endswith('64') else 16
     dump = log.split('LoopVectorizePass on ' + fn + ' ***')[1].split('*** IR Dump')[0]
     body = dump.split('@' + fn + '(')[1].split('}')[0]
     loops = re.findall(r'!llvm.loop (!\d+)', body)
@@ -226,7 +234,7 @@ for fn in scalar + ['wrap8', 'both', 'hinted', 'load8', 'sad_energy', 'sad_energ
     for loop in loops:
         md = re.search(rf'^{loop} = distinct (.*)', dump, re.M)[1]
         tags = re.findall(r'!\d+', md)
-        for key, value in [('vectorize.width', 1), ('interleave.count', expected)]:
+        for key, value in [('vectorize.width', width), ('interleave.count', expected)]:
             found = re.findall(r'^(!\d+) = !\{!"llvm.loop.' + key + r'", i32 (\d+)\}', dump, re.M)
             values = [int(v) for tag, v in found if tag in tags]
             assert values == ([value] if expected else []), (fn, key, values, expected)
