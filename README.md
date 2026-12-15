@@ -422,9 +422,10 @@ finish with a partial segment load and a byte store. A single active
 length covers the loads, widening products, sum and narrowing shift.
 The matcher requires all fields of the same pixel and a separate
 noalias output. It also recognizes adjacent byte pairs packed by SLP.
-Coefficients must be direct multiplications by byte constants or
-implicit unit weights. Shifted products (including optimized powers
-of two) and a separate rounding bias retain scalar cleanup.
+Coefficients can be byte constants, implicit unit weights or shifts by
+zero through seven. A constant bias such as 128 is added modulo 65536
+before taking the high byte. Two-field sums with shifts or bias do
+not force a vector width because the packed pair can change shape.
 Use `-mllvm -riscv-c906-dynamic-vl=false` to disable dynamic tails.
 
 Signed and unsigned saturating add and subtract can use the bounded

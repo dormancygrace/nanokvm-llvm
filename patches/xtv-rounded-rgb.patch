@@ -1,0 +1,138 @@
+diff --git a/llvm/lib/Target/RISCV/RISCVXTVInterleave.h b/llvm/lib/Target/RISCV/RISCVXTVInterleave.h
+index 563f769..95100b9 100644
+--- a/llvm/lib/Target/RISCV/RISCVXTVInterleave.h
++++ b/llvm/lib/Target/RISCV/RISCVXTVInterleave.h
+@@ -189,12 +189,20 @@ struct XTVSegment {
+ // network again after vectorization, without depending on the hint.
+ struct XTVWeighted {
+   SmallVector<std::pair<Value *, unsigned>, 4> Terms;
++  unsigned Bias = 0;
++  bool Shifted = false;
+   static bool byte(Type *T) {
+     return T->isIntegerTy(8) ||
+            T == FixedVectorType::get(Type::getInt8Ty(T->getContext()), 16);
+   }
+   bool collect(Value *V, unsigned Depth = 0) {
+-    if (Depth > 3 || Terms.size() >= 4 || !V->hasOneUse())
++    if (Depth > 4)
++      return false;
++    if (auto *K = XTVFixed::constant(V)) {
++      Bias = (Bias + K->getZExtValue()) & 65535;
++      return true;
++    }
++    if (Terms.size() >= 4 || !V->hasOneUse())
+       return false;
+     unsigned K = 1;
+     if (auto *Op = dyn_cast<BinaryOperator>(V)) {
+@@ -202,9 +210,9 @@ struct XTVWeighted {
+         return collect(Op->getOperand(0), Depth + 1) &&
+                collect(Op->getOperand(1), Depth + 1);
+       auto *C = XTVFixed::constant(Op->getOperand(1));
+-      if (Op->getOpcode() != Instruction::Mul || !C || !C->getValue().isIntN(8))
++      if (!pixelWeight(Op->getOpcode(), C, K))
+         return false;
+-      K = C->getZExtValue();
++      Shifted |= Op->getOpcode() == Instruction::Shl;
+       V = Op->getOperand(0);
+     }
+     auto *Ext = dyn_cast<ZExtInst>(V);
+@@ -361,6 +369,9 @@ struct XTVWeighted {
+       Acc = B.CreateIntrinsic(
+           xtheadvector_vwmaccu_vx, {W, T},
+           {Acc, B.getInt64(Weights[I]), B.CreateExtractValue(Tuple, I), Mode});
++    if (Bias)
++      Acc = B.CreateIntrinsic(xtheadvector_vadd_vx, {W},
++                              {Acc, B.getInt64(Bias), B.getInt64(5)});
+     Value *Result = B.CreateIntrinsic(xtheadvector_vnsrl_vi, {T, W},
+                                       {Acc, B.getInt64(8), Mode});
+     Value *Old = S.getValueOperand();
+@@ -405,7 +416,8 @@ struct C906WeightedWidth : OptionalPassInfoMixin<C906WeightedWidth> {
+       // Unit weights can fold to a bare word, a masked low byte or a
+       // subtraction. None matches the two-multiply packedPair contract.
+       if (M.Terms.size() == 2 &&
+-          (M.Terms[0].second == 1 || M.Terms[1].second == 1))
++          (M.Bias || M.Shifted || M.Terms[0].second == 1 ||
++           M.Terms[1].second == 1))
+         continue;
+       addStringMetadataToLoop(L, "llvm.loop.vectorize.width", 16);
+       addStringMetadataToLoop(L, "llvm.loop.interleave.count", 1);
+diff --git a/llvm/lib/Target/RISCV/RISCVXTVMedia.h b/llvm/lib/Target/RISCV/RISCVXTVMedia.h
+index 5724f43..543fd51 100644
+--- a/llvm/lib/Target/RISCV/RISCVXTVMedia.h
++++ b/llvm/lib/Target/RISCV/RISCVXTVMedia.h
+@@ -6,18 +6,37 @@
+ //
+ //===----------------------------------------------------------------------===//
+ 
++// Use identical byte weights for the width hint, full groups and tails.
++// The stored byte is bits 8..15 of a wrapping i16 sum.
++static bool pixelWeight(unsigned Opcode, ConstantInt *C, unsigned &Weight) {
++  if (!C || !C->getValue().isIntN(8))
++    return false;
++  if (Opcode == Instruction::Mul)
++    Weight = C->getZExtValue();
++  else if (Opcode == Instruction::Shl && C->getValue().ult(8))
++    Weight = 1u << C->getZExtValue();
++  else
++    return false;
++  return true;
++}
++
+ // The scalar epilogue can already contain SLP pairs. Recover the byte
+ // offset and the coefficient of each field, independent of the add tree.
+ struct C906Map {
+   SmallVector<LoadInst *, 4> Inputs;
+   Argument *Src = nullptr;
+   unsigned Fields = 0;
++  unsigned Bias = 0;
+   unsigned Weights[4] = {};
+   unsigned Seen = 0;
+ 
+   bool pixel(Value *V, PHINode *IV, unsigned Depth = 0) {
+-    if (Depth > 3)
++    if (Depth > 4)
+       return false;
++    if (auto *K = dyn_cast<ConstantInt>(V)) {
++      Bias = (Bias + K->getZExtValue()) & 65535;
++      return true;
++    }
+     if (auto *Op = dyn_cast<BinaryOperator>(V))
+       if (Op->getOpcode() == Instruction::Add)
+         return pixel(Op->getOperand(0), IV, Depth + 1) &&
+@@ -35,14 +54,13 @@ struct C906Map {
+     unsigned Weight = 1;
+     if (auto *Mul = dyn_cast<BinaryOperator>(V)) {
+       auto *C = dyn_cast<Constant>(Mul->getOperand(1));
+-      if (Mul->getOpcode() != Instruction::Mul || !C)
++      if (!C)
+         return false;
+       if (C->getType()->isVectorTy())
+         C = C->getAggregateElement(Lane);
+       auto *K = dyn_cast_or_null<ConstantInt>(C);
+-      if (!K || !K->getValue().isIntN(8))
++      if (!pixelWeight(Mul->getOpcode(), K, Weight))
+         return false;
+-      Weight = K->getZExtValue();
+       V = Mul->getOperand(0);
+     }
+     auto *Z = dyn_cast<ZExtInst>(V);
+@@ -293,7 +311,8 @@ struct C906Map {
+         !PatternMatch::match(Shr->getOperand(1),
+                              PatternMatch::m_SpecificInt(8)))
+       return false;
+-    return pixel(Shr->getOperand(0), IV) && Seen == (1u << Fields) - 1 &&
++    return pixel(Shr->getOperand(0), IV) && Fields >= 2 &&
++           Seen == (1u << Fields) - 1 &&
+            allowC906Segments(8, Fields);
+   }
+ 
+@@ -321,6 +340,9 @@ struct C906Map {
+       Sum = B.CreateIntrinsic(xtheadvector_vwmaccu_vx_avl, {},
+                               {Sum, B.getInt64(Weights[I]),
+                                B.CreateExtractValue(Tuple, I), AVL, Mode});
++    if (Bias)
++      Sum = B.CreateIntrinsic(xtheadvector_vadd_vx_m2_avl, {},
++                              {Sum, B.getInt64(Bias), AVL, B.getInt64(5)});
+     auto *Result = B.CreateIntrinsic(xtheadvector_vnsrl_vx_avl, {},
+                                      {Sum, B.getInt64(8), AVL, Mode});
+     B.CreateIntrinsic(xtheadvector_vse_avl, {}, {Result, Out, AVL, Mode});
