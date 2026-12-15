@@ -115,7 +115,7 @@ for policy in default auto; do
       done
     fi
   done
-  "$ld" -static start.o sad-ref.o sad.o -o sad-test
+  "$ld" -static ../start.o sad-ref.o sad.o -o sad-test
   "$emu" -cpu c906fdv ./sad-test
 done
 echo "Byte SAD forms, seed wrap and reversed arms PASS"
