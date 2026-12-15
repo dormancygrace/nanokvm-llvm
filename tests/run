@@ -470,6 +470,11 @@ for level in 2 3; do
   "$cc" "${isa[@]}" "${xt[@]}" "${hf[@]}" -O"$level" -mllvm -riscv-c906-vector-half -c "$d/half.c" -o half.o
   "$tool/bin/llvm-objdump" -d -M no-aliases half.o >half.dump
   for op in add sub mul div; do grep -Fq "th.vf$op.vv" half.dump; done
+  # half.c runs n=0..98. Ensure sub/div exercise the AVL pseudos.
+  for name in hsub hdiv; do
+    sed -n "/<$name>:/,/^$/p" half.dump >part.dump
+    grep -Eq 'th\.vsetvli[[:space:]]+zero, [ast][0-9]+, e16, m1' part.dump
+  done
   check_no_zfh half.o
   "$ld" -static start.o half-ref.o half.o hfrt.o -o "half-$level"
   "$emu" -cpu c906fdv "./half-$level"
@@ -521,6 +526,16 @@ for vf in auto 8 16 32; do
     if grep -Fq 'th.vf' part.dump; then exit 1; fi
   done
   check_no_zfh casts.o
+  if [[ $vf == auto ]]; then
+    riscv64-linux-gnu-gcc -march=rv64gc -O2 -ffreestanding -DORACLE -DCHECK_TAIL \
+      -c "$d/half-casts.c" -o tail-ref.o
+    "$ld" -static start.o tail-ref.o casts.o hfrt.o -o casts-tail
+    "$emu" -cpu c906fdv ./casts-tail
+    for name in widen narrow; do
+      sed -n "/<$name>:/,/^$/p" casts.dump >part.dump
+      grep -Eq 'th\.vsetvli[[:space:]]+zero, [ast][0-9]+, e32, m2' part.dump
+    done
+  fi
   "$ld" -static start.o casts-ref.o casts.o hfrt.o -o "casts-$vf"
   "$emu" -cpu c906fdv "./casts-$vf"
 done

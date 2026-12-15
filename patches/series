@@ -32,3 +32,4 @@ xtv-sad.patch
 xtv-byte-lut.patch
 xtv-adaptive.patch
 xtv-integer-tail.patch
+xtv-half-tail.patch

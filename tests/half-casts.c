@@ -96,6 +96,21 @@ int main(void) {
     wide.u[i] = input[i % 9];
   U frm;
   for (U mode = 0; mode < 2; ++mode) {
+#ifdef CHECK_TAIL
+    // The last active lane is followed by a sentinel for each tail size.
+    for (U n = 1; n < 16; ++n) {
+      d.u[n] = 0x55aa;
+      asm volatile("fsrm %0" : : "r"(mode) : "memory");
+      narrow(d.h, wide.f, 0, n);
+      asm volatile("frrm %0; fsrmi 0" : "=r"(frm) : : "memory");
+      if (frm != mode || d.u[n] != 0x55aa)
+        return 14;
+      for (U i = 0; i < n; ++i)
+        if (i % 9 == 8 ? (d.u[i] & 0x7e00) != 0x7e00
+                       : d.u[i] != expected[mode][i % 9])
+          return 15;
+    }
+#endif
     // Probe the dynamic rounding mode of the emitted vfncvt on full groups.
     asm volatile("fsrm %0" : : "r"(mode) : "memory");
     narrow(d.h, wide.f, 0, 288);
@@ -126,6 +141,51 @@ int main(void) {
   for (U i = 0; i < 32; ++i)
     if (d.u[i] != 1)
       return 11;
+#ifdef CHECK_TAIL
+  // Inspect exact bits and the first inactive element for every partial VL.
+  for (U n = 1; n <= 15; ++n) {
+    for (U i = 0; i < n; ++i) {
+      a.u[i] = i % 2 ? 0xbf00 : 0x3f00; // +/-1.75
+      b.u[i] = i % 3 ? 0 : 0x8000;
+    }
+    wide.u[n] = 0xdeadbeef;
+    widen(wide.f, a.h, 0, n);
+    if (wide.u[n] != 0xdeadbeef)
+      return 16;
+    for (U i = 0; i < n; ++i)
+      if (wide.u[i] != (i % 2 ? 0xbfe00000 : 0x3fe00000))
+        return 17;
+#define CHECK16(call, expected)                                                \
+    do {                                                                       \
+      d.u[n] = 0x55aa;                                                         \
+      call;                                                                    \
+      if (d.u[n] != 0x55aa)                                                    \
+        return 18;                                                             \
+      for (U i = 0; i < n; ++i)                                                \
+        if (d.u[i] != (U16)(expected))                                         \
+          return 19;                                                           \
+    } while (0)
+    CHECK16(neg(d.h, a.h, b.h, n), a.u[i] ^ 0x8000);
+    CHECK16(mag(d.h, a.h, b.h, n), 0x3f00);
+    CHECK16(sign(d.h, a.h, b.h, n), 0x3f00 | b.u[i]);
+    asm volatile("fsrmi 3" ::: "memory");
+    CHECK16(to_s(d.s, a.h, 0, n), i % 2 ? -1 : 1);
+    asm volatile("frrm %0" : "=r"(frm) : : "memory");
+    if (frm != 3)
+      return 20;
+    for (U i = 0; i < n; ++i)
+      a.u[i] = 0x3f00;
+    CHECK16(to_u(d.u, a.h, 0, n), 1);
+    asm volatile("frrm %0; fsrmi 0" : "=r"(frm) : : "memory");
+    if (frm != 3)
+      return 21;
+    for (U i = 0; i < n; ++i)
+      a.u[i] = i * 4097;
+    CHECK16(from_s(d.h, a.s, 0, n), as_half(a.s[i]));
+    CHECK16(from_u(d.h, a.u, 0, n), as_half(a.u[i]));
+#undef CHECK16
+  }
+#endif
   return 0;
 }
 #endif
