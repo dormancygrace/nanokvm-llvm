@@ -1,0 +1,145 @@
+diff --git a/llvm/include/llvm/IR/IntrinsicsXTV.td b/llvm/include/llvm/IR/IntrinsicsXTV.td
+index c2fe338..5e072db 100644
+--- a/llvm/include/llvm/IR/IntrinsicsXTV.td
++++ b/llvm/include/llvm/IR/IntrinsicsXTV.td
+@@ -339,7 +339,8 @@ def int_xtheadvector_vmul_vx_m2_avl : Intrinsic<[LLVMType<nxv16i8>],
+     [LLVMType<nxv16i8>, llvm_i64_ty, llvm_i64_ty, llvm_i64_ty],
+     [IntrHasSideEffects, ImmArg<ArgIndex<3>>, IntrNoMem]>;
+ 
+-// Byte folds have between one and 32 active e32 lanes.
++// Byte folds use up to 32 active e32 lanes. Wide SAD tails use up to
++// seven e64 lanes in one m4 group.
+ let TargetPrefix = "xtheadvector" in {
+ def int_xtheadvector_vlbu_fold : Intrinsic<[llvm_anyvector_ty],
+     [llvm_ptr_ty, llvm_i64_ty, llvm_i64_ty],
+diff --git a/llvm/lib/Target/RISCV/RISCVISelDAGToDAG.cpp b/llvm/lib/Target/RISCV/RISCVISelDAGToDAG.cpp
+index 5c93224..eff8afd 100644
+--- a/llvm/lib/Target/RISCV/RISCVISelDAGToDAG.cpp
++++ b/llvm/lib/Target/RISCV/RISCVISelDAGToDAG.cpp
+@@ -1540,7 +1540,9 @@ void RISCVDAGToDAGISel::Select(SDNode *Node) {
+       }
+       if (AVL) {
+         if (FPMode ? (!Subtarget->hasStdExtF() || Type != FPMode)
+-                   : Fold ? (Group == 1 || (Type >> 2) != 2 ||
++                   : Fold ? (Group == 1 ||
++                       ((Type >> 2) != 2 &&
++                        (Type != 14 || ID == Intrinsic::xtheadvector_vmul_fold)) ||
+                        (ID == Intrinsic::xtheadvector_vext_fold ?
+                             Node->getOperand(2).getValueType() : Node->getValueType(0)) !=
+                           (Group == 0 ? MVT::nxv8i8 : Group == 2 ? MVT::nxv32i8 : MVT::nxv64i8))
+diff --git a/llvm/lib/Target/RISCV/RISCVXTVFold.h b/llvm/lib/Target/RISCV/RISCVXTVFold.h
+index d97d6da..78e493c 100644
+--- a/llvm/lib/Target/RISCV/RISCVXTVFold.h
++++ b/llvm/lib/Target/RISCV/RISCVXTVFold.h
+@@ -182,7 +182,8 @@ static unsigned preferredSADWidth(Loop &L) {
+ }
+ 
+ // After LV, a remainder of a VF32 dot product can use m4 for up to 16
+-// lanes. SAD uses m1 for up to four lanes and m4 for the remaining cases.
++// lanes. The i32 SAD uses m1 or m4. An e64,m4 tail covers all seven
++// possible remaining byte pairs of a wide SAD.
+ static bool foldByteTail(Loop &L) {
+   using namespace Intrinsic;
+   auto *BB = L.getHeader();
+@@ -197,23 +198,31 @@ static bool foldByteTail(Loop &L) {
+       Br->getSuccessor(1) != BB || Br->getSuccessor(0) != Exit)
+     return false;
+   auto *Cmp = dyn_cast<ICmpInst>(Br->getCondition());
+-  PHINode *IV = nullptr, *Sum = nullptr;
++  // The sum and the index may both be i64. Follow the latch comparison
++  // to the induction variable instead of relying on the order of PHIs.
++  if (!Cmp || Cmp->getPredicate() != ICmpInst::ICMP_EQ)
++    return false;
++  auto *Inc = dyn_cast<BinaryOperator>(Cmp->getOperand(0));
++  if (!Inc || Inc->getOpcode() != Instruction::Add ||
++      !Inc->getType()->isIntegerTy(64))
++    return false;
++  auto *IV = dyn_cast<PHINode>(Inc->getOperand(0));
++  if (!IV || IV->getParent() != BB || IV->getIncomingValueForBlock(BB) != Inc)
++    return false;
++  PHINode *Sum = nullptr;
+   for (auto &P : BB->phis()) {
+-    if (P.getType()->isIntegerTy(64) && !IV)
+-      IV = &P;
+-    else if (P.getType()->isIntegerTy(32) && !Sum)
+-      Sum = &P;
+-    else
++    if (&P == IV)
++      continue;
++    if (Sum || (!P.getType()->isIntegerTy(32) && !P.getType()->isIntegerTy(64)))
+       return false;
++    Sum = &P;
+   }
+-  if (!IV || !Sum || !Cmp || Cmp->getPredicate() != ICmpInst::ICMP_EQ)
++  if (!Sum)
+     return false;
++  bool Wide = Sum->getType()->isIntegerTy(64);
+   auto *Start = dyn_cast<PHINode>(IV->getIncomingValueForBlock(Pre));
+-  auto *Inc = dyn_cast<BinaryOperator>(IV->getIncomingValueForBlock(BB));
+   auto *End = Cmp->getOperand(1);
+-  if (!Start || Start->getParent() != Pre || !Inc ||
+-      Inc != Cmp->getOperand(0) || Inc->getOpcode() != Instruction::Add ||
+-      Inc->getOperand(0) != IV || !Inc->hasNoUnsignedWrap() ||
++  if (!Start || Start->getParent() != Pre || !Inc->hasNoUnsignedWrap() ||
+       !PatternMatch::match(Inc->getOperand(1), PatternMatch::m_One()) ||
+       !L.isLoopInvariant(End))
+     return false;
+@@ -225,6 +234,8 @@ static bool foldByteTail(Loop &L) {
+   auto [A, B] = byteDiffInputs(Term);
+   bool SAD = A && B;
+   if (!SAD) {
++    if (Wide)
++      return false;
+     auto *Mul = dyn_cast<BinaryOperator>(Term);
+     if (!Mul || Mul->getOpcode() != Instruction::Mul)
+       return false;
+@@ -241,7 +252,8 @@ static bool foldByteTail(Loop &L) {
+   if (!X || !Y)
+     return false;
+   const auto &DL = BB->getModule()->getDataLayout();
+-  unsigned VF = boundedRemainder(Start, End, 4, DL)    ? 4
++  unsigned VF = Wide                                   ? 8
++                : boundedRemainder(Start, End, 4, DL)    ? 4
+                 : boundedRemainder(Start, End, 16, DL) ? 16
+                                                        : 32;
+   if ((SAD && VF > 16) || !boundedRemainder(Start, End, VF, DL))
+@@ -323,6 +335,8 @@ static bool foldByteTail(Loop &L) {
+           SAD ? R.CreateBinaryIntrinsic(Intrinsic::abs,
+                                         R.CreateSub(Left, Right), R.getFalse())
+               : R.CreateMul(Left, Right);
++      if (Wide)
++        Result = R.CreateZExt(Result, R.getInt64Ty());
+       if (!SAD) {
+         auto *Two = BasicBlock::Create(BB->getContext(), "xtv.two",
+                                        BB->getParent(), Pre);
+@@ -353,7 +367,7 @@ static bool foldByteTail(Loop &L) {
+         BasicBlock::Create(BB->getContext(), "xtv.fold", BB->getParent(), Exit);
+     IRBuilder<> R(Block);
+     auto *VT = ScalableVectorType::get(R.getInt8Ty(), 8 * M);
+-    auto *Mode = R.getInt64(8 + Log2_32(M));
++    auto *Mode = R.getInt64((Wide ? 12 : 8) + Log2_32(M));
+     auto load = [&](Value *Base) {
+       return R.CreateIntrinsic(
+           xtheadvector_vlbu_fold, {VT},
+@@ -372,7 +386,7 @@ static bool foldByteTail(Loop &L) {
+     auto *Low =
+         R.CreateIntrinsic(xtheadvector_vext_fold, {VT}, {Reduced, AVL, Mode});
+     auto *Result = R.CreateAdd(Sum->getIncomingValueForBlock(Pre),
+-                               R.CreateTrunc(Low, R.getInt32Ty()));
++                               R.CreateTruncOrBitCast(Low, Sum->getType()));
+     R.CreateBr(Exit);
+     for (auto &P : Exit->phis()) {
+       Value *Old = P.getIncomingValueForBlock(BB);
+@@ -380,7 +394,11 @@ static bool foldByteTail(Loop &L) {
+     }
+     return Block;
+   };
+-  if (VF == 4)
++  // The bound covers every incoming edge. One m4 group avoids another
++  // runtime dispatch between short and long e64 tails.
++  if (Wide)
++    Top.CreateBr(group(4));
++  else if (VF == 4)
+     Top.CreateBr(group(1));
+   else {
+     auto *Short = group(VF == 16 ? 1 : 4);
