@@ -307,11 +307,11 @@ for level in 2 3; do
   awk '/th\.vsetvli/ {wide = /, e16, /}
        /th\.vlxbu\.v/ {seen = 1; if (!wide) bad = 1}
        END {exit !seen || bad}' part.dump
-  for name in zero16 zero8 byte half word; do
+  for name in zero16 zero8 byte half word bias consumer subtract times7; do
     sed -n "/<$name>:/,/^$/p" lut.dump >part.dump
     grep -Fq 'th.vlx' part.dump
   done
-  for name in sign16 full16 high masked reverse stepin stepout indirect consumer; do
+  for name in sign16 full16 high masked reverse stepin stepout indirect divide; do
     sed -n "/<$name>:/,/^$/p" lut.dump >part.dump
     sed -n "/^define .*@$name(/,/^}/p" lut.ll >part.ll
     grep -Fq 'store ' part.ll
