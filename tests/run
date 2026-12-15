@@ -219,11 +219,11 @@ done
   done
   for level in 2 3; do
     check_loop indexed "$level" 8 vlxbu.v vlxhu.v vlxwu.v
-    for name in zero16 sign16; do
+    for name in zero16 sign16 zero8; do
       sed -n "/<$name>:/,/^$/p" indexed.dump >part.dump
       grep -Fwq th.vlxbu.v part.dump
     done
-    for name in high masked zero8 full16; do
+    for name in high masked full16; do
       sed -n "/<$name>:/,/^$/p" indexed.dump >indexed-negative.dump
       test -s indexed-negative.dump
       if grep -Fq 'th.vlx' indexed-negative.dump; then exit 1; fi
@@ -235,11 +235,14 @@ for level in 2 3; do
   "$cc" "${isa[@]}" "${xt[@]}" -O"$level" -c "$d/indexed.c" -o lut.o
   "$tool/bin/llvm-objdump" -d -M no-aliases lut.o >lut.dump
   "$cc" "${isa[@]}" "${xt[@]}" -O"$level" -S -emit-llvm "$d/indexed.c" -o lut.ll
-  for name in zero16 byte half word; do
+  sed -n "/<zero8>:/,/^$/p" lut.dump >part.dump
+  grep -Fwq th.vsb.v part.dump
+  grep -Fq e16 part.dump
+  for name in zero16 zero8 byte half word; do
     sed -n "/<$name>:/,/^$/p" lut.dump >part.dump
     grep -Fq 'th.vlx' part.dump
   done
-  for name in sign16 zero8 full16 high masked reverse stepin stepout indirect consumer; do
+  for name in sign16 full16 high masked reverse stepin stepout indirect consumer; do
     sed -n "/<$name>:/,/^$/p" lut.dump >part.dump
     sed -n "/^define .*@$name(/,/^}/p" lut.ll >part.ll
     grep -Fq 'store ' part.ll
