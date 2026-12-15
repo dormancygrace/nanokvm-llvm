@@ -408,6 +408,15 @@ current pipeline. Clang skips the hints with `-fno-vectorize` or
 Later SLP packing remains possible. This policy leaves explicit
 widths, reductions and native load extensions alone.
 
+Short integer transforms can expand into many scalar instructions when
+LLVM unrolls the vectorized loop. The C906 cost policy targets the
+shapes of libjpeg-turbo's `jpeg_fdct_islow` and `quantize`. It keeps
+eight-trip in-place integer butterflies and 64-trip sign-dependent
+quantizers scalar during loop vectorization. Quantizers must use a
+narrow store and either reciprocal shifts or signed divides. Both
+`v < 0` and `v >= 0` are recognized. Explicit
+vectorization hints and LMUL choices take precedence.
+
 ### Partial pixel groups
 
 Unsigned weighted sums of two, three or four interleaved bytes can

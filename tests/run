@@ -665,6 +665,32 @@ for level in 2 3; do
   done
 done
 # Only the complete weighted expression should request the 16-pixel plan.
+# Inspect each loop before LV consumes its hints.
+for mode in default explicit; do
+  opts=()
+  if [[ $mode == explicit ]]; then opts=(-mllvm -riscv-c906-lmul=1); fi
+  "$cc" "${isa[@]}" "${xt[@]}" -O3 "${opts[@]}" -S "$d/block-cost.c" \
+    -mllvm -print-before=loop-vectorize -mllvm -print-module-scope \
+    -o /dev/null 2>block.log
+  python3 - "$mode" <<'PY'
+import re, sys
+from pathlib import Path
+log = Path('block.log').read_text()
+for name in ('scale', 'longer', 'nonnegative', 'butterfly', 'other_trip_count', 'reciprocal'):
+    dump = log.split('LoopVectorizePass on ' + name + ' ***')[1].split('*** IR Dump')[0]
+    body = dump.split('@' + name + '(')[1].split('}')[0]
+    if name == 'nonnegative':
+        assert re.search(r'icmp sgt i64 .*, -1', body)
+    loop = re.search(r'!llvm.loop (!\d+)', body)[1]
+    md = re.search(rf'^{loop} = distinct (.*)', dump, re.M)[1]
+    for kind in ('vectorize.width', 'interleave.count'):
+        pattern = rf'^(!\d+) = !\{{!"llvm.loop.{kind}", i32 1\}}'
+        ids = re.findall(pattern, dump, re.M)
+        found = any(i in re.findall(r'!\d+', md) for i in ids)
+        expected = name not in ('longer', 'other_trip_count') and sys.argv[1] == 'default'
+        assert found == expected, (name, kind, md)
+PY
+done
 segcc() { "$cc" "${isa[@]}" "${xt[@]}" -O3 -S "$d/auto-segments.c" "$@"; }
 segcc -o segment-default.s
 for pair in split:3 pair16:2 quad32:4 five8:5; do

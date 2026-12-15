@@ -1,0 +1,104 @@
+diff --git a/llvm/lib/Target/RISCV/RISCVTargetMachine.cpp b/llvm/lib/Target/RISCV/RISCVTargetMachine.cpp
+index 6388367..c0521b6 100644
+--- a/llvm/lib/Target/RISCV/RISCVTargetMachine.cpp
++++ b/llvm/lib/Target/RISCV/RISCVTargetMachine.cpp
+@@ -11,6 +11,7 @@
+ //===----------------------------------------------------------------------===//
+ 
+ #include "RISCVTargetMachine.h"
++#include "llvm/Analysis/ScalarEvolution.h"
+ #include "llvm/Analysis/LoopAccessAnalysis.h"
+ #include "llvm/Analysis/OptimizationRemarkEmitter.h"
+ #include "llvm/Transforms/Utils/LoopUtils.h"
+diff --git a/llvm/lib/Target/RISCV/RISCVXTVFixed.h b/llvm/lib/Target/RISCV/RISCVXTVFixed.h
+index 1c3fd60..0163da2 100644
+--- a/llvm/lib/Target/RISCV/RISCVXTVFixed.h
++++ b/llvm/lib/Target/RISCV/RISCVXTVFixed.h
+@@ -525,6 +525,58 @@ struct C906ClipWidth : OptionalPassInfoMixin<C906ClipWidth> {
+     return PA;
+   }
+ };
++// A short in-place butterfly with eight simultaneous inputs and outputs
++// cannot sink the loads through the intervening stores. The sign-dependent
++// narrow stores below also require per-lane legalization. At fixed trip
++// counts LV followed by complete unrolling can replicate the entire tree.
++static bool scalarBlockTransform(Loop &L, FunctionAnalysisManager &AM) {
++  if (!L.isInnermost() || L.getNumBlocks() > 8)
++    return false;
++  unsigned Products = 0, Shifts = 0, Divides = 0;
++  SmallPtrSet<Value *, 8> Loads, Stores;
++  bool Narrow = false, Sign = false;
++  for (auto *BB : L.blocks())
++    for (auto &I : *BB) {
++      if (auto *Read = dyn_cast<LoadInst>(&I)) {
++        if (!Read->isSimple() || !Read->getType()->isIntegerTy())
++          return false;
++        Loads.insert(Read->getPointerOperand());
++      } else if (auto *Write = dyn_cast<StoreInst>(&I)) {
++        if (!Write->isSimple())
++          return false;
++        Stores.insert(Write->getPointerOperand());
++        Narrow |= Write->getValueOperand()->getType()->isIntegerTy(16);
++      } else if (I.mayReadOrWriteMemory() || I.mayHaveSideEffects()) {
++        return false;
++      }
++      if (auto *Cmp = dyn_cast<ICmpInst>(&I))
++        Sign |=
++            (Cmp->getPredicate() == ICmpInst::ICMP_SLT &&
++             PatternMatch::match(Cmp->getOperand(1), PatternMatch::m_Zero())) ||
++            (Cmp->getPredicate() == ICmpInst::ICMP_SGT &&
++             PatternMatch::match(Cmp->getOperand(1),
++                                 PatternMatch::m_AllOnes()));
++      if (!I.getType()->isIntegerTy(64))
++        continue;
++      Products += I.getOpcode() == Instruction::Mul;
++      Divides += I.getOpcode() == Instruction::SDiv;
++      Shifts +=
++          I.getOpcode() == Instruction::LShr && !isa<Constant>(I.getOperand(1));
++    }
++  bool Butterfly =
++      L.getNumBlocks() == 1 && Products >= 8 && Loads.size() == 8 &&
++      Stores.size() == 8 &&
++      llvm::all_of(Loads, [&](Value *Ptr) { return Stores.contains(Ptr); });
++  bool Quantize = L.getNumBlocks() > 1 && Sign && Narrow &&
++                  Stores.size() == 1 &&
++                  ((Loads.size() == 4 && Products == 2 && Shifts == 2) ||
++                   (Loads.size() == 2 && Divides == 2));
++  if (!Butterfly && !Quantize)
++    return false;
++  auto &SE = AM.getResult<ScalarEvolutionAnalysis>(*L.getHeader()->getParent());
++  return SE.getSmallConstantTripCount(&L) == (Butterfly ? 8u : 64u);
++}
++
+ // LV can choose a fixed VF before querying the cost of an individual
+ // scalarized recipe. For an unhinted straight-line map, reject the vector
+ // plan when the only result necessarily goes through scalar lanes.
+@@ -539,18 +591,23 @@ struct C906StorePolicy : OptionalPassInfoMixin<C906StorePolicy> {
+         VectorizerParams::isInterleaveForced())
+       return PreservedAnalyses::all();
+     auto Loops = AM.getResult<LoopAnalysis>(F).getLoopsInPreorder();
+-    // Avoid interfering with cross-loop policies, including last-index scans.
+-    if (Loops.size() != 1)
+-      return PreservedAnalyses::all();
+     bool Changed = false;
+     for (Loop *L : Loops) {
+-      if (L->getNumBlocks() != 1 ||
+-          hasVectorizeTransformation(L) != TM_Unspecified ||
++      if (hasVectorizeTransformation(L) != TM_Unspecified ||
+           hasDisableAllTransformsHint(L) ||
+           findOptionMDForLoop(L, "llvm.loop.vectorize.width") ||
+           findOptionMDForLoop(L, "llvm.loop.interleave.count") ||
+           findOptionMDForLoop(L, "llvm.loop.isvectorized"))
+         continue;
++      if (scalarBlockTransform(*L, AM)) {
++        addStringMetadataToLoop(L, "llvm.loop.vectorize.width", 1);
++        addStringMetadataToLoop(L, "llvm.loop.interleave.count", 1);
++        Changed = true;
++        continue;
++      }
++      // Avoid interfering with cross-loop policies, including last-index scans.
++      if (Loops.size() != 1 || L->getNumBlocks() != 1)
++        continue;
+       // The SAD matcher accounts for an optional second accumulator.
+       if (unsigned VF = C906Auto ? preferredSADWidth(*L) : 0) {
+         addStringMetadataToLoop(L, "llvm.loop.vectorize.width", VF);
