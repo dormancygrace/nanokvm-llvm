@@ -409,10 +409,12 @@ Later SLP packing remains possible. This policy leaves explicit
 widths, reductions and native load extensions alone.
 
 Short integer transforms can expand into many scalar instructions when
-LLVM unrolls the vectorized loop. The C906 cost policy keeps two fixed
-shapes scalar at loop vectorization time. It recognizes eight-trip
-in-place butterflies and 64-trip sign-dependent quantizers with a
-narrow store and either reciprocal shifts or signed divides. Explicit
+LLVM unrolls the vectorized loop. The C906 cost policy targets the
+shapes of libjpeg-turbo's `jpeg_fdct_islow` and `quantize`. It keeps
+eight-trip in-place integer butterflies and 64-trip sign-dependent
+quantizers scalar during loop vectorization. Quantizers must use a
+narrow store and either reciprocal shifts or signed divides. Both
+`v < 0` and `v >= 0` are recognized. Explicit
 vectorization hints and LMUL choices take precedence.
 
 ### Partial pixel groups
@@ -452,9 +454,13 @@ either input share a loop. Both sums must start at zero and use the
 same width. The recognizer checks the complete loop body and rejects
 a third stream, additional accumulators and unrelated calculations.
 Each partial sum stays in vector registers until the loop exit.
+Auto LMUL can also keep a standalone zero-seeded byte sum of squares
+in a vector accumulator at the width chosen by the loop vectorizer.
 
 For auto LMUL, the same bounded-tail proof can select m4 when a
 smaller group cannot cover every incoming length. The maximum
 remainder is 63, 31 or 15 lanes for saturating e8, e16 or e32
 arithmetic, and 31 byte lookups with e16 offsets. A simple byte
-lookup can skip the extra vector epilogue and use this path directly.
+lookup can skip the extra vector epilogue for at most 32 iterations
+per vector step with direct, distinct index and noalias output arguments.
+The table itself may be global.

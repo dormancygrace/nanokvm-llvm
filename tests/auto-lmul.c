@@ -167,6 +167,29 @@ L sad_energy64(const B *a, const B *b, U n) {
   return sad ^ energy;
 }
 
+L sad_energy_rhs(const B *a, const B *b, U n) {
+  L sad = 0, energy = 0;
+  for (U i = 0; i < n; ++i) {
+    sad += __builtin_abs((int)a[i] - b[i]);
+    energy += b[i] * b[i];
+  }
+  return sad ^ energy;
+}
+
+U energy32(const B *x, U n) {
+  U sum = 0;
+  for (U i = 0; i < n; ++i)
+    sum += x[i] * x[i];
+  return sum;
+}
+
+L energy64(const B *x, U n) {
+  L sum = 0;
+  for (U i = 0; i < n; ++i)
+    sum += x[i] * x[i];
+  return sum;
+}
+
 U sad_foreign(const B *a, const B *b, const B *c, U n) {
   U sum = 0, energy = 0;
   for (U i = 0; i < n; ++i) {

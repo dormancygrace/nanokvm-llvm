@@ -157,6 +157,29 @@ index 1ca5d50..5c93224 100644
            report_fatal_error("invalid XTheadVector AVL type");
          SmallVector<SDValue> Args;
          for (unsigned I = 2; I != Last; ++I)
+diff --git a/llvm/lib/Target/RISCV/RISCVTargetTransformInfo.h b/llvm/lib/Target/RISCV/RISCVTargetTransformInfo.h
+index 8044428..21da06e 100644
+--- a/llvm/lib/Target/RISCV/RISCVTargetTransformInfo.h
++++ b/llvm/lib/Target/RISCV/RISCVTargetTransformInfo.h
+@@ -33,7 +33,7 @@ bool isC906HalfArithmetic(const Instruction *I);
+ bool useC906AutoLMUL();
+ unsigned chooseC906LMUL(const Function &F);
+ unsigned autoC906Width(const Function &F);
+-bool c906UseShortTail(const Function &F);
++bool c906UseShortTail(const Function &F, unsigned Iters);
+ bool useC906V071(const RISCVSubtarget &ST);
+ bool enableC906IndexedLoads(const Function &F);
+ const Value *c906LookupResult(const Instruction &Lookup);
+@@ -167,7 +167,8 @@ public:
+   bool preferAlternateOpcodeVectorization() const override;
+ 
+   bool preferEpilogueVectorization(ElementCount Iters) const override {
+-    if (useC906V071(*ST) && !Iters.isScalable() && c906UseShortTail(*C906Fn))
++    if (useC906V071(*ST) && !Iters.isScalable() &&
++        c906UseShortTail(*C906Fn, Iters.getFixedValue()))
+       return true;
+     // Epilogue vectorization is usually unprofitable - tail folding or
+     // a smaller VF would have been better.  This a blunt hammer - we
 diff --git a/llvm/lib/Target/RISCV/RISCVXTVExpand.h b/llvm/lib/Target/RISCV/RISCVXTVExpand.h
 index b73218b..0fc2bd6 100644
 --- a/llvm/lib/Target/RISCV/RISCVXTVExpand.h
@@ -213,7 +236,7 @@ index 9dd63bf..1c3fd60 100644
      Jump->eraseFromParent();
      for (auto &Phi : Exit->phis())
 diff --git a/llvm/lib/Target/RISCV/RISCVXTVMedia.h b/llvm/lib/Target/RISCV/RISCVXTVMedia.h
-index ab1717e..5724f43 100644
+index ab1717e..9d790fb 100644
 --- a/llvm/lib/Target/RISCV/RISCVXTVMedia.h
 +++ b/llvm/lib/Target/RISCV/RISCVXTVMedia.h
 @@ -139,23 +139,44 @@ struct C906Map {
@@ -268,7 +291,37 @@ index ab1717e..5724f43 100644
                        {V, B.CreateGEP(T, Dst, Start), AVL, Mode});
    }
  
-@@ -218,19 +239,44 @@ struct C906Map {
+@@ -168,25 +189,13 @@ struct C906Map {
+     auto *Op = dyn_cast<BinaryOperator>(S.getValueOperand());
+     auto *V = Op ? Op->getOperand(0) : S.getValueOperand();
+     auto *Read = dyn_cast<LoadInst>(V);
+-    if (!Read || !Read->isSimple() || Read->getPointerAddressSpace() ||
+-        Read->getParent() != S.getParent() ||
+-        (C906Indexed.getNumOccurrences() && !C906Indexed))
+-      return false;
+-    auto *G = dyn_cast<GetElementPtrInst>(Read->getPointerOperand());
+-    if (!G || G->getNumIndices() != 1 ||
+-        !G->getSourceElementType()->isIntegerTy(8) ||
+-        !isa<Argument, GlobalVariable>(G->getPointerOperand()) ||
+-        c906LookupResult(*Read) != S.getValueOperand())
+-      return false;
+-    auto *Z = dyn_cast<ZExtInst>(G->getOperand(1));
+-    auto *I = Z ? dyn_cast<LoadInst>(Z->getOperand(0)) : nullptr;
+-    if (!I || !I->getType()->isIntegerTy(8) || !Z->getType()->isIntegerTy(64) ||
+-        !c906ForwardStream(*I, S))
++    if (!Read || !c906LookupTail(S, *Read))
+       return false;
++    auto *G = cast<GetElementPtrInst>(Read->getPointerOperand());
++    auto *Z = cast<ZExtInst>(G->getOperand(1));
++    auto *I = cast<LoadInst>(Z->getOperand(0));
+     auto *Base =
+         cast<GetElementPtrInst>(I->getPointerOperand())->getPointerOperand();
+-    if (!isa<Argument>(Base))
+-      return false;
+     if (Op) {
+       switch (Op->getOpcode()) {
+       case Instruction::Add:
+@@ -218,19 +227,44 @@ struct C906Map {
      return true;
    }
  
@@ -322,7 +375,7 @@ index ab1717e..5724f43 100644
    }
  
    bool match(StoreInst &S, PHINode *IV) {
-@@ -251,12 +297,13 @@ struct C906Map {
+@@ -251,12 +285,13 @@ struct C906Map {
             allowC906Segments(8, Fields);
    }
  
@@ -400,25 +453,65 @@ index 3e773f6..36e1cd5 100644
 +    (ins VRM4NoV0:$s0, GPR:$s1, GPRNoX0:$avl, uimm5:$vtype), []>,
 +    Sched<[WriteVIMulX_M4]>;
 diff --git a/llvm/lib/Target/RISCV/RISCVXTheadVector071.h b/llvm/lib/Target/RISCV/RISCVXTheadVector071.h
-index c52fa96..5357ee2 100644
+index c52fa96..e873903 100644
 --- a/llvm/lib/Target/RISCV/RISCVXTheadVector071.h
 +++ b/llvm/lib/Target/RISCV/RISCVXTheadVector071.h
-@@ -525,8 +525,19 @@ bool c906UseShortTail(const Function &F) {
+@@ -469,7 +469,32 @@ static bool c906BoundedStreams(const StoreInst &S, const LoadInst *A,
+          input(A) && input(B);
+ }
+ 
+-bool c906UseShortTail(const Function &F) {
++// The scalar index stream must be recoverable from the same arguments
++// before and after vectorization. Only the table can have a global base.
++static bool c906LookupTail(const StoreInst &S, const LoadInst &Read) {
++  if (!Read.isSimple() || Read.getPointerAddressSpace() ||
++      Read.getParent() != S.getParent() ||
++      (C906Indexed.getNumOccurrences() && !C906Indexed))
++    return false;
++  auto *G = dyn_cast<GetElementPtrInst>(Read.getPointerOperand());
++  if (!G || G->getNumIndices() != 1 ||
++      !G->getSourceElementType()->isIntegerTy(8) ||
++      !isa<Argument, GlobalVariable>(G->getPointerOperand()) ||
++      c906LookupResult(Read) != S.getValueOperand())
++    return false;
++  auto *Z = dyn_cast<ZExtInst>(G->getOperand(1));
++  auto *I = Z ? dyn_cast<LoadInst>(Z->getOperand(0)) : nullptr;
++  if (!I || !I->getType()->isIntegerTy(8) || !Z->getType()->isIntegerTy(64) ||
++      !c906ForwardStream(*I, S))
++    return false;
++  auto *Src = cast<GetElementPtrInst>(I->getPointerOperand())->getPointerOperand();
++  auto *Dst = dyn_cast<Argument>(
++      cast<GetElementPtrInst>(S.getPointerOperand())->getPointerOperand());
++  return isa<Argument>(Src) && Dst && Dst->hasNoAliasAttr() && Dst != Src &&
++         Dst != G->getPointerOperand();
++}
++
++bool c906UseShortTail(const Function &F, unsigned Iters) {
+   if (F.hasFnAttribute("c906-clip-tail"))
+     return true;
+   if (!C906Auto || F.hasOptSize())
+@@ -525,8 +550,25 @@ bool c906UseShortTail(const Function &F) {
      for (const Instruction &I : B) {
        if (const auto *S = dyn_cast<StoreInst>(&I))
          if (S->isSimple() && S->getValueOperand()->getType()->isIntegerTy(8) &&
 -            isa<LoadInst>(S->getValueOperand()))
 +            isa<LoadInst>(S->getValueOperand())) {
-+          // A byte lookup can finish directly in e16,m4. A second LV
-+          // epilogue would hide its bounded scalar tail.
++          // Iters is the actual VF * IC. Leave LV its epilogue unless
++          // a single e16,m4 group can cover the entire remainder.
 +          auto *Read = cast<LoadInst>(S->getValueOperand());
 +          auto *G = dyn_cast<GetElementPtrInst>(Read->getPointerOperand());
-+          auto *D = dyn_cast<GetElementPtrInst>(S->getPointerOperand());
-+          auto *Out = D ? dyn_cast<Argument>(D->getPointerOperand()) : nullptr;
 +          if (C906DynamicVL && !C906LMUL.getNumOccurrences() &&
-+              !C906Indexed.getNumOccurrences() && Out && Out->hasNoAliasAttr() &&
-+              G && G->getPointerOperand() != Out && allowC906Index(*G))
-+            continue;
++              !C906Indexed.getNumOccurrences() && Iters <= 32 &&
++              !F.hasFnAttribute(Attribute::NoImplicitFloat) &&
++              !F.hasFnAttribute(Attribute::StrictFP) && !B.hasAddressTaken() &&
++              G && allowC906Index(*G) && c906LookupTail(*S, *Read)) {
++            SmallVector<std::pair<const BasicBlock *, const BasicBlock *>, 2>
++                Edges;
++            FindFunctionBackedges(F, Edges);
++            if (Edges.size() == 1 && Edges.front().first == &B &&
++                Edges.front().second == &B)
++              continue;
++          }
            return true;
 +        }
        if (const auto *C = dyn_cast<IntrinsicInst>(&I))
