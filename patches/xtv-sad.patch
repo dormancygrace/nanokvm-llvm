@@ -1,0 +1,77 @@
+diff --git a/llvm/lib/Target/RISCV/RISCVXTheadVector071.h b/llvm/lib/Target/RISCV/RISCVXTheadVector071.h
+index 072804e..0027db1 100644
+--- a/llvm/lib/Target/RISCV/RISCVXTheadVector071.h
++++ b/llvm/lib/Target/RISCV/RISCVXTheadVector071.h
+@@ -1291,6 +1291,52 @@ private:
+     record(Intrinsic::xtheadvector_vcompress_vm, D, Data, 0);
+     return D;
+   }
++  // Byte differences fit in signed i32. Work at the accumulator width:
++  // two zero-extending loads and an unsigned max/min pair avoid both
++  // lane extraction and a narrowing accumulator that wraps at 257 bytes.
++  unsigned byteDifference(Value *V) {
++    if (SEW != 32 || !valid(V->getType()))
++      return 0;
++    auto *Sel = dyn_cast<SelectInst>(V);
++    auto *Abs = dyn_cast<IntrinsicInst>(V);
++    if (!Sel && (!Abs || Abs->getIntrinsicID() != Intrinsic::abs))
++      return 0;
++    auto *Sub = dyn_cast<BinaryOperator>(Sel ? Sel->getTrueValue()
++                                            : Abs->getArgOperand(0));
++    if (!Sub || Sub->getOpcode() != Instruction::Sub)
++      return 0;
++    auto *A = dyn_cast<ZExtInst>(Sub->getOperand(0));
++    auto *B = dyn_cast<ZExtInst>(Sub->getOperand(1));
++    if (!A || !B || A->getSrcTy() != B->getSrcTy() ||
++        !A->getSrcTy()->getScalarType()->isIntegerTy(8))
++      return 0;
++    Value *X = A->getOperand(0), *Y = B->getOperand(0);
++    if (Sel) {
++      auto *Reverse = dyn_cast<BinaryOperator>(Sel->getFalseValue());
++      auto *Cmp = dyn_cast<ICmpInst>(Sel->getCondition());
++      if (!Reverse || Reverse->getOpcode() != Instruction::Sub ||
++          Reverse->getOperand(0) != B || Reverse->getOperand(1) != A || !Cmp)
++        return 0;
++      auto Pred = Cmp->getPredicate();
++      if (Cmp->getOperand(0) == Y && Cmp->getOperand(1) == X)
++        Pred = Cmp->getSwappedPredicate();
++      else if (Cmp->getOperand(0) != X || Cmp->getOperand(1) != Y)
++        return 0;
++      if (Pred != ICmpInst::ICMP_UGT && Pred != ICmpInst::ICMP_UGE)
++        return 0;
++    }
++    auto *LX = dyn_cast<LoadInst>(X), *LY = dyn_cast<LoadInst>(Y);
++    if (!LX || !LY || !canSink(LX) || !canSink(LY))
++      return 0;
++    unsigned L = load(LX), R = load(LY);
++    unsigned Hi = alloc(), Lo = alloc(), Diff = alloc();
++    if (!L || !R || !Hi || !Lo || !Diff)
++      return 0;
++    record(Intrinsic::xtheadvector_vmaxu_vv, Hi, L, R);
++    record(Intrinsic::xtheadvector_vminu_vv, Lo, L, R);
++    record(Intrinsic::xtheadvector_vsub_vv, Diff, Hi, Lo);
++    return Diff;
++  }
+   unsigned build(Value *V) {
+     if (auto *LI = dyn_cast<LoadInst>(V))
+       return load(LI);
+@@ -1781,7 +1827,9 @@ public:
+                       : ConstantInt::get(Init->getType(),
+                                          Seed->getValue() * Lanes);
+       }
+-      unsigned Data = Seq.emit(Step->getOperand(1 - N)), D = Seq.alloc();
++      Value *Term = Step->getOperand(1 - N);
++      unsigned Diff = !FP && F == 0 ? Seq.byteDifference(Term) : 0;
++      unsigned Data = Diff ? Diff : Seq.emit(Term), D = Seq.alloc();
+       if (!Data || !D || Seq.Inputs.size() >= 8)
+         return false;
+       // Preserve a vector recurrence until the unique exit. Only a full chunk
+@@ -1823,7 +1871,7 @@ public:
+         RecursivelyDeleteTriviallyDeadInstructions(Step);
+         return true;
+       }
+-      if (C906Carry && !FP && F <= 3 && Red.getParent() != BB &&
++      if ((C906Carry || Diff) && !FP && F <= 3 && Red.getParent() != BB &&
+           BB->getSingleSuccessor() == nullptr &&
+           Red.getParent()->getSinglePredecessor() == BB &&
+           P->getIncomingBlock(1-K)->getSingleSuccessor() == BB &&

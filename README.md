@@ -364,3 +364,11 @@ Link `$out/extendhfsf2.o` and `$out/truncsfhf2.o` with the application.
 The compiler-rt build needs `COMPILER_RT_HAS_FLOAT16` so half arguments
 follow the floating-point ABI. The limited helpers in `tests/half-runtime.c`
 are only for the self-contained finite test matrix.
+
+### Byte difference reductions
+
+For a 32-bit sum of absolute differences between two unsigned byte streams,
+the backend recognizes both an absolute value and the equivalent
+unsigned comparison with reversed subtractions. It zero-extends both
+loads into i32 lanes, subtracts the unsigned minimum from the maximum,
+and reduces the vector accumulator once at loop exit for a zero seed.
