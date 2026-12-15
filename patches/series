@@ -47,3 +47,4 @@ xtv-wide-avl.patch
 xtv-block-cost.patch
 xtv-rounded-rgb.patch
 xtv-sad64-tail.patch
+xtv-packed-io.patch

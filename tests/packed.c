@@ -1,0 +1,45 @@
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+typedef unsigned char B;
+typedef unsigned U;
+typedef unsigned short H1 __attribute__((aligned(1), may_alias));
+typedef unsigned U1 __attribute__((aligned(1), may_alias));
+typedef unsigned long L1 __attribute__((aligned(1), may_alias));
+
+#ifdef ORACLE
+#define ADD(name, T, D, C)                                                     \
+  void name(D *, const T *, const T *, U);                                     \
+  static int check_##name(void) {                                              \
+    B a[536], b[536], d[536];                                                  \
+    for (U k = 0; k < 8; ++k) {                                                \
+      T *x = (T *)(a + k), *y = (T *)(b + 7 - k);                              \
+      D *z = (D *)(d + 1 + (3 * k) % 8);                                       \
+      for (U i = 0; i < 65; ++i) {                                             \
+        x[i] = (T)(0x9e3779b97f4a7c15UL * (i + 5));                            \
+        y[i] = (T)(0xd562ac24e1297b91UL * (i + 11));                           \
+      }                                                                        \
+      for (U n = 0; n <= 65; ++n) {                                            \
+        ((B *)z)[-1] = 57;                                                     \
+        z[n] = 42;                                                             \
+        name(z, x, y, n);                                                      \
+        if (((B *)z)[-1] != 57 || z[n] != 42)                                  \
+          return 1;                                                            \
+        for (U i = 0; i < n; ++i)                                              \
+          if (z[i] != (D)(C)(x[i] + y[i]))                                     \
+            return 1;                                                          \
+      }                                                                        \
+    }                                                                          \
+    return 0;                                                                  \
+  }
+#else
+#define ADD(name, T, D, C)                                                     \
+  void name(D *restrict d, const T *a, const T *b, U n) {                      \
+    for (U i = 0; i < n; ++i)                                                  \
+      d[i] = (C)(a[i] + b[i]);                                                 \
+  }
+#endif
+ADD(add16, H1, H1, H1)
+ADD(add32, U1, U1, U1)
+ADD(add64, L1, L1, L1)
+#ifdef ORACLE
+int main(void) { return check_add16() || check_add32() || check_add64(); }
+#endif

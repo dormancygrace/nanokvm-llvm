@@ -469,3 +469,11 @@ arithmetic, and 31 byte lookups with e16 offsets. A simple byte
 lookup can skip the extra vector epilogue for at most 32 iterations
 per vector step with direct, distinct index and noalias output arguments.
 The table itself may be global.
+
+### Packed integer streams
+
+On C906 a misaligned vector element access can fault. For a complete
+integer register group, an e8 load or store transfers exactly the same
+bytes in lane order. The backend uses that mode when the declared
+alignment is insufficient, with the original element width for arithmetic.
+This does not change the alignment required by other memory operations.

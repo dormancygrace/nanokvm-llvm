@@ -154,6 +154,24 @@ for policy in default auto; do
   "$ld" -static ../start.o wrapped-ref.o wrapped.o -o wrapped-test
   "$emu" -cpu c906fdv ./wrapped-test
 done
+riscv64-linux-gnu-gcc -march=rv64gc -O2 -ffreestanding -fno-tree-vectorize \
+  -DORACLE -c "$d/packed.c" -o packed-ref.o
+for level in 2 3; do
+  for mode in default auto; do
+    flags=()
+    if [[ $mode == auto ]]; then flags=(-mllvm -riscv-c906-auto-lmul); fi
+    "$cc" "${isa[@]}" "${xt[@]}" -O"$level" "${flags[@]}" -c "$d/packed.c" -o packed.o
+    "$tool/bin/llvm-objdump" -d packed.o >packed.dump
+    for fn in add16 add32 add64; do
+      sed -n "/<$fn>:/,/^$/p" packed.dump >part.dump
+      grep -Fq th.vadd.vv part.dump
+      grep -Fq 'e8, m' part.dump
+      grep -Fq "e${fn#add}, m" part.dump
+    done
+    "$ld" -static start.o packed-ref.o packed.o -o packed-test
+    "$emu" -cpu c906fdv ./packed-test
+  done
+done
 echo "Byte SAD forms, seed wrap and reversed arms PASS"
 for option in -riscv-c906-dynamic-vl=false -riscv-c906-lmul=4; do
   "$cc" "${isa[@]}" "${xt[@]}" -O3 -mllvm -riscv-c906-auto-lmul -mllvm "$option" \
