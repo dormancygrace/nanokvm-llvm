@@ -191,18 +191,27 @@ for level in 2 3; do
       fi
       if grep -E 'th\.vsetvli.*e(16|32|64),' part.dump; then exit 1; fi
     done
-    for op in wide_u:vwaddu wide_s:vwadd; do
+    for fn in sub16 sub32 or16 or32; do
+      sed -n "/<$fn>:/,/^$/p" packed.dump >part.dump
+      grep -Eq 'th\.vsetvli[[:space:]]+zero, [ast][0-9]+, e8, m1' part.dump
+      grep -Fq "th.v${fn%??}.vv" part.dump
+    done
+    for op in wide_u:vwaddu wide_s:vwadd wide_sub:vwadd wide_mul:vwadd \
+              wide_and:vwadd wide_or:vwadd wide_xor:vwadd; do
       sed -n "/<${op%:*}>:/,/^$/p" packed.dump >part.dump
       grep -Fwq "th.${op#*:}.vv" part.dump
       grep -Fq 'e8, m' part.dump
     done
+    sed -n "/<wide_pair>:/,/^$/p" packed.dump >part.dump
+    grep -Fwq th.vwaddu.vv part.dump
+    grep -Fwq th.vwadd.vv part.dump
     "$ld" -static ../start.o packed-ref.o packed.o -o packed-test
     "$emu" -cpu c906fdv ./packed-test
     "$cc" "${isa[@]}" "${xt[@]}" -O"$level" "${flags[@]}" \
       -mllvm -riscv-c906-align-maps -mllvm -verify-machineinstrs \
       -Xclang -llvm-verify-each -c "$d/packed.c" -o align.o
     "$tool/bin/llvm-objdump" -d align.o >align.dump
-    for fn in add16 add32 add64 sub32; do
+    for fn in add16 add16_size add32 add64 sub32; do
       sed -n "/<$fn>:/,/^$/p" align.dump >part.dump
       sed -n "/<$fn>:/,/^$/p" packed.dump >base.dump
       count=$(grep -Ec 'th\.v(add|sub)\.vv' base.dump)

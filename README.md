@@ -229,6 +229,10 @@ control masked arithmetic.
 
 ## Validation
 
+The build runs a host-side TTI check linked against the patched target.
+It queries the m1 packed load and store costs and the VF 4 and 8 extension
+costs on scalar IR. The test executable stays outside the release archive.
+
 The code generation check verifies scalar fallback, vector instruction counts,
 reductions and ThinLTO. For execution tests install RISC-V GNU cross GCC and
 binutils, Meson, GLib development files, pkg-config and a native C compiler.
@@ -506,6 +510,6 @@ packed integer add and subtract. The pass checks all three addresses at
 run time and requires at least 64 bytes of complete groups (512 with
 auto LMUL). The packed path and its tail remain available. This is
 limited to one simple loop per function, direct arguments, a noalias
-output, a zero-based induction and a bounded vector trip count. Explicit
+output, a zero-based induction and a group-aligned trip count (including size_t). Explicit
 LMUL and size optimization disable it. The extra code and branches can
 hurt short inputs, so this option is off by default.

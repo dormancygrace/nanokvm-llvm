@@ -1,8 +1,16 @@
 diff --git a/llvm/lib/Target/RISCV/RISCVXTVFixed.h b/llvm/lib/Target/RISCV/RISCVXTVFixed.h
-index 92ee025..8c183f5 100644
+index 92ee025..05a4755 100644
 --- a/llvm/lib/Target/RISCV/RISCVXTVFixed.h
 +++ b/llvm/lib/Target/RISCV/RISCVXTVFixed.h
-@@ -178,7 +178,7 @@ static std::optional<C906Tail> binaryTail(StoreInst &S) {
+@@ -171,6 +171,7 @@ struct C906Tail {
+   Intrinsic::ID Wide = Intrinsic::not_intrinsic;
+   bool Cast = false;
+   bool Packed = false;
++  bool ByteLogic = false;
+ };
+ 
+ static std::optional<C906Tail> binaryTail(StoreInst &S) {
+@@ -178,7 +179,7 @@ static std::optional<C906Tail> binaryTail(StoreInst &S) {
    auto *Op = dyn_cast<BinaryOperator>(S.getValueOperand());
    if (!Op || !S.isSimple() || C906LMUL.getNumOccurrences() ||
        (!Op->getType()->isIntegerTy(8) && !Op->getType()->isIntegerTy(16) &&
@@ -11,7 +19,7 @@ index 92ee025..8c183f5 100644
      return std::nullopt;
    auto *X = dyn_cast<LoadInst>(Op->getOperand(0));
    auto *Y = dyn_cast<LoadInst>(Op->getOperand(1));
-@@ -186,6 +186,8 @@ static std::optional<C906Tail> binaryTail(StoreInst &S) {
+@@ -186,6 +187,8 @@ static std::optional<C906Tail> binaryTail(StoreInst &S) {
      return std::nullopt;
    bool Packed = !c906AlignedLoad(*X) || !c906AlignedLoad(*Y) ||
                  S.getAlign().value() * 8 < Op->getType()->getIntegerBitWidth();
@@ -20,26 +28,40 @@ index 92ee025..8c183f5 100644
    switch (Op->getOpcode()) {
    case Instruction::Add:
      return C906Tail{
-@@ -367,10 +369,13 @@ static bool stripTail(Loop &L, StoreInst &S, const C906Tail &P,
-                                   Len, FP32 ? FloatMode : MemMode});
-       };
-       auto *X = load(P.Data);
-+      bool Bytes = P.Packed && cast<BinaryOperator>(S.getValueOperand())
-+                                   ->isBitwiseLogicOp();
+@@ -198,15 +201,15 @@ static std::optional<C906Tail> binaryTail(StoreInst &S) {
+   case Instruction::Xor:
+     return C906Tail{
+         X,     Y,     xtheadvector_vxor_vv_avl, xtheadvector_vxor_vv_m4_avl,
+-        false, Packed};
++        false, Packed, Packed};
+   case Instruction::And:
+     return C906Tail{
+         X,     Y,     xtheadvector_vand_vv_avl, xtheadvector_vand_vv_m4_avl,
+-        false, Packed};
++        false, Packed, Packed};
+   case Instruction::Or:
+     return C906Tail{
+         X,     Y,     xtheadvector_vor_vv_avl, xtheadvector_vor_vv_m4_avl,
+-        false, Packed};
++        false, Packed, Packed};
+   default:
+     return std::nullopt;
+   }
+@@ -370,7 +373,8 @@ static bool stripTail(Loop &L, StoreInst &S, const C906Tail &P,
        auto *V = P.Cast ? R.CreateIntrinsic(P.Op, {}, {X, AVL, Mode})
                         : R.CreateIntrinsic(
                               Wide ? P.Wide : P.Op, {},
 -                             {X, Other == P.Data ? X : load(Other), AVL, Mode});
 +                             {X, Other == P.Data ? X : load(Other),
-+                              Bytes ? Len : AVL, Bytes ? MemMode : Mode});
++                              P.ByteLogic ? Len : AVL, P.ByteLogic ? MemMode : Mode});
        ID Store = T->isFloatTy() ? xtheadvector_vse_m2_avl
                   : Wide         ? xtheadvector_vse_m4_avl
                                  : xtheadvector_vse_avl;
 diff --git a/llvm/lib/Target/RISCV/RISCVXTheadVector071.h b/llvm/lib/Target/RISCV/RISCVXTheadVector071.h
-index a34ddc0..a9f1baa 100644
+index 818fe67..5af772e 100644
 --- a/llvm/lib/Target/RISCV/RISCVXTheadVector071.h
 +++ b/llvm/lib/Target/RISCV/RISCVXTheadVector071.h
-@@ -2326,6 +2326,20 @@ public:
+@@ -2333,6 +2333,20 @@ public:
        Ops.push_back({Intrinsic::xtheadvector_vse_v, 0, R, Out, 0, Group, 8});
      else
        scalarOp(39, memWidth(E), 1, R, Out);
