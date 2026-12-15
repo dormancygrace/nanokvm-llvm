@@ -180,6 +180,9 @@ for level in 2 3; do
         done
       fi
     done
+    sed -n "/<every_other>:/,/^$/p" packed.dump >part.dump
+    test -s part.dump
+    if grep -Fq th.vadd.vv part.dump; then exit 1; fi
     for op in xor16:vxor and32:vand or64:vor; do
       sed -n "/<${op%:*}>:/,/^$/p" packed.dump >part.dump
       grep -Fwq "th.${op#*:}.vv" part.dump

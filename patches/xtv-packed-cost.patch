@@ -1,0 +1,93 @@
+diff --git a/llvm/lib/Target/RISCV/RISCVTargetTransformInfo.cpp b/llvm/lib/Target/RISCV/RISCVTargetTransformInfo.cpp
+index 326c6cb..eb93539 100644
+--- a/llvm/lib/Target/RISCV/RISCVTargetTransformInfo.cpp
++++ b/llvm/lib/Target/RISCV/RISCVTargetTransformInfo.cpp
+@@ -2593,14 +2593,24 @@ InstructionCost RISCVTTIImpl::getMemoryOpCost(unsigned Opcode, Type *Src,
+                                               TTI::TargetCostKind CostKind,
+                                               TTI::OperandValueInfo OpInfo,
+                                               const Instruction *I) const {
+-  if (c906Group(Src, I) && useC906V071(*ST) && !AddressSpace &&
+-      Alignment.value() * 8 >= Src->getScalarSizeInBits())
+-    return c906Cost(Src, CostKind, Opcode) +
+-           (CostKind == TTI::TCK_RecipThroughput &&
+-                    Opcode == Instruction::Load && autoC906Width(*C906Fn) > 128
+-                ? 2
+-                : 0) +                     // address update and issue overhead
+-           (Opcode == Instruction::Store); // vsetvli
++  if (c906Group(Src, I) && useC906V071(*ST) && !AddressSpace) {
++    bool Aligned = Alignment.value() * 8 >= Src->getScalarSizeInBits();
++    auto Modes = c906PackedModes(I, Src->getScalarType());
++    if (Aligned || Modes) {
++      bool Throughput = CostKind == TTI::TCK_RecipThroughput;
++      unsigned Extra = Throughput && Opcode == Instruction::Load &&
++                               autoC906Width(*C906Fn) > 128
++                           ? 2
++                           : 0;
++      // At m1 three offset streams cost about four extra cycles per
++      // group on SG2002. Charge one per uncertain transfer. Wider groups
++      // largely hide this penalty. Mode changes also cost code space.
++      if (!Aligned && Throughput && c906RawGroup(Src) == 1)
++        ++Extra;
++      return c906Cost(Src, CostKind, Opcode) + Extra + Modes.value_or(0) +
++             (Opcode == Instruction::Store);
++    }
++  }
+   if (ST->getTuneCPU() == "thead-c906" && Src->isSingleValueType() &&
+       !Src->isVectorTy() && CostKind == TTI::TCK_RecipThroughput)
+     return 5 * getTypeLegalizationCost(Src).first;
+diff --git a/llvm/lib/Target/RISCV/RISCVTargetTransformInfo.h b/llvm/lib/Target/RISCV/RISCVTargetTransformInfo.h
+index 68518e0..a80adb1 100644
+--- a/llvm/lib/Target/RISCV/RISCVTargetTransformInfo.h
++++ b/llvm/lib/Target/RISCV/RISCVTargetTransformInfo.h
+@@ -33,6 +33,7 @@ bool isC906HalfArithmetic(const Instruction *I);
+ bool useC906AutoLMUL();
+ unsigned chooseC906LMUL(const Function &F);
+ unsigned autoC906Width(const Function &F);
++std::optional<unsigned> c906PackedModes(const Instruction *I, Type *Element);
+ bool c906UseShortTail(const Function &F, unsigned Iters);
+ bool useC906V071(const RISCVSubtarget &ST);
+ bool enableC906IndexedLoads(const Function &F);
+diff --git a/llvm/lib/Target/RISCV/RISCVXTheadVector071.h b/llvm/lib/Target/RISCV/RISCVXTheadVector071.h
+index 5af772e..944a6bf 100644
+--- a/llvm/lib/Target/RISCV/RISCVXTheadVector071.h
++++ b/llvm/lib/Target/RISCV/RISCVXTheadVector071.h
+@@ -520,6 +520,39 @@ static bool c906LookupTail(const StoreInst &S, const LoadInst &Read) {
+          Dst != G->getPointerOperand();
+ }
+ 
++// Match a complete scalar load -> binary op -> store chain. A byte-mode
++// discount on arbitrary strided or indirect accesses would also make
++// scalarized gathers appear profitable to LoopVectorize.
++std::optional<unsigned> c906PackedModes(const Instruction *I, Type *Element) {
++  if (!I || !Element->isIntegerTy() || Element->isIntegerTy(8))
++    return std::nullopt;
++  const auto *S = dyn_cast<StoreInst>(I);
++  if (!S && isa<LoadInst>(I) && I->hasOneUse()) {
++    auto *Op = dyn_cast<BinaryOperator>(*I->user_begin());
++    if (Op && Op->hasOneUse())
++      S = dyn_cast<StoreInst>(*Op->user_begin());
++  }
++  if (!S)
++    return std::nullopt;
++  auto *Op = dyn_cast<BinaryOperator>(S->getValueOperand());
++  if (!Op || !Op->hasOneUse() || Op->getType() != Element ||
++      (!Op->isBitwiseLogicOp() && Op->getOpcode() != Instruction::Add &&
++       Op->getOpcode() != Instruction::Sub))
++    return std::nullopt;
++  auto *A = dyn_cast<LoadInst>(Op->getOperand(0));
++  auto *B = dyn_cast<LoadInst>(Op->getOperand(1));
++  if (!c906BoundedStreams(*S, A, B, true) || !A->hasOneUse() ||
++      !B->hasOneUse())
++    return std::nullopt;
++  bool Input = !c906AlignedLoad(*A) || !c906AlignedLoad(*B);
++  bool Output = S->getAlign().value() * 8 < Element->getIntegerBitWidth();
++  if (!Input && !Output)
++    return std::nullopt;
++  // Charge the extra transitions once, on the store. Bitwise maps stay
++  // at e8. Arithmetic needs the element mode between byte transfers.
++  return I == S && !Op->isBitwiseLogicOp() ? unsigned(Input) + Output : 0;
++}
++
+ bool c906UseShortTail(const Function &F, unsigned Iters) {
+   if (F.hasFnAttribute("c906-clip-tail"))
+     return true;
