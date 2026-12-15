@@ -1,0 +1,312 @@
+diff --git a/llvm/include/llvm/IR/IntrinsicsXTV.td b/llvm/include/llvm/IR/IntrinsicsXTV.td
+index 2599774..dec1f8e 100644
+--- a/llvm/include/llvm/IR/IntrinsicsXTV.td
++++ b/llvm/include/llvm/IR/IntrinsicsXTV.td
+@@ -188,6 +188,20 @@ foreach op = ["add", "sub", "mul", "and", "or", "xor", "sll", "srl", "sra"] in
+        llvm_nxv8i1_ty, llvm_i64_ty], [IntrHasSideEffects, ImmArg<ArgIndex<4>>]>;
+ }
+ 
++// Bounded final group, e8 or e16 with LMUL 4.
++let TargetPrefix = "xtheadvector" in {
++def int_xtheadvector_vle_m4_avl : Intrinsic<[LLVMType<nxv32i8>],
++    [llvm_ptr_ty, llvm_i64_ty, llvm_i64_ty],
++    [IntrHasSideEffects, ImmArg<ArgIndex<2>>, IntrArgMemOnly, IntrReadMem]>;
++def int_xtheadvector_vse_m4_avl : Intrinsic<[],
++    [LLVMType<nxv32i8>, llvm_ptr_ty, llvm_i64_ty, llvm_i64_ty],
++    [IntrHasSideEffects, ImmArg<ArgIndex<3>>, IntrArgMemOnly, IntrWriteMem]>;
++foreach op = ["vadd", "vsub", "vand", "vor", "vxor"] in
++  def int_xtheadvector_#op#_vv_m4_avl : Intrinsic<[LLVMType<nxv32i8>],
++      [LLVMType<nxv32i8>, LLVMType<nxv32i8>, llvm_i64_ty, llvm_i64_ty],
++      [IntrHasSideEffects, ImmArg<ArgIndex<3>>, IntrNoMem]>;
++}
++
+ // Dynamic m1 operations use an explicit AVL. Inactive lanes are unspecified.
+ // Callers must ensure AVL <= VLMAX (128 / SEW on C906). Larger requests
+ // process at most VLMAX elements.
+@@ -198,6 +212,10 @@ def int_xtheadvector_vle_avl : Intrinsic<[LLVMType<nxv8i8>],
+ def int_xtheadvector_vse_avl : Intrinsic<[],
+     [LLVMType<nxv8i8>, llvm_ptr_ty, llvm_i64_ty, llvm_i64_ty],
+     [IntrHasSideEffects, ImmArg<ArgIndex<3>>, IntrArgMemOnly, IntrWriteMem]>;
++foreach op = ["vadd", "vsub", "vand", "vor", "vxor"] in
++  def int_xtheadvector_#op#_vv_avl : Intrinsic<[LLVMType<nxv8i8>],
++      [LLVMType<nxv8i8>, LLVMType<nxv8i8>, llvm_i64_ty, llvm_i64_ty],
++      [IntrHasSideEffects, ImmArg<ArgIndex<3>>, IntrNoMem]>;
+ def int_xtheadvector_vsmul_vv_avl : Intrinsic<[LLVMType<nxv8i8>],
+     [LLVMType<nxv8i8>, LLVMType<nxv8i8>, llvm_i64_ty, llvm_i64_ty],
+     [IntrHasSideEffects, ImmArg<ArgIndex<3>>, IntrNoMem]>;
+diff --git a/llvm/lib/Target/RISCV/RISCVISelDAGToDAG.cpp b/llvm/lib/Target/RISCV/RISCVISelDAGToDAG.cpp
+index df60164..ea434e5 100644
+--- a/llvm/lib/Target/RISCV/RISCVISelDAGToDAG.cpp
++++ b/llvm/lib/Target/RISCV/RISCVISelDAGToDAG.cpp
+@@ -1221,14 +1221,58 @@ void RISCVDAGToDAGISel::Select(SDNode *Node) {
+         ReplaceNode(Node, Inst);
+         return;
+       }
++      bool WideAVL = false;
+       unsigned AVL = 0;
+       switch (ID) {
++      case Intrinsic::xtheadvector_vle_m4_avl:
++        AVL = RISCV::PseudoXTV_VLE_M4_AVL;
++        WideAVL = true;
++        break;
++      case Intrinsic::xtheadvector_vse_m4_avl:
++        AVL = RISCV::PseudoXTV_VSE_M4_AVL;
++        WideAVL = true;
++        break;
++      case Intrinsic::xtheadvector_vadd_vv_m4_avl:
++        AVL = RISCV::PseudoXTV_VADD_VV_M4_AVL;
++        WideAVL = true;
++        break;
++      case Intrinsic::xtheadvector_vsub_vv_m4_avl:
++        AVL = RISCV::PseudoXTV_VSUB_VV_M4_AVL;
++        WideAVL = true;
++        break;
++      case Intrinsic::xtheadvector_vand_vv_m4_avl:
++        AVL = RISCV::PseudoXTV_VAND_VV_M4_AVL;
++        WideAVL = true;
++        break;
++      case Intrinsic::xtheadvector_vor_vv_m4_avl:
++        AVL = RISCV::PseudoXTV_VOR_VV_M4_AVL;
++        WideAVL = true;
++        break;
++      case Intrinsic::xtheadvector_vxor_vv_m4_avl:
++        AVL = RISCV::PseudoXTV_VXOR_VV_M4_AVL;
++        WideAVL = true;
++        break;
+       case Intrinsic::xtheadvector_vle_avl:
+         AVL = RISCV::PseudoXTV_VLE_AVL;
+         break;
+       case Intrinsic::xtheadvector_vse_avl:
+         AVL = RISCV::PseudoXTV_VSE_AVL;
+         break;
++      case Intrinsic::xtheadvector_vadd_vv_avl:
++        AVL = RISCV::PseudoXTV_VADD_VV_AVL;
++        break;
++      case Intrinsic::xtheadvector_vsub_vv_avl:
++        AVL = RISCV::PseudoXTV_VSUB_VV_AVL;
++        break;
++      case Intrinsic::xtheadvector_vand_vv_avl:
++        AVL = RISCV::PseudoXTV_VAND_VV_AVL;
++        break;
++      case Intrinsic::xtheadvector_vor_vv_avl:
++        AVL = RISCV::PseudoXTV_VOR_VV_AVL;
++        break;
++      case Intrinsic::xtheadvector_vxor_vv_avl:
++        AVL = RISCV::PseudoXTV_VXOR_VV_AVL;
++        break;
+       case Intrinsic::xtheadvector_vsmul_vv_avl:
+         AVL = RISCV::PseudoXTV_VSMUL_VV_AVL;
+         break;
+@@ -1237,7 +1281,7 @@ void RISCVDAGToDAGISel::Select(SDNode *Node) {
+         break;
+       }
+       if (AVL) {
+-        if (Group || Type > 8)
++        if (WideAVL ? (Type != 2 && Type != 6) : (Group || Type > 8))
+           report_fatal_error("invalid XTheadVector AVL type");
+         SmallVector<SDValue> Args;
+         for (unsigned I = 2; I != Last; ++I)
+diff --git a/llvm/lib/Target/RISCV/RISCVXTVExpand.h b/llvm/lib/Target/RISCV/RISCVXTVExpand.h
+index 514afbb..36530a9 100644
+--- a/llvm/lib/Target/RISCV/RISCVXTVExpand.h
++++ b/llvm/lib/Target/RISCV/RISCVXTVExpand.h
+@@ -540,6 +540,18 @@ public:
+     break;
+           XTV_AVL(VLE, VLE_V)
+           XTV_AVL(VSE, VSE_V)
++          XTV_AVL(VADD_VV, VADD_VV)
++          XTV_AVL(VSUB_VV, VSUB_VV)
++          XTV_AVL(VAND_VV, VAND_VV)
++          XTV_AVL(VOR_VV, VOR_VV)
++          XTV_AVL(VXOR_VV, VXOR_VV)
++          XTV_AVL(VLE_M4, VLE_V)
++          XTV_AVL(VSE_M4, VSE_V)
++          XTV_AVL(VADD_VV_M4, VADD_VV)
++          XTV_AVL(VSUB_VV_M4, VSUB_VV)
++          XTV_AVL(VAND_VV_M4, VAND_VV)
++          XTV_AVL(VOR_VV_M4, VOR_VV)
++          XTV_AVL(VXOR_VV_M4, VXOR_VV)
+           XTV_AVL(VSMUL_VV, VSMUL_VV)
+           XTV_AVL(VSMUL_VX, VSMUL_VX)
+ #undef XTV_AVL
+diff --git a/llvm/lib/Target/RISCV/RISCVXTVFixed.h b/llvm/lib/Target/RISCV/RISCVXTVFixed.h
+index 3315ea7..9709b03 100644
+--- a/llvm/lib/Target/RISCV/RISCVXTVFixed.h
++++ b/llvm/lib/Target/RISCV/RISCVXTVFixed.h
+@@ -159,11 +159,47 @@ struct XTVFixed {
+ };
+ 
+ // Fold the scalar remainder only when every entry proves that the
+-// remaining trip count fits in a single m1 group. Keep the constant-VL
++// remaining trip count fits in a single group. Keep the constant-VL
+ // main loop (and its hoisted saturation state) intact.
+-static cl::opt<bool> C906DynamicVL("riscv-c906-dynamic-vl", cl::Hidden,
+-                                   cl::init(true));
+-static bool stripProduct(Loop &L, StoreInst &S, const XTVFixed &P) {
++struct C906Tail {
++  LoadInst *Data;
++  Value *Factor;
++  Intrinsic::ID Op;
++  Intrinsic::ID Wide = Intrinsic::not_intrinsic;
++};
++
++static std::optional<C906Tail> binaryTail(StoreInst &S) {
++  using namespace Intrinsic;
++  auto *Op = dyn_cast<BinaryOperator>(S.getValueOperand());
++  if (!Op || !S.isSimple() || !C906Auto || C906LMUL.getNumOccurrences() ||
++      S.getAlign().value() * 8 < Op->getType()->getScalarSizeInBits() ||
++      (!Op->getType()->isIntegerTy(8) && !Op->getType()->isIntegerTy(16)))
++    return std::nullopt;
++  auto *X = dyn_cast<LoadInst>(Op->getOperand(0));
++  auto *Y = dyn_cast<LoadInst>(Op->getOperand(1));
++  if (!X || !Y || !c906ForwardStream(*X, S) || !c906ForwardStream(*Y, S))
++    return std::nullopt;
++  switch (Op->getOpcode()) {
++  case Instruction::Add:
++    return C906Tail{X, Y, xtheadvector_vadd_vv_avl,
++                    xtheadvector_vadd_vv_m4_avl};
++  case Instruction::Sub:
++    return C906Tail{X, Y, xtheadvector_vsub_vv_avl,
++                    xtheadvector_vsub_vv_m4_avl};
++  case Instruction::Xor:
++    return C906Tail{X, Y, xtheadvector_vxor_vv_avl,
++                    xtheadvector_vxor_vv_m4_avl};
++  case Instruction::And:
++    return C906Tail{X, Y, xtheadvector_vand_vv_avl,
++                    xtheadvector_vand_vv_m4_avl};
++  case Instruction::Or:
++    return C906Tail{X, Y, xtheadvector_vor_vv_avl, xtheadvector_vor_vv_m4_avl};
++  default:
++    return std::nullopt;
++  }
++}
++
++static bool stripTail(Loop &L, StoreInst &S, const C906Tail &P) {
+   using namespace Intrinsic;
+   auto *Pre = L.getLoopPreheader();
+   auto *IV = dyn_cast<PHINode>(&L.getHeader()->front());
+@@ -187,8 +223,8 @@ static bool stripProduct(Loop &L, StoreInst &S, const XTVFixed &P) {
+     return false;
+   auto *End = Cmp->getOperand(1);
+   const DataLayout &DL = S.getModule()->getDataLayout();
+-  // useC906V071 fixes VLEN at 128 bits. The tail uses m1.
+-  unsigned VF = 128 / E;
++  // Bound each incoming remainder by the actual group used below.
++  unsigned VF = (P.Wide ? 512 : 128) / E;
+   for (unsigned I = 0; I < Start->getNumIncomingValues(); ++I) {
+     Value *V = Start->getIncomingValue(I);
+     if (PatternMatch::match(V, PatternMatch::m_Zero())) {
+@@ -253,6 +289,39 @@ static bool stripProduct(Loop &L, StoreInst &S, const XTVFixed &P) {
+   auto *Exit = Br->getSuccessor(0);
+   if (!Jump || Jump->isConditional() || Exit == BB || Exit->isEHPad())
+     return false;
++  if (P.Wide) {
++    if (BB->hasAddressTaken() || !Other)
++      return false;
++    IRBuilder<> B(Jump);
++    Value *AVL = B.CreateSub(End, Start);
++    auto group = [&](bool Wide) {
++      auto *Tail = BasicBlock::Create(
++          B.getContext(), Wide ? "xtv.m4" : "xtv.m1", BB->getParent(), Exit);
++      IRBuilder<> R(Tail);
++      auto *Mode = R.getInt64((Log2_32(E / 8) << 2) | (Wide ? 2 : 0));
++      auto address = [&](Value *Ptr) {
++        return R.CreateGEP(T, base(Ptr), Start);
++      };
++      auto load = [&](LoadInst *I) {
++        return R.CreateIntrinsic(
++            Wide ? xtheadvector_vle_m4_avl : xtheadvector_vle_avl, {},
++            {address(I->getPointerOperand()), AVL, Mode});
++      };
++      auto *X = load(P.Data), *Y = load(Other);
++      auto *V = R.CreateIntrinsic(Wide ? P.Wide : P.Op, {}, {X, Y, AVL, Mode});
++      R.CreateIntrinsic(Wide ? xtheadvector_vse_m4_avl : xtheadvector_vse_avl,
++                        {}, {V, address(S.getPointerOperand()), AVL, Mode});
++      R.CreateBr(Exit);
++      for (auto &Phi : Exit->phis())
++        Phi.addIncoming(Phi.getIncomingValueForBlock(BB), Tail);
++      return Tail;
++    };
++    auto *Short = group(false), *Long = group(true);
++    B.CreateCondBr(B.CreateICmpULE(AVL, B.getInt64(128 / E)), Short, Long);
++    Jump->eraseFromParent();
++    removeUnreachableBlocks(*S.getFunction());
++    return true;
++  }
+   // Paying for saturation state is slower than one or two scalar lanes.
+   // Preserve the scalar loop and branch around it for longer remainders.
+   IRBuilder<> B(Jump);
+@@ -299,7 +368,14 @@ struct C906ProductTail : OptionalPassInfoMixin<C906ProductTail> {
+         if (!S || !S->getValueOperand()->getType()->isIntegerTy())
+           continue;
+         auto P = XTVFixed::match(*S);
+-        if (P && P->Factor && stripProduct(*L, *S, *P))
++        if (P && P->Factor &&
++            stripTail(*L, *S, {P->Data, P->Factor, Intrinsic::not_intrinsic}))
++          return PreservedAnalyses::none();
++        // Only the full-width loop and its one scalar remainder may remain.
++        if (AM.getResult<LoopAnalysis>(F).getLoopsInPreorder().size() != 2)
++          continue;
++        auto Binary = binaryTail(*S);
++        if (Binary && stripTail(*L, *S, *Binary))
+           return PreservedAnalyses::none();
+       }
+     }
+diff --git a/llvm/lib/Target/RISCV/RISCVXTVPseudos.td b/llvm/lib/Target/RISCV/RISCVXTVPseudos.td
+index 3da9cd2..35757a2 100644
+--- a/llvm/lib/Target/RISCV/RISCVXTVPseudos.td
++++ b/llvm/lib/Target/RISCV/RISCVXTVPseudos.td
+@@ -1514,6 +1514,20 @@ let hasSideEffects = 1, mayLoad = 0, mayStore = 0 in {
+   let mayStore = 1 in
+   def PseudoXTV_VSE_AVL : Pseudo<(outs),
+       (ins VRNoV0:$src, GPR:$ptr, GPRNoX0:$avl, uimm5:$vtype), []>, Sched<[WriteVST1R]>;
++  foreach op = ["VADD", "VSUB", "VAND", "VOR", "VXOR"] in
++    def PseudoXTV_#op#_VV_AVL : Pseudo<(outs VRNoV0:$dst),
++        (ins VRNoV0:$a, VRNoV0:$b, GPRNoX0:$avl, uimm5:$vtype), []>,
++        Sched<[WriteVIALUV_M1]>;
++  let mayLoad = 1 in
++  def PseudoXTV_VLE_M4_AVL : Pseudo<(outs VRM4NoV0:$dst),
++      (ins GPR:$ptr, GPRNoX0:$avl, uimm5:$vtype), []>, Sched<[WriteVLD4R]>;
++  let mayStore = 1 in
++  def PseudoXTV_VSE_M4_AVL : Pseudo<(outs),
++      (ins VRM4NoV0:$src, GPR:$ptr, GPRNoX0:$avl, uimm5:$vtype), []>, Sched<[WriteVST4R]>;
++  foreach op = ["VADD", "VSUB", "VAND", "VOR", "VXOR"] in
++    def PseudoXTV_#op#_VV_M4_AVL : Pseudo<(outs VRM4NoV0:$dst),
++        (ins VRM4NoV0:$a, VRM4NoV0:$b, GPRNoX0:$avl, uimm5:$vtype), []>,
++        Sched<[WriteVIALUV_M4]>;
+   def PseudoXTV_VSMUL_VV_AVL : Pseudo<(outs VRNoV0:$dst),
+       (ins VRNoV0:$a, VRNoV0:$b, GPRNoX0:$avl, uimm5:$vtype), []>, Sched<[WriteVSMulV_M1]>;
+   def PseudoXTV_VSMUL_VX_AVL : Pseudo<(outs VRNoV0:$dst),
+diff --git a/llvm/lib/Target/RISCV/RISCVXTheadVector071.h b/llvm/lib/Target/RISCV/RISCVXTheadVector071.h
+index 632e1d7..43da9f2 100644
+--- a/llvm/lib/Target/RISCV/RISCVXTheadVector071.h
++++ b/llvm/lib/Target/RISCV/RISCVXTheadVector071.h
+@@ -172,6 +172,8 @@ unsigned getC906LMUL() {
+     report_fatal_error("C906 LMUL must be 1,2,4,8");
+   return C906LMUL;
+ }
++static cl::opt<bool> C906DynamicVL("riscv-c906-dynamic-vl", cl::Hidden,
++                                   cl::init(true));
+ static cl::opt<bool>
+     C906Auto("riscv-c906-auto-lmul", cl::Hidden, cl::init(false),
+              cl::desc("Estimate C906 fixed vector width from IR"));
+@@ -353,6 +355,19 @@ bool c906UseShortTail(const Function &F) {
+         if (auto *S = dyn_cast<StoreInst>(&I)) {
+           ++Stores;
+           auto *Op = dyn_cast<BinaryOperator>(S->getValueOperand());
++          // Leave one scalar remainder for the bounded AVL transform.
++          // The post-LV pass independently checks all edges and aliases.
++          if (C906DynamicVL && M == 4 && !C906LMUL.getNumOccurrences() && Op &&
++              (Op->getType()->isIntegerTy(8) || Op->getType()->isIntegerTy(16)) &&
++              is_contained({Instruction::Add, Instruction::Sub, Instruction::And,
++                            Instruction::Or, Instruction::Xor}, Op->getOpcode())) {
++            auto *A = dyn_cast<LoadInst>(Op->getOperand(0));
++            auto *B = dyn_cast<LoadInst>(Op->getOperand(1));
++            auto *D = dyn_cast<Argument>(getUnderlyingObject(S->getPointerOperand()));
++            if (A && B && D && D->hasNoAliasAttr() && c906ForwardStream(*A, *S) &&
++                c906ForwardStream(*B, *S))
++              return false;
++          }
+           Narrow = S->isSimple() && Op &&
+                    (Op->getType()->isIntegerTy(8) ||
+                     Op->getType()->isIntegerTy(16)) &&

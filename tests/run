@@ -104,7 +104,11 @@ for cap in auto 2; do
   "$cc" "${isa[@]}" "${xt[@]}" -O3 "${flags[@]}" -S "$d/auto-lmul.c" -o auto-lmul.s
   groups() { sed -n "/^$1:/,/^\.Lfunc_end/p" auto-lmul.s | awk '/th.vsetvli/{print $4 $5}'; }
   if [[ $cap == auto ]]; then
-    test "$(groups bytes)" = $'e8,m4\ne8,m1'
+    test "$(groups bytes)" = $'e8,m4\ne8,m1\ne8,m4'
+    sed -n '/^bytes:/,/^\.Lfunc_end/p' auto-lmul.s >bytes.s
+    for m in 1 4; do
+      grep -Eq "th\.vsetvli[[:space:]]+zero, [ast][0-9]+, e8, m$m" bytes.s
+    done
     test "$(groups words)" = 'e32,m4'
     test "$(groups widen)" = 'e16,m8'
     test "$(groups fold)" = $'e16,m4\ne32,m8'

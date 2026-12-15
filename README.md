@@ -78,9 +78,11 @@ values. For simple widening arithmetic the pressure heuristic stops at m2
 so LLVM can still maximize bandwidth. Selects and calls that may expand
 per lane, including integer absolute value, keep the lower limit of m1.
 Annotations, integer min/max and saturating add/subtract retain the
-widening policy. The smaller epilogue group is considered in single-loop
-functions for simple byte and halfword binary streams. This favors long
-runs at a code size and short-run cost.
+widening policy. For simple byte and halfword add, subtract, AND, OR
+and XOR loops with a noalias destination, the m4 body can use one
+bounded remainder. The compiler chooses m1 when the remainder fits
+one register and m4 otherwise. Each branch uses an explicit active
+length. Disable with `-mllvm -riscv-c906-dynamic-vl=false`.
 An explicit LMUL cap still applies. Supply the option to the linker as
 well for ThinLTO.
 
