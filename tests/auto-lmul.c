@@ -84,3 +84,26 @@ void offset(B *restrict d, const B *a, const B *b, U n) {
   for (U i = 0; i < n; ++i)
     d[i] = a[i] ^ b[i];
 }
+
+void swap32(U *restrict d, const U *a, U n) {
+  for (U i = 0; i < n; ++i)
+    d[i] = __builtin_bswap32(a[i]);
+}
+
+void hinted(U *restrict d, const B *a, const B *b, U n) {
+#pragma clang loop vectorize(enable)
+  for (U i = 0; i < n; ++i)
+    d[i] = (B)(a[i] + b[i]);
+}
+
+void both(U *restrict d, const B *a, const B *b, U n, U m) {
+  for (U i = 0; i < n; ++i)
+    d[i] = (B)(a[i] + b[i]);
+  for (U i = 0; i < m; ++i)
+    d[i] ^= b[i];
+}
+
+void load8(U *restrict d, const B *a, U n) {
+  for (U i = 0; i < n; ++i)
+    d[i] = a[i];
+}
