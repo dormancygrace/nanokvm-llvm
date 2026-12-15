@@ -463,6 +463,16 @@ for vf in auto 8 16 32; do
     if grep -Fq 'th.vf' part.dump; then exit 1; fi
   done
   check_no_zfh casts.o
+  if [[ $vf == auto ]]; then
+    riscv64-linux-gnu-gcc -march=rv64gc -O2 -ffreestanding -DORACLE -DCHECK_TAIL \
+      -c "$d/half-casts.c" -o tail-ref.o
+    "$ld" -static start.o tail-ref.o casts.o hfrt.o -o casts-tail
+    "$emu" -cpu c906fdv ./casts-tail
+    for name in widen narrow; do
+      sed -n "/<$name>:/,/^$/p" casts.dump >part.dump
+      grep -Eq 'th\.vsetvli[[:space:]]+zero, [ast][0-9]+, e32, m2' part.dump
+    done
+  fi
   "$ld" -static start.o casts-ref.o casts.o hfrt.o -o "casts-$vf"
   "$emu" -cpu c906fdv "./casts-$vf"
 done

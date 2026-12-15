@@ -353,7 +353,11 @@ link time. With LLVM 23.1.7 avoid combining `-ffp-model=strict` and
 Upstream RISC-V legalization rejects constrained half arithmetic in this
 configuration even with the vector option disabled.
 
-A scalar remainder may still call `__extendhfsf2` and `__truncsfhf2`. Use
+For simple noalias loops the vectorizer's bounded scalar remainder can
+use e16,m1 for up to seven active elements. FP32 loads and stores use
+e32,m2 with the same active length. Arithmetic, signs and conversions
+share the full loop's rounding rules. Other shapes, including wider
+remainders, may still call `__extendhfsf2` and `__truncsfhf2`. Use
 libraries built for the board. Some cross libgcc builds require standard V.
 For freestanding LP64D code, extract `compiler-rt/lib/builtins` from the
 matching LLVM source archive and run

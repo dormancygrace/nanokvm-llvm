@@ -96,6 +96,21 @@ int main(void) {
     wide.u[i] = input[i % 9];
   U frm;
   for (U mode = 0; mode < 2; ++mode) {
+#ifdef CHECK_TAIL
+    // The last active lane is followed by a sentinel for each tail size.
+    for (U n = 1; n < 16; ++n) {
+      d.u[n] = 0x55aa;
+      asm volatile("fsrm %0" : : "r"(mode) : "memory");
+      narrow(d.h, wide.f, 0, n);
+      asm volatile("frrm %0; fsrmi 0" : "=r"(frm) : : "memory");
+      if (frm != mode || d.u[n] != 0x55aa)
+        return 14;
+      for (U i = 0; i < n; ++i)
+        if (i % 9 == 8 ? (d.u[i] & 0x7e00) != 0x7e00
+                       : d.u[i] != expected[mode][i % 9])
+          return 15;
+    }
+#endif
     // Probe the dynamic rounding mode of the emitted vfncvt on full groups.
     asm volatile("fsrm %0" : : "r"(mode) : "memory");
     narrow(d.h, wide.f, 0, 288);
