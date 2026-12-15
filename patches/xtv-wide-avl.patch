@@ -1,0 +1,426 @@
+diff --git a/llvm/include/llvm/IR/IntrinsicsXTV.td b/llvm/include/llvm/IR/IntrinsicsXTV.td
+index b72ed1c..c2fe338 100644
+--- a/llvm/include/llvm/IR/IntrinsicsXTV.td
++++ b/llvm/include/llvm/IR/IntrinsicsXTV.td
+@@ -352,3 +352,55 @@ def int_xtheadvector_vext_fold : Intrinsic<[llvm_i64_ty],
+     [llvm_anyvector_ty, llvm_i64_ty, llvm_i64_ty],
+     [IntrHasSideEffects, ImmArg<ArgIndex<2>>, IntrNoMem]>;
+ }
++let TargetPrefix = "xtheadvector" in
++def int_xtheadvector_vsadd_vv_m4_avl : Intrinsic<[LLVMType<nxv32i8>],
++    [LLVMType<nxv32i8>, LLVMType<nxv32i8>, llvm_i64_ty, llvm_i64_ty],
++    [IntrHasSideEffects, ImmArg<ArgIndex<3>>, IntrNoMem]>;
++let TargetPrefix = "xtheadvector" in
++def int_xtheadvector_vsaddu_vv_m4_avl : Intrinsic<[LLVMType<nxv32i8>],
++    [LLVMType<nxv32i8>, LLVMType<nxv32i8>, llvm_i64_ty, llvm_i64_ty],
++    [IntrHasSideEffects, ImmArg<ArgIndex<3>>, IntrNoMem]>;
++let TargetPrefix = "xtheadvector" in
++def int_xtheadvector_vssub_vv_m4_avl : Intrinsic<[LLVMType<nxv32i8>],
++    [LLVMType<nxv32i8>, LLVMType<nxv32i8>, llvm_i64_ty, llvm_i64_ty],
++    [IntrHasSideEffects, ImmArg<ArgIndex<3>>, IntrNoMem]>;
++let TargetPrefix = "xtheadvector" in
++def int_xtheadvector_vssubu_vv_m4_avl : Intrinsic<[LLVMType<nxv32i8>],
++    [LLVMType<nxv32i8>, LLVMType<nxv32i8>, llvm_i64_ty, llvm_i64_ty],
++    [IntrHasSideEffects, ImmArg<ArgIndex<3>>, IntrNoMem]>;
++let TargetPrefix = "xtheadvector" in
++def int_xtheadvector_vlbu_v_m4_avl : Intrinsic<[LLVMType<nxv32i8>],
++    [llvm_ptr_ty, llvm_i64_ty, llvm_i64_ty],
++    [IntrHasSideEffects, ImmArg<ArgIndex<2>>, IntrArgMemOnly, IntrReadMem]>;
++let TargetPrefix = "xtheadvector" in
++def int_xtheadvector_vlxbu_v_m4_avl : Intrinsic<[LLVMType<nxv32i8>],
++    [llvm_ptr_ty, LLVMType<nxv32i8>, llvm_i64_ty, llvm_i64_ty],
++    [IntrHasSideEffects, ImmArg<ArgIndex<3>>, IntrArgMemOnly, IntrReadMem]>;
++let TargetPrefix = "xtheadvector" in
++def int_xtheadvector_vsb_v_m4_avl : Intrinsic<[],
++    [LLVMType<nxv32i8>, llvm_ptr_ty, llvm_i64_ty, llvm_i64_ty],
++    [IntrHasSideEffects, ImmArg<ArgIndex<3>>, IntrArgMemOnly, IntrWriteMem]>;
++let TargetPrefix = "xtheadvector" in
++def int_xtheadvector_vadd_vx_m4_avl : Intrinsic<[LLVMType<nxv32i8>],
++    [LLVMType<nxv32i8>, llvm_i64_ty, llvm_i64_ty, llvm_i64_ty],
++    [IntrHasSideEffects, ImmArg<ArgIndex<3>>, IntrNoMem]>;
++let TargetPrefix = "xtheadvector" in
++def int_xtheadvector_vsub_vx_m4_avl : Intrinsic<[LLVMType<nxv32i8>],
++    [LLVMType<nxv32i8>, llvm_i64_ty, llvm_i64_ty, llvm_i64_ty],
++    [IntrHasSideEffects, ImmArg<ArgIndex<3>>, IntrNoMem]>;
++let TargetPrefix = "xtheadvector" in
++def int_xtheadvector_vand_vx_m4_avl : Intrinsic<[LLVMType<nxv32i8>],
++    [LLVMType<nxv32i8>, llvm_i64_ty, llvm_i64_ty, llvm_i64_ty],
++    [IntrHasSideEffects, ImmArg<ArgIndex<3>>, IntrNoMem]>;
++let TargetPrefix = "xtheadvector" in
++def int_xtheadvector_vor_vx_m4_avl : Intrinsic<[LLVMType<nxv32i8>],
++    [LLVMType<nxv32i8>, llvm_i64_ty, llvm_i64_ty, llvm_i64_ty],
++    [IntrHasSideEffects, ImmArg<ArgIndex<3>>, IntrNoMem]>;
++let TargetPrefix = "xtheadvector" in
++def int_xtheadvector_vxor_vx_m4_avl : Intrinsic<[LLVMType<nxv32i8>],
++    [LLVMType<nxv32i8>, llvm_i64_ty, llvm_i64_ty, llvm_i64_ty],
++    [IntrHasSideEffects, ImmArg<ArgIndex<3>>, IntrNoMem]>;
++let TargetPrefix = "xtheadvector" in
++def int_xtheadvector_vmul_vx_m4_avl : Intrinsic<[LLVMType<nxv32i8>],
++    [LLVMType<nxv32i8>, llvm_i64_ty, llvm_i64_ty, llvm_i64_ty],
++    [IntrHasSideEffects, ImmArg<ArgIndex<3>>, IntrNoMem]>;
+diff --git a/llvm/lib/Target/RISCV/RISCVISelDAGToDAG.cpp b/llvm/lib/Target/RISCV/RISCVISelDAGToDAG.cpp
+index 1ca5d50..5c93224 100644
+--- a/llvm/lib/Target/RISCV/RISCVISelDAGToDAG.cpp
++++ b/llvm/lib/Target/RISCV/RISCVISelDAGToDAG.cpp
+@@ -1116,7 +1116,7 @@ void RISCVDAGToDAGISel::Select(SDNode *Node) {
+ 
+   if (Opcode == ISD::INTRINSIC_W_CHAIN || Opcode == ISD::INTRINSIC_VOID) {
+     unsigned ID = Node->getConstantOperandVal(1);
+-    if (ID >= Intrinsic::xtheadvector_vadd_vi && ID <= Intrinsic::xtheadvector_vxor_vx_m2_avl) {
++    if (ID >= Intrinsic::xtheadvector_vadd_vi && ID <= Intrinsic::xtheadvector_vxor_vx_m4_avl) {
+       if (!Subtarget->is64Bit() || !useC906V071(*Subtarget))
+         report_fatal_error("XTheadVector instruction without RV64 XTheadVector");
+       unsigned Last=Node->getNumOperands()-1;
+@@ -1352,6 +1352,76 @@ void RISCVDAGToDAGISel::Select(SDNode *Node) {
+               : Group == 2 ? RISCV::PseudoXTV_VEXT_FOLD_M4
+                            : RISCV::PseudoXTV_VEXT_FOLD_M8;
+         break;
++      case Intrinsic::xtheadvector_vsadd_vv_m4_avl:
++        WideAVL = true;
++        AVL = RISCV::PseudoXTV_VSADD_VV_M4_AVL;
++        break;
++      case Intrinsic::xtheadvector_vsaddu_vv_m4_avl:
++        WideAVL = true;
++        AVL = RISCV::PseudoXTV_VSADDU_VV_M4_AVL;
++        break;
++      case Intrinsic::xtheadvector_vssub_vv_m4_avl:
++        WideAVL = true;
++        AVL = RISCV::PseudoXTV_VSSUB_VV_M4_AVL;
++        break;
++      case Intrinsic::xtheadvector_vssubu_vv_m4_avl:
++        WideAVL = true;
++        AVL = RISCV::PseudoXTV_VSSUBU_VV_M4_AVL;
++        break;
++      case Intrinsic::xtheadvector_vlbu_v_m4_avl:
++        if (Type != 6)
++          report_fatal_error("invalid XTheadVector vlbu_v_m4 configuration");
++        WideAVL = true;
++        AVL = RISCV::PseudoXTV_VLBU_V_M4_AVL;
++        break;
++      case Intrinsic::xtheadvector_vlxbu_v_m4_avl:
++        if (Type != 6)
++          report_fatal_error("invalid XTheadVector vlxbu_v_m4 configuration");
++        WideAVL = true;
++        AVL = RISCV::PseudoXTV_VLXBU_V_M4_AVL;
++        break;
++      case Intrinsic::xtheadvector_vsb_v_m4_avl:
++        if (Type != 6)
++          report_fatal_error("invalid XTheadVector vsb_v_m4 configuration");
++        WideAVL = true;
++        AVL = RISCV::PseudoXTV_VSB_V_M4_AVL;
++        break;
++      case Intrinsic::xtheadvector_vadd_vx_m4_avl:
++        if (Type != 6)
++          report_fatal_error("invalid XTheadVector vadd_vx_m4 configuration");
++        WideAVL = true;
++        AVL = RISCV::PseudoXTV_VADD_VX_M4_AVL;
++        break;
++      case Intrinsic::xtheadvector_vsub_vx_m4_avl:
++        if (Type != 6)
++          report_fatal_error("invalid XTheadVector vsub_vx_m4 configuration");
++        WideAVL = true;
++        AVL = RISCV::PseudoXTV_VSUB_VX_M4_AVL;
++        break;
++      case Intrinsic::xtheadvector_vand_vx_m4_avl:
++        if (Type != 6)
++          report_fatal_error("invalid XTheadVector vand_vx_m4 configuration");
++        WideAVL = true;
++        AVL = RISCV::PseudoXTV_VAND_VX_M4_AVL;
++        break;
++      case Intrinsic::xtheadvector_vor_vx_m4_avl:
++        if (Type != 6)
++          report_fatal_error("invalid XTheadVector vor_vx_m4 configuration");
++        WideAVL = true;
++        AVL = RISCV::PseudoXTV_VOR_VX_M4_AVL;
++        break;
++      case Intrinsic::xtheadvector_vxor_vx_m4_avl:
++        if (Type != 6)
++          report_fatal_error("invalid XTheadVector vxor_vx_m4 configuration");
++        WideAVL = true;
++        AVL = RISCV::PseudoXTV_VXOR_VX_M4_AVL;
++        break;
++      case Intrinsic::xtheadvector_vmul_vx_m4_avl:
++        if (Type != 6)
++          report_fatal_error("invalid XTheadVector vmul_vx_m4 configuration");
++        WideAVL = true;
++        AVL = RISCV::PseudoXTV_VMUL_VX_M4_AVL;
++        break;
+       case Intrinsic::xtheadvector_vle_m4_avl:
+         AVL = RISCV::PseudoXTV_VLE_M4_AVL;
+         WideAVL = true;
+@@ -1475,7 +1545,7 @@ void RISCVDAGToDAGISel::Select(SDNode *Node) {
+                             Node->getOperand(2).getValueType() : Node->getValueType(0)) !=
+                           (Group == 0 ? MVT::nxv8i8 : Group == 2 ? MVT::nxv32i8 : MVT::nxv64i8))
+                    : PairAVL ? Type != 5
+-                   : WideAVL ? (Type != 2 && Type != 6) : (Group || Type > 8))
++                   : WideAVL ? (Type != 2 && Type != 6 && Type != 10) : (Group || Type > 8))
+           report_fatal_error("invalid XTheadVector AVL type");
+         SmallVector<SDValue> Args;
+         for (unsigned I = 2; I != Last; ++I)
+diff --git a/llvm/lib/Target/RISCV/RISCVXTVExpand.h b/llvm/lib/Target/RISCV/RISCVXTVExpand.h
+index b73218b..0fc2bd6 100644
+--- a/llvm/lib/Target/RISCV/RISCVXTVExpand.h
++++ b/llvm/lib/Target/RISCV/RISCVXTVExpand.h
+@@ -643,6 +643,19 @@ public:
+           Dynamic = true;
+           Real = RISCV::TH_VEXT_X_V;
+           break;
++          XTV_AVL(VSADD_VV_M4, VSADD_VV)
++          XTV_AVL(VSADDU_VV_M4, VSADDU_VV)
++          XTV_AVL(VSSUB_VV_M4, VSSUB_VV)
++          XTV_AVL(VSSUBU_VV_M4, VSSUBU_VV)
++          XTV_AVL(VLBU_V_M4, VLBU_V)
++          XTV_AVL(VLXBU_V_M4, VLXBU_V)
++          XTV_AVL(VSB_V_M4, VSB_V)
++          XTV_AVL(VADD_VX_M4, VADD_VX)
++          XTV_AVL(VSUB_VX_M4, VSUB_VX)
++          XTV_AVL(VAND_VX_M4, VAND_VX)
++          XTV_AVL(VOR_VX_M4, VOR_VX)
++          XTV_AVL(VXOR_VX_M4, VXOR_VX)
++          XTV_AVL(VMUL_VX_M4, VMUL_VX)
+ #undef XTV_AVL
+ #define XTV(OP, NAME, K)                                                       \
+   case RISCV::PseudoXTV_##OP##_M1:                                             \
+diff --git a/llvm/lib/Target/RISCV/RISCVXTVFixed.h b/llvm/lib/Target/RISCV/RISCVXTVFixed.h
+index 9dd63bf..1c3fd60 100644
+--- a/llvm/lib/Target/RISCV/RISCVXTVFixed.h
++++ b/llvm/lib/Target/RISCV/RISCVXTVFixed.h
+@@ -263,8 +263,15 @@ static bool stripTail(Loop &L, StoreInst &S, const C906Tail &P,
+     return false;
+   auto *End = Cmp->getOperand(1);
+   const DataLayout &DL = S.getModule()->getDataLayout();
+-  if (!boundedRemainder(Start, End, (P.Wide ? 512 : 128) / E, DL))
+-    return false;
++  // Use the smallest existing group if it covers every incoming edge.
++  // Table offsets are zero-extended, so e16,m4 holds 32 byte indices.
++  bool WideMap = false;
++  if (!boundedRemainder(Start, End, (P.Wide ? 512 : 128) / E, DL)) {
++    if (!C906Auto || !Map || (!Map->First && !Map->Table) ||
++        !boundedRemainder(Start, End, Map->Table ? 32 : 512 / E, DL))
++      return false;
++    WideMap = true;
++  }
+   auto base = [&](Value *Ptr, Type *MemTy) -> Argument * {
+     auto *G = dyn_cast<GetElementPtrInst>(Ptr);
+     if (!G || !G->getSourceElementType()->isSized() ||
+@@ -314,7 +321,7 @@ static bool stripTail(Loop &L, StoreInst &S, const C906Tail &P,
+     return false;
+   if (Map) {
+     IRBuilder<> B(Jump);
+-    Map->emit(B, Dst, Start, B.CreateSub(End, Start));
++    Map->emit(B, Dst, Start, B.CreateSub(End, Start), WideMap);
+     B.CreateBr(Exit);
+     Jump->eraseFromParent();
+     for (auto &Phi : Exit->phis())
+diff --git a/llvm/lib/Target/RISCV/RISCVXTVMedia.h b/llvm/lib/Target/RISCV/RISCVXTVMedia.h
+index ab1717e..5724f43 100644
+--- a/llvm/lib/Target/RISCV/RISCVXTVMedia.h
++++ b/llvm/lib/Target/RISCV/RISCVXTVMedia.h
+@@ -139,23 +139,44 @@ struct C906Map {
+     return true;
+   }
+ 
+-  void emitSat(IRBuilder<> &B, Argument *Dst, Value *Start, Value *AVL) const {
++  static Intrinsic::ID wideSat(Intrinsic::ID ID) {
++    using namespace Intrinsic;
++    switch (ID) {
++    case xtheadvector_vsadd_vv_avl:
++      return xtheadvector_vsadd_vv_m4_avl;
++    case xtheadvector_vsaddu_vv_avl:
++      return xtheadvector_vsaddu_vv_m4_avl;
++    case xtheadvector_vssub_vv_avl:
++      return xtheadvector_vssub_vv_m4_avl;
++    case xtheadvector_vssubu_vv_avl:
++      return xtheadvector_vssubu_vv_m4_avl;
++    default:
++      llvm_unreachable("unexpected partial group operation");
++    }
++  }
++
++  void emitSat(IRBuilder<> &B, Argument *Dst, Value *Start, Value *AVL,
++               bool Wide) const {
+     using namespace Intrinsic;
+     Type *T = Inputs[0]->getType();
+-    auto *Mode = B.getInt64(Log2_32(T->getIntegerBitWidth() / 8) << 2);
++    auto *Mode = B.getInt64((Log2_32(T->getIntegerBitWidth() / 8) << 2) |
++                            (Wide ? 2 : 0));
+     auto load = [&](Argument *A) {
+-      return B.CreateIntrinsic(xtheadvector_vle_avl, {},
+-                               {B.CreateGEP(T, A, Start), AVL, Mode});
++      return B.CreateIntrinsic(Wide ? xtheadvector_vle_m4_avl
++                                    : xtheadvector_vle_avl,
++                               {}, {B.CreateGEP(T, A, Start), AVL, Mode});
+     };
+     auto *X = load(Src), *Y = load(Other);
+-    Value *V = B.CreateIntrinsic(First, {}, {X, Y, AVL, Mode});
++    Value *V =
++        B.CreateIntrinsic(Wide ? wideSat(First) : First, {}, {X, Y, AVL, Mode});
+     if (Second) {
+       Value *R = ReuseFirst ? X : Y;
+       if (Reverse)
+         std::swap(V, R);
+-      V = B.CreateIntrinsic(Second, {}, {V, R, AVL, Mode});
++      V = B.CreateIntrinsic(Wide ? wideSat(Second) : Second, {},
++                            {V, R, AVL, Mode});
+     }
+-    B.CreateIntrinsic(xtheadvector_vse_avl, {},
++    B.CreateIntrinsic(Wide ? xtheadvector_vse_m4_avl : xtheadvector_vse_avl, {},
+                       {V, B.CreateGEP(T, Dst, Start), AVL, Mode});
+   }
+ 
+@@ -218,19 +239,44 @@ struct C906Map {
+     return true;
+   }
+ 
+-  void emitLookup(IRBuilder<> &B, Argument *Dst, Value *Start,
+-                  Value *AVL) const {
++  static Intrinsic::ID wideLookup(Intrinsic::ID ID) {
++    using namespace Intrinsic;
++    switch (ID) {
++    case xtheadvector_vadd_vx_m2_avl:
++      return xtheadvector_vadd_vx_m4_avl;
++    case xtheadvector_vsub_vx_m2_avl:
++      return xtheadvector_vsub_vx_m4_avl;
++    case xtheadvector_vand_vx_m2_avl:
++      return xtheadvector_vand_vx_m4_avl;
++    case xtheadvector_vor_vx_m2_avl:
++      return xtheadvector_vor_vx_m4_avl;
++    case xtheadvector_vxor_vx_m2_avl:
++      return xtheadvector_vxor_vx_m4_avl;
++    case xtheadvector_vmul_vx_m2_avl:
++      return xtheadvector_vmul_vx_m4_avl;
++    default:
++      llvm_unreachable("unexpected partial group operation");
++    }
++  }
++
++  void emitLookup(IRBuilder<> &B, Argument *Dst, Value *Start, Value *AVL,
++                  bool Wide) const {
+     using namespace Intrinsic;
+-    auto *Mode = B.getInt64(5);
++    auto *Mode = B.getInt64(Wide ? 6 : 5);
+     auto ptr = [&](Value *P) { return B.CreateGEP(B.getInt8Ty(), P, Start); };
+-    auto *Ix = B.CreateIntrinsic(xtheadvector_vlbu_v_m2_avl, {},
+-                                 {ptr(Src), AVL, Mode});
+-    Value *V = B.CreateIntrinsic(xtheadvector_vlxbu_v_m2_avl, {},
+-                                 {Table, Ix, AVL, Mode});
++    auto *Ix = B.CreateIntrinsic(Wide ? xtheadvector_vlbu_v_m4_avl
++                                      : xtheadvector_vlbu_v_m2_avl,
++                                 {}, {ptr(Src), AVL, Mode});
++    Value *V = B.CreateIntrinsic(Wide ? xtheadvector_vlxbu_v_m4_avl
++                                      : xtheadvector_vlxbu_v_m2_avl,
++                                 {}, {Table, Ix, AVL, Mode});
+     if (Math)
+       V = B.CreateIntrinsic(
+-          Math, {}, {V, B.CreateZExt(Scalar, B.getInt64Ty()), AVL, Mode});
+-    B.CreateIntrinsic(xtheadvector_vsb_v_m2_avl, {}, {V, ptr(Dst), AVL, Mode});
++          Wide ? wideLookup(Math) : Math, {},
++          {V, B.CreateZExt(Scalar, B.getInt64Ty()), AVL, Mode});
++    B.CreateIntrinsic(Wide ? xtheadvector_vsb_v_m4_avl
++                           : xtheadvector_vsb_v_m2_avl,
++                      {}, {V, ptr(Dst), AVL, Mode});
+   }
+ 
+   bool match(StoreInst &S, PHINode *IV) {
+@@ -251,12 +297,13 @@ struct C906Map {
+            allowC906Segments(8, Fields);
+   }
+ 
+-  void emit(IRBuilder<> &B, Argument *Dst, Value *Start, Value *AVL) const {
++  void emit(IRBuilder<> &B, Argument *Dst, Value *Start, Value *AVL,
++            bool Wide) const {
+     using namespace Intrinsic;
+     if (Table)
+-      return emitLookup(B, Dst, Start, AVL);
++      return emitLookup(B, Dst, Start, AVL, Wide);
+     if (First)
+-      return emitSat(B, Dst, Start, AVL);
++      return emitSat(B, Dst, Start, AVL, Wide);
+     auto *Byte = B.getInt8Ty();
+     auto *Out = B.CreateGEP(Byte, Dst, Start);
+     auto *Mode = B.getInt64(0);
+diff --git a/llvm/lib/Target/RISCV/RISCVXTVPseudos.td b/llvm/lib/Target/RISCV/RISCVXTVPseudos.td
+index 3e773f6..36e1cd5 100644
+--- a/llvm/lib/Target/RISCV/RISCVXTVPseudos.td
++++ b/llvm/lib/Target/RISCV/RISCVXTVPseudos.td
+@@ -1682,3 +1682,55 @@ foreach m = [1, 4, 8] in {
+         (ins RC:$src, GPRNoX0:$avl, uimm5:$vtype), []>, Sched<[WriteVMovXS]>;
+   }
+ }
++let hasSideEffects = 1, mayLoad = 0, mayStore = 0 in
++def PseudoXTV_VSADD_VV_M4_AVL : Pseudo<(outs VRM4NoV0:$dst),
++    (ins VRM4NoV0:$s0, VRM4NoV0:$s1, GPRNoX0:$avl, uimm5:$vtype), []>,
++    Sched<[WriteVIALUV_M4]>;
++let hasSideEffects = 1, mayLoad = 0, mayStore = 0 in
++def PseudoXTV_VSADDU_VV_M4_AVL : Pseudo<(outs VRM4NoV0:$dst),
++    (ins VRM4NoV0:$s0, VRM4NoV0:$s1, GPRNoX0:$avl, uimm5:$vtype), []>,
++    Sched<[WriteVIALUV_M4]>;
++let hasSideEffects = 1, mayLoad = 0, mayStore = 0 in
++def PseudoXTV_VSSUB_VV_M4_AVL : Pseudo<(outs VRM4NoV0:$dst),
++    (ins VRM4NoV0:$s0, VRM4NoV0:$s1, GPRNoX0:$avl, uimm5:$vtype), []>,
++    Sched<[WriteVIALUV_M4]>;
++let hasSideEffects = 1, mayLoad = 0, mayStore = 0 in
++def PseudoXTV_VSSUBU_VV_M4_AVL : Pseudo<(outs VRM4NoV0:$dst),
++    (ins VRM4NoV0:$s0, VRM4NoV0:$s1, GPRNoX0:$avl, uimm5:$vtype), []>,
++    Sched<[WriteVIALUV_M4]>;
++let hasSideEffects = 1, mayLoad = 1, mayStore = 0 in
++def PseudoXTV_VLBU_V_M4_AVL : Pseudo<(outs VRM4NoV0:$dst),
++    (ins GPR:$s0, GPRNoX0:$avl, uimm5:$vtype), []>,
++    Sched<[WriteVLD4R]>;
++let hasSideEffects = 1, mayLoad = 1, mayStore = 0, Constraints = "@earlyclobber $dst" in
++def PseudoXTV_VLXBU_V_M4_AVL : Pseudo<(outs VRM4NoV0:$dst),
++    (ins GPR:$s0, VRM4NoV0:$s1, GPRNoX0:$avl, uimm5:$vtype), []>,
++    Sched<[WriteVLDUX32_M4]>;
++let hasSideEffects = 1, mayLoad = 0, mayStore = 1 in
++def PseudoXTV_VSB_V_M4_AVL : Pseudo<(outs),
++    (ins VRM4NoV0:$s0, GPR:$s1, GPRNoX0:$avl, uimm5:$vtype), []>,
++    Sched<[WriteVST4R]>;
++let hasSideEffects = 1, mayLoad = 0, mayStore = 0 in
++def PseudoXTV_VADD_VX_M4_AVL : Pseudo<(outs VRM4NoV0:$dst),
++    (ins VRM4NoV0:$s0, GPR:$s1, GPRNoX0:$avl, uimm5:$vtype), []>,
++    Sched<[WriteVIALUV_M4]>;
++let hasSideEffects = 1, mayLoad = 0, mayStore = 0 in
++def PseudoXTV_VSUB_VX_M4_AVL : Pseudo<(outs VRM4NoV0:$dst),
++    (ins VRM4NoV0:$s0, GPR:$s1, GPRNoX0:$avl, uimm5:$vtype), []>,
++    Sched<[WriteVIALUV_M4]>;
++let hasSideEffects = 1, mayLoad = 0, mayStore = 0 in
++def PseudoXTV_VAND_VX_M4_AVL : Pseudo<(outs VRM4NoV0:$dst),
++    (ins VRM4NoV0:$s0, GPR:$s1, GPRNoX0:$avl, uimm5:$vtype), []>,
++    Sched<[WriteVIALUV_M4]>;
++let hasSideEffects = 1, mayLoad = 0, mayStore = 0 in
++def PseudoXTV_VOR_VX_M4_AVL : Pseudo<(outs VRM4NoV0:$dst),
++    (ins VRM4NoV0:$s0, GPR:$s1, GPRNoX0:$avl, uimm5:$vtype), []>,
++    Sched<[WriteVIALUV_M4]>;
++let hasSideEffects = 1, mayLoad = 0, mayStore = 0 in
++def PseudoXTV_VXOR_VX_M4_AVL : Pseudo<(outs VRM4NoV0:$dst),
++    (ins VRM4NoV0:$s0, GPR:$s1, GPRNoX0:$avl, uimm5:$vtype), []>,
++    Sched<[WriteVIALUV_M4]>;
++let hasSideEffects = 1, mayLoad = 0, mayStore = 0 in
++def PseudoXTV_VMUL_VX_M4_AVL : Pseudo<(outs VRM4NoV0:$dst),
++    (ins VRM4NoV0:$s0, GPR:$s1, GPRNoX0:$avl, uimm5:$vtype), []>,
++    Sched<[WriteVIMulX_M4]>;
+diff --git a/llvm/lib/Target/RISCV/RISCVXTheadVector071.h b/llvm/lib/Target/RISCV/RISCVXTheadVector071.h
+index c52fa96..5357ee2 100644
+--- a/llvm/lib/Target/RISCV/RISCVXTheadVector071.h
++++ b/llvm/lib/Target/RISCV/RISCVXTheadVector071.h
+@@ -525,8 +525,19 @@ bool c906UseShortTail(const Function &F) {
+     for (const Instruction &I : B) {
+       if (const auto *S = dyn_cast<StoreInst>(&I))
+         if (S->isSimple() && S->getValueOperand()->getType()->isIntegerTy(8) &&
+-            isa<LoadInst>(S->getValueOperand()))
++            isa<LoadInst>(S->getValueOperand())) {
++          // A byte lookup can finish directly in e16,m4. A second LV
++          // epilogue would hide its bounded scalar tail.
++          auto *Read = cast<LoadInst>(S->getValueOperand());
++          auto *G = dyn_cast<GetElementPtrInst>(Read->getPointerOperand());
++          auto *D = dyn_cast<GetElementPtrInst>(S->getPointerOperand());
++          auto *Out = D ? dyn_cast<Argument>(D->getPointerOperand()) : nullptr;
++          if (C906DynamicVL && !C906LMUL.getNumOccurrences() &&
++              !C906Indexed.getNumOccurrences() && Out && Out->hasNoAliasAttr() &&
++              G && G->getPointerOperand() != Out && allowC906Index(*G))
++            continue;
+           return true;
++        }
+       if (const auto *C = dyn_cast<IntrinsicInst>(&I))
+         if (C->getIntrinsicID() == Intrinsic::fshl ||
+             C->getIntrinsicID() == Intrinsic::fshr)
