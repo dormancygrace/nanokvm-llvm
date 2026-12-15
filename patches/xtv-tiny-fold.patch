@@ -1,8 +1,8 @@
 diff --git a/llvm/lib/Target/RISCV/RISCVXTVFold.h b/llvm/lib/Target/RISCV/RISCVXTVFold.h
-index e257afc..5b57172 100644
+index e257afc..24837a8 100644
 --- a/llvm/lib/Target/RISCV/RISCVXTVFold.h
 +++ b/llvm/lib/Target/RISCV/RISCVXTVFold.h
-@@ -213,6 +213,87 @@ static bool foldByteTail(Loop &L) {
+@@ -213,6 +213,95 @@ static bool foldByteTail(Loop &L) {
          return false;
      }
    }
@@ -10,6 +10,14 @@ index e257afc..5b57172 100644
 +  // a remainder, still runs the exact same dispatch as before.
 +  auto *Seed = dyn_cast<PHINode>(Sum->getIncomingValueForBlock(Pre));
 +  if (Seed && Seed->getParent() == Pre && &*Pre->getFirstNonPHIIt() == Jump &&
++      // The tiny path skips Pre. Its PHIs must not supply values used
++      // after the loop, even by non-PHI instructions in the exit block.
++      llvm::all_of(Pre->phis(), [BB](PHINode &P) {
++        return llvm::all_of(P.users(), [BB](User *U) {
++          auto *I = dyn_cast<Instruction>(U);
++          return I && I->getParent() == BB;
++        });
++      }) &&
 +      llvm::all_of(Exit->phis(), [&](PHINode &P) {
 +        auto *V = P.getIncomingValueForBlock(BB);
 +        return V == Add || isa<Constant, Argument>(V);

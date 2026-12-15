@@ -14,7 +14,7 @@ index 06f8589..3a83ff2 100644
          Changed = true;
          continue;
 diff --git a/llvm/lib/Target/RISCV/RISCVXTVFold.h b/llvm/lib/Target/RISCV/RISCVXTVFold.h
-index 5b57172..000d5f4 100644
+index 24837a8..b133b06 100644
 --- a/llvm/lib/Target/RISCV/RISCVXTVFold.h
 +++ b/llvm/lib/Target/RISCV/RISCVXTVFold.h
 @@ -7,6 +7,12 @@
