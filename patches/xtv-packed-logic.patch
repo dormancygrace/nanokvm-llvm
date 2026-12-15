@@ -1,0 +1,62 @@
+diff --git a/llvm/lib/Target/RISCV/RISCVXTVFixed.h b/llvm/lib/Target/RISCV/RISCVXTVFixed.h
+index 92ee025..8c183f5 100644
+--- a/llvm/lib/Target/RISCV/RISCVXTVFixed.h
++++ b/llvm/lib/Target/RISCV/RISCVXTVFixed.h
+@@ -178,7 +178,7 @@ static std::optional<C906Tail> binaryTail(StoreInst &S) {
+   auto *Op = dyn_cast<BinaryOperator>(S.getValueOperand());
+   if (!Op || !S.isSimple() || C906LMUL.getNumOccurrences() ||
+       (!Op->getType()->isIntegerTy(8) && !Op->getType()->isIntegerTy(16) &&
+-       !Op->getType()->isIntegerTy(32)))
++       !Op->getType()->isIntegerTy(32) && !Op->getType()->isIntegerTy(64)))
+     return std::nullopt;
+   auto *X = dyn_cast<LoadInst>(Op->getOperand(0));
+   auto *Y = dyn_cast<LoadInst>(Op->getOperand(1));
+@@ -186,6 +186,8 @@ static std::optional<C906Tail> binaryTail(StoreInst &S) {
+     return std::nullopt;
+   bool Packed = !c906AlignedLoad(*X) || !c906AlignedLoad(*Y) ||
+                 S.getAlign().value() * 8 < Op->getType()->getIntegerBitWidth();
++  if (Op->getType()->isIntegerTy(64) && (!Packed || !Op->isBitwiseLogicOp()))
++    return std::nullopt;
+   switch (Op->getOpcode()) {
+   case Instruction::Add:
+     return C906Tail{
+@@ -367,10 +369,13 @@ static bool stripTail(Loop &L, StoreInst &S, const C906Tail &P,
+                                   Len, FP32 ? FloatMode : MemMode});
+       };
+       auto *X = load(P.Data);
++      bool Bytes = P.Packed && cast<BinaryOperator>(S.getValueOperand())
++                                   ->isBitwiseLogicOp();
+       auto *V = P.Cast ? R.CreateIntrinsic(P.Op, {}, {X, AVL, Mode})
+                        : R.CreateIntrinsic(
+                              Wide ? P.Wide : P.Op, {},
+-                             {X, Other == P.Data ? X : load(Other), AVL, Mode});
++                             {X, Other == P.Data ? X : load(Other),
++                              Bytes ? Len : AVL, Bytes ? MemMode : Mode});
+       ID Store = T->isFloatTy() ? xtheadvector_vse_m2_avl
+                  : Wide         ? xtheadvector_vse_m4_avl
+                                 : xtheadvector_vse_avl;
+diff --git a/llvm/lib/Target/RISCV/RISCVXTheadVector071.h b/llvm/lib/Target/RISCV/RISCVXTheadVector071.h
+index a34ddc0..a9f1baa 100644
+--- a/llvm/lib/Target/RISCV/RISCVXTheadVector071.h
++++ b/llvm/lib/Target/RISCV/RISCVXTheadVector071.h
+@@ -2326,6 +2326,20 @@ public:
+       Ops.push_back({Intrinsic::xtheadvector_vse_v, 0, R, Out, 0, Group, 8});
+     else
+       scalarOp(39, memWidth(E), 1, R, Out);
++    // Bitwise operations commute with reinterpreting a complete group
++    // as bytes. Keep the whole expression at e8 if any transfer needs
++    // it. Never change modes on scalar broadcasts or widening trees.
++    if (E > 8 && fullBytes(Old->getType()) &&
++        llvm::any_of(Ops, [](const Operation &O) { return O.E == 8; }) &&
++        llvm::all_of(Ops, [this](const Operation &O) {
++          using namespace Intrinsic;
++          return O.M == M &&
++                 is_contained({xtheadvector_vle_v, xtheadvector_vse_v,
++                               xtheadvector_vxor_vv, xtheadvector_vand_vv,
++                               xtheadvector_vor_vv}, O.ID);
++        }))
++      for (auto &O : Ops)
++        O.E = 8;
+     IRBuilder<> B(&Store);
+     finish(B);
+     S.eraseFromParent();
