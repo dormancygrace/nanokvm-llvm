@@ -509,3 +509,12 @@ limited to one simple loop per function, direct arguments, a noalias
 output, a zero-based induction and a bounded vector trip count. Explicit
 LMUL and size optimization disable it. The extra code and branches can
 hurt short inputs, so this option is off by default.
+
+`-mllvm -riscv-c906-peel-logic` independently opts into byte peeling
+for packed AND, OR and XOR. It requires dynamic VL and the same direct
+loop shape. All three pointers must have the same nonzero residue modulo
+eight. At 512 bytes of complete groups (2048 with auto LMUL) the fast
+path handles one to seven bytes scalarly, runs an aligned e8 loop and
+finishes the group range with an exact byte AVL. The ordinary remainder
+is shared. Different residues and shorter arrays retain the packed loop.
+This option increases code size and is off by default.
