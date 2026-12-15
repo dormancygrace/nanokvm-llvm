@@ -53,3 +53,4 @@ xtv-packed-tail.patch
 xtv-packed-logic.patch
 xtv-packed-cost.patch
 xtv-packed-align.patch
+xtv-packed-peel.patch

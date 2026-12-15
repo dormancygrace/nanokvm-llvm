@@ -41,6 +41,7 @@ typedef unsigned long L1 __attribute__((aligned(1), may_alias));
   }
 #endif
 #define MAP(name, T, D, C, OP) MAP_N(name, T, D, C, OP, U)
+MAP_N(xor16_size, H1, H1, H1, ^, __SIZE_TYPE__)
 MAP_N(add16_size, H1, H1, H1, +, __SIZE_TYPE__)
 MAP(add16, H1, H1, H1, +)
 MAP(add32, U1, U1, U1, +)
@@ -61,8 +62,8 @@ MAP(wide_or, H1, U1, short, |)
 MAP(wide_xor, H1, U1, short, ^)
 #ifdef ORACLE
 int main(void) {
-  return check_add16_size() || check_add16() || check_add32() ||
-         check_add64() || check_wide_u() || check_wide_s() ||
+  return check_xor16_size() || check_add16_size() || check_add16() ||
+         check_add32() || check_add64() || check_wide_u() || check_wide_s() ||
          check_wide_sub() || check_wide_mul() || check_wide_and() ||
          check_wide_or() || check_wide_xor() || check_sub16() ||
          check_sub32() || check_or16() || check_or32() || check_xor16() ||
