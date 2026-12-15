@@ -97,6 +97,28 @@ cmp ops.inc "$d/asm/ops.inc"
 echo "inline th.v* assembly PASS"
 bash "$d/native" "$tool" "$emu" "$work"
 bash "$d/groups" "$tool" "$emu" "$work/groups-test"
+riscv64-linux-gnu-gcc -march=rv64gc -O2 -ffreestanding -fno-tree-vectorize \
+  -c "$d/sad.c" -o sad-ref.o
+for policy in default auto; do
+  flags=()
+  if [[ $policy == auto ]]; then flags+=(-mllvm -riscv-c906-auto-lmul); fi
+  "$cc" "${isa[@]}" "${xt[@]}" -O3 "${flags[@]}" -c "$d/auto-lmul.c" -o sad.o
+  "$tool/bin/llvm-objdump" -d sad.o >sad.dump
+  for fn in sad selected swapped; do
+    sed -n "/<$fn>:/,/^$/p" sad.dump >part.dump
+    test -s part.dump
+    if [[ $fn == swapped ]]; then
+      if grep -Fq th.vmaxu.vv part.dump; then exit 1; fi
+    else
+      for op in vmaxu.vv vminu.vv vsub.vv vadd.vv vredsum.vs; do
+        grep -Fwq "th.$op" part.dump
+      done
+    fi
+  done
+  "$ld" -static ../start.o sad-ref.o sad.o -o sad-test
+  "$emu" -cpu c906fdv ./sad-test
+done
+echo "Byte SAD forms, seed wrap and reversed arms PASS"
 # Auto LMUL is per function. Check both the main group and cleanup.
 for cap in auto 2; do
   flags=(-mllvm -riscv-c906-auto-lmul)
@@ -104,6 +126,7 @@ for cap in auto 2; do
   "$cc" "${isa[@]}" "${xt[@]}" -O3 "${flags[@]}" -S "$d/auto-lmul.c" -o auto-lmul.s
   groups() { sed -n "/^$1:/,/^\.Lfunc_end/p" auto-lmul.s | awk '/th.vsetvli/{print $4 $5}'; }
   if [[ $cap == auto ]]; then
+    test "$(groups offset)" = $'e8,m4\ne8,m1'
     test "$(groups bytes)" = $'e8,m4\ne8,m1\ne8,m4'
     sed -n '/^bytes:/,/^\.Lfunc_end/p' auto-lmul.s >bytes.s
     for m in 1 4; do
@@ -218,6 +241,39 @@ for pair in bytes:8 words:32; do
   grep -Eq "th\.vsetvli[[:space:]]+zero, [ast][0-9]+, e${pair#*:}, m1" part.s
   test "$(grep -Fc th.vse.v part.s)" -eq 2
 done
+riscv64-linux-gnu-gcc -march=rv64gc -O2 -ffreestanding -fno-tree-vectorize \
+  -DORACLE -c "$d/integer-tail.c" -o integer-ref.o
+for level in 2 3; do
+  for policy in default auto off; do
+    flags=()
+    case $policy in
+      auto) flags=(-mllvm -riscv-c906-auto-lmul) ;;
+      off) flags=(-mllvm -riscv-c906-dynamic-vl=false) ;;
+    esac
+    "$cc" "${isa[@]}" "${xt[@]}" -O"$level" "${flags[@]}" -c "$d/integer-tail.c" -o integer.o
+    "$tool/bin/llvm-objdump" -d integer.o >integer.dump
+    for fn in subB subH subU overlap; do
+      sed -n "/<$fn>:/,/^$/p" integer.dump >part.dump
+      test -s part.dump
+      dynamic='th\.vsetvli[[:space:]]+zero, [ast][0-9]+,'
+      if [[ $fn == overlap || $policy == off ]]; then
+        if grep -Eq "$dynamic" part.dump; then exit 1; fi
+      elif [[ $policy == auto && $fn != subU ]]; then
+        grep -Eq "$dynamic e(8|16), m4" part.dump
+        grep -Eq "$dynamic e(8|16), m1" part.dump
+      elif [[ $policy == default ]]; then
+        grep -Eq "$dynamic e(8|16|32), m1" part.dump
+      fi
+    done
+    "$ld" -static start.o integer-ref.o integer.o -o integer
+    "$emu" -cpu c906fdv ./integer
+    "$cc" "${isa[@]}" "${xt[@]}" -O"$level" "${flags[@]}" -flto=thin -c "$d/integer-tail.c" -o integer.bc
+    "$ld" --lto-O"$level" -mllvm -mattr=+m,+a,+f,+d,+c,+xtheadvector \
+      -mllvm -verify-machineinstrs "${flags[@]}" -static start.o integer-ref.o integer.bc -o integer-thin
+    "$emu" -cpu c906fdv ./integer-thin
+    echo "Integer streams O$level $policy with and without ThinLTO PASS"
+  done
+done
 # Force the wider indexed policy. A full-width unsigned index can wrap in a
 # signed SEW-sized byte offset. Dynamic masks must stay predicated or scalar.
 (
@@ -248,7 +304,9 @@ for level in 2 3; do
   "$cc" "${isa[@]}" "${xt[@]}" -O"$level" -S -emit-llvm "$d/indexed.c" -o lut.ll
   sed -n "/<zero8>:/,/^$/p" lut.dump >part.dump
   grep -Fwq th.vsb.v part.dump
-  grep -Fq e16 part.dump
+  awk '/th\.vsetvli/ {wide = /, e16, /}
+       /th\.vlxbu\.v/ {seen = 1; if (!wide) bad = 1}
+       END {exit !seen || bad}' part.dump
   for name in zero16 zero8 byte half word; do
     sed -n "/<$name>:/,/^$/p" lut.dump >part.dump
     grep -Fq 'th.vlx' part.dump
