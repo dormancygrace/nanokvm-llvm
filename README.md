@@ -390,8 +390,13 @@ cleanup. Use `-mllvm -riscv-c906-dynamic-vl=false` as a control.
 
 ### Scalarized integer maps
 
-A narrow integer calculation followed by an extension cannot use a
-widening load. Likewise a per-element absolute value, byte swap or
+For two contiguous loads the backend can compute an 8- or 16-bit
+sum, difference, product, AND, OR or XOR in wider lanes up to i32.
+A mask or shift pair restores narrow arithmetic before extension.
+Bitwise operations can extend both inputs directly.
+
+Other narrow calculations followed by an extension, a per-element
+absolute value, byte swap or
 unsupported rotate can lose the whole vector store. For simple unhinted
 maps the C906 cost model charges for lane transfers and the loop policy
 limits independent scalar work to four copies by default or sixteen with
