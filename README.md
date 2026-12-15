@@ -400,3 +400,12 @@ current pipeline. Clang skips the hints with `-fno-vectorize` or
 `-fno-unroll-loops`. ThinLTO has its own link-time pipeline options.
 Later SLP packing remains possible. This policy leaves explicit
 widths, reductions and native load extensions alone.
+
+### Partial pixel groups
+
+Unsigned weighted sums of two, three or four interleaved bytes can
+finish with a partial segment load and a byte store. A single active
+length covers the loads, widening products, sum and narrowing shift.
+The matcher requires all fields of the same pixel and a separate
+noalias output. It also recognizes adjacent byte pairs packed by SLP.
+Use `-mllvm -riscv-c906-dynamic-vl=false` to disable dynamic tails.
