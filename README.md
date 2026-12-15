@@ -431,3 +431,8 @@ With auto LMUL, a byte dot product can finish a partial group of
 a width of 16 with an m1 or m4 remainder. Both paths require a proven
 bound on every incoming remainder and two contiguous byte streams.
 Explicit LMUL and disabled dynamic VL suppress the adaptive cleanup.
+
+For a zero-seeded reduction with a separate empty-input check, the
+short-input edge handles one SAD element or up to two dot product
+elements directly. This trades code size for fewer instructions on
+tiny inputs. It adds no test along the full-group path.
