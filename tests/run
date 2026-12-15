@@ -104,6 +104,15 @@ for policy in default auto; do
   if [[ $policy == auto ]]; then flags+=(-mllvm -riscv-c906-auto-lmul); fi
   "$cc" "${isa[@]}" "${xt[@]}" -O3 "${flags[@]}" -c "$d/auto-lmul.c" -o sad.o
   "$tool/bin/llvm-objdump" -d sad.o >sad.dump
+  for fn in sad64 selected64; do
+    sed -n "/<$fn>:/,/^$/p" sad.dump >part.dump
+    group=1
+    if [[ $policy == auto ]]; then group=4; fi
+    grep -Fq "e64, m$group" part.dump
+    for op in vlbu.v vmaxu.vv vminu.vv vsub.vv vadd.vv vredsum.vs; do
+      grep -Fwq "th.$op" part.dump
+    done
+  done
   for fn in sad selected swapped; do
     sed -n "/<$fn>:/,/^$/p" sad.dump >part.dump
     test -s part.dump
@@ -167,7 +176,7 @@ for cap in auto 2; do
       grep -Eq "icmp ule i32 .*, $limit$" part.ll
       test "$(grep -c 'load i8,' part.ll)" -eq "$((2 * limit))"
     done
-    for pair in dot8:32 pressure:16 sad:16; do
+    for pair in dot8:32 pressure:16 sad:16 sad64:8; do
       sed -n "/^define .*@${pair%:*}(/,/^}/p" auto-lmul.ll >part.ll
       grep -Fq "load <${pair#*:} x i" part.ll
     done

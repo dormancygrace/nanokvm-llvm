@@ -374,11 +374,13 @@ are only for the self-contained finite test matrix.
 
 ### Byte difference reductions
 
-For a 32-bit sum of absolute differences between two unsigned byte streams,
+For a 32- or 64-bit sum of absolute differences between two unsigned byte streams,
 the backend recognizes both an absolute value and the equivalent
 unsigned comparison with reversed subtractions. It zero-extends both
-loads into i32 lanes, subtracts the unsigned minimum from the maximum,
+loads into lanes of the accumulator width, subtracts the unsigned minimum from the maximum,
 and reduces the vector accumulator once at loop exit for a zero seed.
+Auto LMUL uses eight elements per full e64,m4 group. The 64-bit
+form retains scalar cleanup for partial groups.
 
 ### Variable-length integer remainders
 

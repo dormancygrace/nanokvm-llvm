@@ -115,3 +115,24 @@ void load8(U *restrict d, const B *a, U n) {
   for (U i = 0; i < n; ++i)
     d[i] = a[i];
 }
+
+typedef unsigned long L;
+L sad64(const B *a, const B *b, U n) {
+  L s = 0;
+  for (U i = 0; i < n; ++i)
+    s += __builtin_abs((int)a[i] - b[i]);
+  return s;
+}
+
+L selected64(const B *a, const B *b, U n) {
+  L s = 0;
+  for (U i = 0; i < n; ++i)
+    s += a[i] > b[i] ? a[i] - b[i] : b[i] - a[i];
+  return s;
+}
+
+L seeded64(const B *a, const B *b, U n, L seed) {
+  for (U i = 0; i < n; ++i)
+    seed += __builtin_abs((int)a[i] - b[i]);
+  return seed;
+}

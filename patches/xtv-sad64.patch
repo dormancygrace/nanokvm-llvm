@@ -1,0 +1,80 @@
+diff --git a/llvm/lib/Target/RISCV/RISCVXTVFixed.h b/llvm/lib/Target/RISCV/RISCVXTVFixed.h
+index 06f8589..3a83ff2 100644
+--- a/llvm/lib/Target/RISCV/RISCVXTVFixed.h
++++ b/llvm/lib/Target/RISCV/RISCVXTVFixed.h
+@@ -545,8 +545,8 @@ struct C906StorePolicy : OptionalPassInfoMixin<C906StorePolicy> {
+           findOptionMDForLoop(L, "llvm.loop.isvectorized"))
+         continue;
+       // Four groups keep both inputs and the min/max temporaries live.
+-      if (C906Auto && preferByteSAD(*L)) {
+-        addStringMetadataToLoop(L, "llvm.loop.vectorize.width", 16);
++      if (unsigned VF = C906Auto ? preferredSADWidth(*L) : 0) {
++        addStringMetadataToLoop(L, "llvm.loop.vectorize.width", VF);
+         addStringMetadataToLoop(L, "llvm.loop.interleave.count", 1);
+         Changed = true;
+         continue;
+diff --git a/llvm/lib/Target/RISCV/RISCVXTVFold.h b/llvm/lib/Target/RISCV/RISCVXTVFold.h
+index 2039310..a4376ed 100644
+--- a/llvm/lib/Target/RISCV/RISCVXTVFold.h
++++ b/llvm/lib/Target/RISCV/RISCVXTVFold.h
+@@ -7,6 +7,12 @@
+ //===----------------------------------------------------------------------===//
+ 
+ static std::pair<LoadInst *, LoadInst *> byteDiffInputs(Value *V) {
++  // The difference of two unsigned bytes is at most 255. An i32
++  // absolute difference can be widened before accumulating in i64.
++  if (V->getType()->getScalarType()->isIntegerTy(64))
++    if (auto *Ext = dyn_cast<ZExtInst>(V))
++      if (Ext->getSrcTy()->getScalarType()->isIntegerTy(32))
++        V = Ext->getOperand(0);
+   auto *Sel = dyn_cast<SelectInst>(V);
+   auto *Abs = dyn_cast<IntrinsicInst>(V);
+   if (!Sel && (!Abs || Abs->getIntrinsicID() != Intrinsic::abs))
+@@ -86,17 +92,17 @@ static Argument *byteInput(LoadInst *I, PHINode *IV) {
+   return dyn_cast<Argument>(G->getPointerOperand());
+ }
+ 
+-static bool preferByteSAD(Loop &L) {
++static unsigned preferredSADWidth(Loop &L) {
+   auto *BB = L.getHeader();
+   auto *IV = L.getCanonicalInductionVariable();
+   auto *Pre = L.getLoopPreheader();
+   if (!IV || !Pre || !L.isLoopLatch(BB))
+-    return false;
++    return 0;
+   for (auto &I : *BB)
+     if (I.mayHaveSideEffects())
+-      return false;
++      return 0;
+   for (auto &P : BB->phis()) {
+-    if (!P.getType()->isIntegerTy(32) ||
++    if ((!P.getType()->isIntegerTy(32) && !P.getType()->isIntegerTy(64)) ||
+         !PatternMatch::match(P.getIncomingValueForBlock(Pre),
+                              PatternMatch::m_Zero()))
+       continue;
+@@ -108,10 +114,10 @@ static bool preferByteSAD(Loop &L) {
+         continue;
+       auto [X, Y] = byteDiffInputs(Add->getOperand(!I));
+       if (byteInput(X, IV) && byteInput(Y, IV))
+-        return true;
++        return 512 / P.getType()->getIntegerBitWidth();
+     }
+   }
+-  return false;
++  return 0;
+ }
+ 
+ // After LV, a remainder of a VF32 dot product can use m4 for up to 16
+diff --git a/llvm/lib/Target/RISCV/RISCVXTheadVector071.h b/llvm/lib/Target/RISCV/RISCVXTheadVector071.h
+index 5815999..77d8acf 100644
+--- a/llvm/lib/Target/RISCV/RISCVXTheadVector071.h
++++ b/llvm/lib/Target/RISCV/RISCVXTheadVector071.h
+@@ -1464,7 +1464,7 @@ private:
+     return Out;
+   }
+   unsigned byteDifference(Value *V) {
+-    if (SEW != 32 || !valid(V->getType()))
++    if ((SEW != 32 && SEW != 64) || !valid(V->getType()))
+       return 0;
+     auto [LX, LY] = byteDiffInputs(V);
+     if (!LX || !LY || !canSink(LX) || !canSink(LY))
