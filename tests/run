@@ -187,10 +187,13 @@ for cap in auto 2; do
       grep -Eq "icmp ule i32 .*, $limit$" part.ll
       test "$(grep -c 'load i8,' part.ll)" -eq "$((2 * limit))"
     done
-    for fn in sad_energy sad_energy64; do
+    for fn in sad_energy sad_energy64 sad_energy_rhs; do
       sed -n "/^$fn:/,/^\\.Lfunc_end/p" auto-lmul.s >energy.s
       test "$(grep -Fc 'th.vredsum.vs' energy.s)" -eq 2
       grep -Fwq th.vmul.vv energy.s
+      sew=64
+      if [[ $fn == sad_energy ]]; then sew=32; fi
+      grep -Fq "e$sew, m4" energy.s
     done
     for pair in dot8:32 pressure:16 sad:16 sad64:8; do
       sed -n "/^define .*@${pair%:*}(/,/^}/p" auto-lmul.ll >part.ll

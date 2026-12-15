@@ -444,3 +444,5 @@ either input share a loop. Both sums must start at zero and use the
 same width. The recognizer checks the complete loop body and rejects
 a third stream, additional accumulators and unrelated calculations.
 Each partial sum stays in vector registers until the loop exit.
+Auto LMUL can also keep a standalone zero-seeded byte sum of squares
+in a vector accumulator at the width chosen by the loop vectorizer.
