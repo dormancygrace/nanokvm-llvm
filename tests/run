@@ -198,6 +198,18 @@ for level in 2 3; do
     done
     "$ld" -static ../start.o packed-ref.o packed.o -o packed-test
     "$emu" -cpu c906fdv ./packed-test
+    "$cc" "${isa[@]}" "${xt[@]}" -O"$level" "${flags[@]}" \
+      -mllvm -riscv-c906-align-maps -mllvm -verify-machineinstrs \
+      -Xclang -llvm-verify-each -c "$d/packed.c" -o align.o
+    "$tool/bin/llvm-objdump" -d align.o >align.dump
+    for fn in add16 add32 add64 sub32; do
+      sed -n "/<$fn>:/,/^$/p" align.dump >part.dump
+      sed -n "/<$fn>:/,/^$/p" packed.dump >base.dump
+      count=$(grep -Ec 'th\.v(add|sub)\.vv' base.dump)
+      test "$(grep -Ec 'th\.v(add|sub)\.vv' part.dump)" -eq "$((count+1))"
+    done
+    "$ld" -static ../start.o packed-ref.o align.o -o align-test
+    "$emu" -cpu c906fdv ./align-test
   done
 done
 echo "Byte SAD forms, seed wrap and reversed arms PASS"
