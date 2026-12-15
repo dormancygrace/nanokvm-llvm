@@ -33,6 +33,13 @@ GRAY(high, 77 * p[2 * i] + p[2 * i + 1])
 GRAY(gray4,
      77 * p[4 * i] + 150 * p[4 * i + 1] + 29 * p[4 * i + 2] + p[4 * i + 3])
 GRAY(biased, 77 * p[3 * i] + 150 * p[3 * i + 1] + 29 * p[3 * i + 2] + 128)
+GRAY(wrapbias, 77 * p[3 * i] + 150 * p[3 * i + 1] + 29 * p[3 * i + 2] + 0xff80)
+GRAY(power, 64 * p[3 * i] + 150 * p[3 * i + 1] + 29 * p[3 * i + 2] + 128)
+GRAY(shifted, 77 * p[3 * i] + 128 * p[3 * i + 1] + 29 * p[3 * i + 2])
+GRAY(purepow, 64 * p[3 * i] + 128 * p[3 * i + 1] + 32 * p[3 * i + 2] + 128)
+GRAY(too_wide, 256 * p[3 * i] + 67 * p[3 * i + 1] + 77 * p[3 * i + 2])
+GRAY(pair_bias, 77 * p[2 * i] + 150 * p[2 * i + 1] + 128)
+GRAY(pair_shift, 64 * p[2 * i] + 150 * p[2 * i + 1])
 #ifdef ORACLE
 #define TEST(name, T, M)                                                       \
   {                                                                            \
@@ -91,7 +98,11 @@ int main(void) {
     for (N i = 0; i < 100; ++i)
       x[i] = y[i] = z[i] = 42;
     if (check_gray2(src, n) || check_blend(src, n) || check_low(src, n) ||
-        check_high(src, n) || check_gray4(src, n) || check_biased(src, n))
+        check_high(src, n) || check_gray4(src, n) || check_biased(src, n) ||
+        check_wrapbias(src, n) ||
+        check_power(src, n) || check_shifted(src, n) ||
+        check_purepow(src, n) || check_too_wide(src, n) ||
+        check_pair_bias(src, n) || check_pair_shift(src, n))
       return 2;
     gray(dst, src, n);
     for (N j = 0; j < n; ++j)

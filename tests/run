@@ -704,13 +704,13 @@ segcc -emit-llvm -o segment-default.ll
 for level in 2 3; do
   "$cc" "${isa[@]}" "${xt[@]}" -O"$level" -c "$d/auto-segments.c" -o weighted.o
   "$tool/bin/llvm-objdump" -d -M no-aliases weighted.o >weighted.dump
-  for item in gray2:2 blend:2 gray:3 gray4:4; do
+  for item in gray2:2 blend:2 gray:3 gray4:4 biased:3 wrapbias:3 power:3 shifted:3 purepow:3; do
     sed -n "/<${item%:*}>:/,/^$/p" weighted.dump >part.dump
     grep -Fq "th.vlseg${item#*:}e.v" part.dump
     grep -Fq 'th.vwmaccu.vx' part.dump
     grep -Eq 'th\.vsetvli[[:space:]]+zero, [ast][0-9]+, e8, m1' part.dump
   done
-  for fn in wrong_shift signed_fields gray5 offset biased; do
+  for fn in wrong_shift signed_fields gray5 offset too_wide; do
     sed -n "/<$fn>:/,/^$/p" weighted.dump >part.dump
     test -s part.dump
     if grep -Eq 'th\.vsetvli[[:space:]]+zero, [ast][0-9]+, e8, m1' part.dump; then
@@ -721,8 +721,15 @@ for level in 2 3; do
   "$ld" -static start.o auto-segments-ref.o weighted.o -o "weighted-$level"
   "$emu" -cpu c906fdv "./weighted-$level"
 done
-sed -n '/^define .*@biased(/,/^}/p' segment-default.ll >part.ll
-grep -Fq 'load <24 x i8>' part.ll
+for fn in biased wrapbias power shifted purepow; do
+  sed -n "/^define .*@$fn(/,/^}/p" segment-default.ll >part.ll
+  grep -Fq 'load <48 x i8>' part.ll
+  sed -n "/^$fn:/,/^\.Lfunc_end/p" segment-default.s >part.s
+  test "$(grep -c 'th.vlseg3e.v' part.s)" -ge 2
+  if [[ $fn != shifted ]]; then
+    test "$(grep -c 'th.vadd.vx' part.s)" -ge 2
+  fi
+done
 # LV may choose VF 16 for a pair even without a hint. Inspect its input.
 segcc -mllvm -print-before=loop-vectorize -mllvm -print-module-scope \
   -o /dev/null 2>weighted.log
@@ -730,7 +737,7 @@ python3 - <<'PY'
 import re
 from pathlib import Path
 log = Path('weighted.log').read_text()
-for name in ['gray2', 'low', 'high', 'wrong_shift', 'signed_fields', 'gray5', 'offset']:
+for name in ['gray2', 'low', 'high', 'pair_shift', 'pair_bias', 'too_wide', 'wrong_shift', 'signed_fields', 'gray5', 'offset']:
     dump = log.split('LoopVectorizePass on ' + name + ' ***')[1].split('*** IR Dump')[0]
     body = dump.split('@' + name + '(')[1].split('}')[0]
     loop = re.search(r'!llvm.loop (!\d+)', body)[1]
