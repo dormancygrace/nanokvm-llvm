@@ -172,6 +172,18 @@ for level in 2 3; do
       grep -Fq th.vadd.vv part.dump
       grep -Fq 'e8, m' part.dump
       grep -Fq "e${fn#add}, m" part.dump
+      if [[ $fn != add64 ]]; then
+        for m in 1 $([[ $mode == auto ]] && echo 4); do
+          for e in 8 "${fn#add}"; do
+            grep -Eq "th\.vsetvli[[:space:]]+zero, [ast][0-9]+, e$e, m$m" part.dump
+          done
+        done
+      fi
+    done
+    for fn in sub16 sub32 or16 or32; do
+      sed -n "/<$fn>:/,/^$/p" packed.dump >part.dump
+      grep -Eq 'th\.vsetvli[[:space:]]+zero, [ast][0-9]+, e8, m1' part.dump
+      grep -Fq "th.v${fn%??}.vv" part.dump
     done
     for op in wide_u:vwaddu wide_s:vwadd wide_sub:vwadd wide_mul:vwadd \
               wide_and:vwadd wide_or:vwadd wide_xor:vwadd; do

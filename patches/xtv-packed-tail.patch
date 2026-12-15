@@ -1,0 +1,146 @@
+diff --git a/llvm/lib/Target/RISCV/RISCVXTVFixed.h b/llvm/lib/Target/RISCV/RISCVXTVFixed.h
+index 8c95080..92ee025 100644
+--- a/llvm/lib/Target/RISCV/RISCVXTVFixed.h
++++ b/llvm/lib/Target/RISCV/RISCVXTVFixed.h
+@@ -170,35 +170,43 @@ struct C906Tail {
+   Intrinsic::ID Op;
+   Intrinsic::ID Wide = Intrinsic::not_intrinsic;
+   bool Cast = false;
++  bool Packed = false;
+ };
+ 
+ static std::optional<C906Tail> binaryTail(StoreInst &S) {
+   using namespace Intrinsic;
+   auto *Op = dyn_cast<BinaryOperator>(S.getValueOperand());
+   if (!Op || !S.isSimple() || C906LMUL.getNumOccurrences() ||
+-      S.getAlign().value() * 8 < Op->getType()->getScalarSizeInBits() ||
+       (!Op->getType()->isIntegerTy(8) && !Op->getType()->isIntegerTy(16) &&
+        !Op->getType()->isIntegerTy(32)))
+     return std::nullopt;
+   auto *X = dyn_cast<LoadInst>(Op->getOperand(0));
+   auto *Y = dyn_cast<LoadInst>(Op->getOperand(1));
+-  if (!c906BoundedStreams(S, X, Y))
++  if (!c906BoundedStreams(S, X, Y, true))
+     return std::nullopt;
++  bool Packed = !c906AlignedLoad(*X) || !c906AlignedLoad(*Y) ||
++                S.getAlign().value() * 8 < Op->getType()->getIntegerBitWidth();
+   switch (Op->getOpcode()) {
+   case Instruction::Add:
+-    return C906Tail{X, Y, xtheadvector_vadd_vv_avl,
+-                    xtheadvector_vadd_vv_m4_avl};
++    return C906Tail{
++        X,     Y,     xtheadvector_vadd_vv_avl, xtheadvector_vadd_vv_m4_avl,
++        false, Packed};
+   case Instruction::Sub:
+-    return C906Tail{X, Y, xtheadvector_vsub_vv_avl,
+-                    xtheadvector_vsub_vv_m4_avl};
++    return C906Tail{
++        X,     Y,     xtheadvector_vsub_vv_avl, xtheadvector_vsub_vv_m4_avl,
++        false, Packed};
+   case Instruction::Xor:
+-    return C906Tail{X, Y, xtheadvector_vxor_vv_avl,
+-                    xtheadvector_vxor_vv_m4_avl};
++    return C906Tail{
++        X,     Y,     xtheadvector_vxor_vv_avl, xtheadvector_vxor_vv_m4_avl,
++        false, Packed};
+   case Instruction::And:
+-    return C906Tail{X, Y, xtheadvector_vand_vv_avl,
+-                    xtheadvector_vand_vv_m4_avl};
++    return C906Tail{
++        X,     Y,     xtheadvector_vand_vv_avl, xtheadvector_vand_vv_m4_avl,
++        false, Packed};
+   case Instruction::Or:
+-    return C906Tail{X, Y, xtheadvector_vor_vv_avl, xtheadvector_vor_vv_m4_avl};
++    return C906Tail{
++        X,     Y,     xtheadvector_vor_vv_avl, xtheadvector_vor_vv_m4_avl,
++        false, Packed};
+   default:
+     return std::nullopt;
+   }
+@@ -285,7 +293,7 @@ static bool stripTail(Loop &L, StoreInst &S, const C906Tail &P,
+   auto *Dst = base(S.getPointerOperand(), T);
+   auto valid = [&](LoadInst *I) {
+     if (!I || (!P.Cast && I->getType() != T) || !I->isSimple() ||
+-        I->getAlign().value() * 8 < I->getType()->getScalarSizeInBits())
++        (!P.Packed && !c906AlignedLoad(*I)))
+       return false;
+     auto *Src = base(I->getPointerOperand(), I->getType());
+     return Src && Src != Dst;
+@@ -342,6 +350,10 @@ static bool stripTail(Loop &L, StoreInst &S, const C906Tail &P,
+       auto address = [&](Value *Ptr, Type *Ty) {
+         return R.CreateGEP(Ty, base(Ptr, Ty), Start);
+       };
++      // The remainder bound is in elements. A packed group has exactly
++      // E/8 times as many byte lanes, with the same LMUL and footprint.
++      auto *MemMode = P.Packed ? R.getInt64(Wide ? 2 : 0) : Mode;
++      auto *Len = P.Packed ? R.CreateMul(AVL, R.getInt64(E / 8)) : AVL;
+       // Eight FP16 lanes occupy m1. Their FP32 counterparts occupy m2,
+       // with exactly the same AVL across both configuration changes.
+       auto *FloatMode = R.getInt64(9);
+@@ -352,7 +364,7 @@ static bool stripTail(Loop &L, StoreInst &S, const C906Tail &P,
+                          : xtheadvector_vle_avl;
+         return R.CreateIntrinsic(Load, {},
+                                  {address(I->getPointerOperand(), I->getType()),
+-                                  AVL, FP32 ? FloatMode : Mode});
++                                  Len, FP32 ? FloatMode : MemMode});
+       };
+       auto *X = load(P.Data);
+       auto *V = P.Cast ? R.CreateIntrinsic(P.Op, {}, {X, AVL, Mode})
+@@ -363,8 +375,8 @@ static bool stripTail(Loop &L, StoreInst &S, const C906Tail &P,
+                  : Wide         ? xtheadvector_vse_m4_avl
+                                 : xtheadvector_vse_avl;
+       R.CreateIntrinsic(Store, {},
+-                        {V, address(S.getPointerOperand(), T), AVL,
+-                         T->isFloatTy() ? FloatMode : Mode});
++                        {V, address(S.getPointerOperand(), T), Len,
++                         T->isFloatTy() ? FloatMode : MemMode});
+       R.CreateBr(Exit);
+       for (auto &Phi : Exit->phis())
+         Phi.addIncoming(Phi.getIncomingValueForBlock(BB), Tail);
+@@ -457,7 +469,8 @@ struct C906ProductTail : OptionalPassInfoMixin<C906ProductTail> {
+         }
+         auto Binary = binaryTail(*S);
+         if (Binary &&
+-            (!C906Auto || S->getValueOperand()->getType()->isIntegerTy(32)))
++            (!C906Auto || (!Binary->Packed &&
++                            S->getValueOperand()->getType()->isIntegerTy(32))))
+           Binary->Wide = Intrinsic::not_intrinsic;
+         if (Binary && stripTail(*L, *S, *Binary))
+           return PreservedAnalyses::none();
+diff --git a/llvm/lib/Target/RISCV/RISCVXTheadVector071.h b/llvm/lib/Target/RISCV/RISCVXTheadVector071.h
+index e266d51..818fe67 100644
+--- a/llvm/lib/Target/RISCV/RISCVXTheadVector071.h
++++ b/llvm/lib/Target/RISCV/RISCVXTheadVector071.h
+@@ -476,7 +476,7 @@ unsigned autoC906Width(const Function &F) {
+ // Only discard the m1 epilogue for streams that can be rebased by
+ // stripTail. A constant offset or a loaded pointer is not a direct base.
+ static bool c906BoundedStreams(const StoreInst &S, const LoadInst *A,
+-                               const LoadInst *B) {
++                               const LoadInst *B, bool AllowBytes = false) {
+   const Function &F = *S.getFunction();
+   if (!A || !B || F.hasFnAttribute(Attribute::NoImplicitFloat) ||
+       F.hasFnAttribute(Attribute::StrictFP) || !c906ForwardStream(*A, S) ||
+@@ -489,10 +489,10 @@ static bool c906BoundedStreams(const StoreInst &S, const LoadInst *A,
+   unsigned Bits = S.getValueOperand()->getType()->getScalarSizeInBits();
+   auto input = [&](const LoadInst *I) {
+     const auto *Src = base(I->getPointerOperand());
+-    return Src && Src != D && I->getAlign().value() * 8 >= Bits;
++    return Src && Src != D && (AllowBytes || c906AlignedLoad(*I));
+   };
+-  return D && D->hasNoAliasAttr() && S.getAlign().value() * 8 >= Bits &&
+-         input(A) && input(B);
++  return D && D->hasNoAliasAttr() &&
++         (AllowBytes || S.getAlign().value() * 8 >= Bits) && input(A) && input(B);
+ }
+ 
+ // The scalar index stream must be recoverable from the same arguments
+@@ -553,7 +553,8 @@ bool c906UseShortTail(const Function &F, unsigned Iters) {
+                             Instruction::Or, Instruction::Xor}, Op->getOpcode())) {
+             auto *A = dyn_cast<LoadInst>(Op->getOperand(0));
+             auto *B = dyn_cast<LoadInst>(Op->getOperand(1));
+-            Bounded = c906BoundedStreams(*S, A, B);
++            Bounded = Iters <= 512 / Op->getType()->getIntegerBitWidth() &&
++                      c906BoundedStreams(*S, A, B, true);
+           }
+           Narrow = S->isSimple() && Op &&
+                    (Op->getType()->isIntegerTy(8) ||

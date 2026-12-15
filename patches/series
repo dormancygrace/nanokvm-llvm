@@ -49,3 +49,4 @@ xtv-rounded-rgb.patch
 xtv-sad64-tail.patch
 xtv-packed-io.patch
 xtv-packed-wrap.patch
+xtv-packed-tail.patch
