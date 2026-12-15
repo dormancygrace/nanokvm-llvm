@@ -58,3 +58,29 @@ void diff8(U *restrict out, const B *a, const B *b, U n) {
   for (U i = 0; i < n; ++i)
     out[i] = __builtin_abs((int)a[i] - b[i]);
 }
+
+U selected(const B *a, const B *b, U n) {
+  U seed = 0;
+  for (U i = 0; i < n; ++i)
+    seed += a[i] > b[i] ? a[i] - b[i] : b[i] - a[i];
+  return seed;
+}
+
+U swapped(const B *a, const B *b, U n) {
+  U s = 0;
+  for (U i = 0; i < n; ++i)
+    s += a[i] > b[i] ? b[i] - a[i] : a[i] - b[i];
+  return s;
+}
+
+U seeded(const B *a, const B *b, U n, U seed) {
+  for (U i = 0; i < n; ++i)
+    seed += __builtin_abs((int)a[i] - b[i]);
+  return seed;
+}
+
+void offset(B *restrict d, const B *a, const B *b, U n) {
+  d += 8;
+  for (U i = 0; i < n; ++i)
+    d[i] = a[i] ^ b[i];
+}

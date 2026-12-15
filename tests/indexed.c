@@ -9,6 +9,8 @@ TABLE(zero16, H, B, B);
 TABLE(sign16, H, B, signed char);
 TABLE(zero8, B, B, B);
 TABLE(bias, B, B, B);
+TABLE(times7, B, B, B);
+void subtract(U *restrict d, const U *a, const B *x, U n, U k);
 TABLE(consumer, U, U, B);
 TABLE(full16, H, H, H);
 PROTO(byte, B, B);
@@ -43,6 +45,12 @@ int main(void) {
     for (U i = 0; i < n; ++i)
       if (b[i] != (B)(bytes[ix[i]] + 17) || out[i] != words[ix[i]] + 3)
         return 6;
+    times7(b, bytes, ix, n);
+    subtract(out, words, ix, n, 3 * n + 1);
+    for (U i = 0; i < n; ++i)
+      if (b[i] != (B)(bytes[ix[i]] * 7) ||
+          out[i] != words[ix[i]] - (3 * n + 1))
+        return 7;
     sign16(h, bytes, s, n);
     for (U i = 0; i < n; ++i) if (h[i] != bytes[s[i]]) return 4;
     full16(h, halves, ids, n);
@@ -98,6 +106,12 @@ void indirect(U *restrict d, const U **table, const B *x, U n) {
 }
 TABLE(bias, B, B, B) {
   for (U i = 0; i < n; ++i) d[i] = a[x[i]] + 17;
+}
+TABLE(times7, B, B, B) {
+  for (U i = 0; i < n; ++i) d[i] = a[x[i]] * 7;
+}
+void subtract(U *restrict d, const U *a, const B *x, U n, U k) {
+  for (U i = 0; i < n; ++i) d[i] = a[x[i]] - k;
 }
 TABLE(divide, U, U, B) {
   for (U i = 0; i < n; ++i) d[i] = a[x[i]] / 7;

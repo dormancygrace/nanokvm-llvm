@@ -130,10 +130,10 @@ index 514afbb..36530a9 100644
            XTV_AVL(VSMUL_VX, VSMUL_VX)
  #undef XTV_AVL
 diff --git a/llvm/lib/Target/RISCV/RISCVXTVFixed.h b/llvm/lib/Target/RISCV/RISCVXTVFixed.h
-index 3315ea7..9709b03 100644
+index 3315ea7..149b125 100644
 --- a/llvm/lib/Target/RISCV/RISCVXTVFixed.h
 +++ b/llvm/lib/Target/RISCV/RISCVXTVFixed.h
-@@ -159,11 +159,47 @@ struct XTVFixed {
+@@ -159,11 +159,47 @@
  };
  
  // Fold the scalar remainder only when every entry proves that the
@@ -159,7 +159,7 @@ index 3315ea7..9709b03 100644
 +    return std::nullopt;
 +  auto *X = dyn_cast<LoadInst>(Op->getOperand(0));
 +  auto *Y = dyn_cast<LoadInst>(Op->getOperand(1));
-+  if (!X || !Y || !c906ForwardStream(*X, S) || !c906ForwardStream(*Y, S))
++  if (!c906BoundedStreams(S, X, Y))
 +    return std::nullopt;
 +  switch (Op->getOpcode()) {
 +  case Instruction::Add:
@@ -185,7 +185,7 @@ index 3315ea7..9709b03 100644
    using namespace Intrinsic;
    auto *Pre = L.getLoopPreheader();
    auto *IV = dyn_cast<PHINode>(&L.getHeader()->front());
-@@ -187,8 +223,8 @@ static bool stripProduct(Loop &L, StoreInst &S, const XTVFixed &P) {
+@@ -187,8 +223,8 @@
      return false;
    auto *End = Cmp->getOperand(1);
    const DataLayout &DL = S.getModule()->getDataLayout();
@@ -196,7 +196,7 @@ index 3315ea7..9709b03 100644
    for (unsigned I = 0; I < Start->getNumIncomingValues(); ++I) {
      Value *V = Start->getIncomingValue(I);
      if (PatternMatch::match(V, PatternMatch::m_Zero())) {
-@@ -253,6 +289,39 @@ static bool stripProduct(Loop &L, StoreInst &S, const XTVFixed &P) {
+@@ -253,6 +289,39 @@
    auto *Exit = Br->getSuccessor(0);
    if (!Jump || Jump->isConditional() || Exit == BB || Exit->isEHPad())
      return false;
@@ -236,7 +236,7 @@ index 3315ea7..9709b03 100644
    // Paying for saturation state is slower than one or two scalar lanes.
    // Preserve the scalar loop and branch around it for longer remainders.
    IRBuilder<> B(Jump);
-@@ -299,7 +368,14 @@ struct C906ProductTail : OptionalPassInfoMixin<C906ProductTail> {
+@@ -299,7 +368,14 @@
          if (!S || !S->getValueOperand()->getType()->isIntegerTy())
            continue;
          auto P = XTVFixed::match(*S);
@@ -278,10 +278,10 @@ index 3da9cd2..35757a2 100644
        (ins VRNoV0:$a, VRNoV0:$b, GPRNoX0:$avl, uimm5:$vtype), []>, Sched<[WriteVSMulV_M1]>;
    def PseudoXTV_VSMUL_VX_AVL : Pseudo<(outs VRNoV0:$dst),
 diff --git a/llvm/lib/Target/RISCV/RISCVXTheadVector071.h b/llvm/lib/Target/RISCV/RISCVXTheadVector071.h
-index 632e1d7..43da9f2 100644
+index 632e1d7..df406a6 100644
 --- a/llvm/lib/Target/RISCV/RISCVXTheadVector071.h
 +++ b/llvm/lib/Target/RISCV/RISCVXTheadVector071.h
-@@ -172,6 +172,8 @@ unsigned getC906LMUL() {
+@@ -172,6 +172,8 @@
      report_fatal_error("C906 LMUL must be 1,2,4,8");
    return C906LMUL;
  }
@@ -290,7 +290,43 @@ index 632e1d7..43da9f2 100644
  static cl::opt<bool>
      C906Auto("riscv-c906-auto-lmul", cl::Hidden, cl::init(false),
               cl::desc("Estimate C906 fixed vector width from IR"));
-@@ -353,6 +355,19 @@ bool c906UseShortTail(const Function &F) {
+@@ -328,6 +330,28 @@
+ unsigned autoC906Width(const Function &F) {
+   return C906Auto ? 128 * chooseC906LMUL(F) : 128;
+ }
++// Only discard the m1 epilogue for streams that can be rebased by
++// stripTail. A constant offset or a loaded pointer is not a direct base.
++static bool c906BoundedStreams(const StoreInst &S, const LoadInst *A,
++                               const LoadInst *B) {
++  const Function &F = *S.getFunction();
++  if (!A || !B || F.hasFnAttribute(Attribute::NoImplicitFloat) ||
++      F.hasFnAttribute(Attribute::StrictFP) || !c906ForwardStream(*A, S) ||
++      !c906ForwardStream(*B, S))
++    return false;
++  auto base = [](const Value *Ptr) {
++    return dyn_cast<Argument>(cast<GetElementPtrInst>(Ptr)->getPointerOperand());
++  };
++  const auto *D = base(S.getPointerOperand());
++  unsigned Bits = S.getValueOperand()->getType()->getScalarSizeInBits();
++  auto input = [&](const LoadInst *I) {
++    const auto *Src = base(I->getPointerOperand());
++    return Src && Src != D && I->getAlign().value() * 8 >= Bits;
++  };
++  return D && D->hasNoAliasAttr() && S.getAlign().value() * 8 >= Bits &&
++         input(A) && input(B);
++}
++
+ bool c906UseShortTail(const Function &F) {
+   if (F.hasFnAttribute("c906-clip-tail"))
+     return true;
+@@ -347,12 +371,22 @@
+   // Word streams showed excessive code growth for this strategy.
+   if (M >= 4) {
+     unsigned Stores = 0;
+-    bool Narrow = false;
++    bool Narrow = false, Bounded = false;
+     for (const auto &BB : F) {
+       for (const auto &I : BB)
          if (auto *S = dyn_cast<StoreInst>(&I)) {
            ++Stores;
            auto *Op = dyn_cast<BinaryOperator>(S->getValueOperand());
@@ -302,11 +338,17 @@ index 632e1d7..43da9f2 100644
 +                            Instruction::Or, Instruction::Xor}, Op->getOpcode())) {
 +            auto *A = dyn_cast<LoadInst>(Op->getOperand(0));
 +            auto *B = dyn_cast<LoadInst>(Op->getOperand(1));
-+            auto *D = dyn_cast<Argument>(getUnderlyingObject(S->getPointerOperand()));
-+            if (A && B && D && D->hasNoAliasAttr() && c906ForwardStream(*A, *S) &&
-+                c906ForwardStream(*B, *S))
-+              return false;
++            Bounded = c906BoundedStreams(*S, A, B);
 +          }
            Narrow = S->isSimple() && Op &&
                     (Op->getType()->isIntegerTy(8) ||
                      Op->getType()->isIntegerTy(16)) &&
+@@ -365,7 +399,7 @@
+       // whose latch has no hints or progress annotation.
+       SmallVector<std::pair<const BasicBlock *, const BasicBlock *>, 2> Edges;
+       FindFunctionBackedges(F, Edges);
+-      return Edges.size() == 1;
++      return Edges.size() == 1 && !Bounded;
+     }
+   }
+   // The scalar cleanup cost dominates for byte copies and rotates. Avoid
