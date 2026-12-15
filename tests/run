@@ -234,6 +234,37 @@ for level in 2 3; do
     fi
   done
 done
+riscv64-linux-gnu-gcc -march=rv64gc -O2 -ffreestanding -fno-tree-vectorize \
+  -DORACLE -c "$d/integer-tail.c" -o integer-ref.o
+for level in 2 3; do
+  for policy in default auto off; do
+    flags=()
+    case $policy in
+      auto) flags=(-mllvm -riscv-c906-auto-lmul) ;;
+      off) flags=(-mllvm -riscv-c906-dynamic-vl=false) ;;
+    esac
+    "$cc" "${isa[@]}" "${xt[@]}" -O"$level" "${flags[@]}" -c "$d/integer-tail.c" -o integer.o
+    "$tool/bin/llvm-objdump" -d integer.o >integer.dump
+    for fn in subB subH subU overlap; do
+      sed -n "/<$fn>:/,/^$/p" integer.dump >part.dump
+      test -s part.dump
+      dynamic='th\.vsetvli[[:space:]]+zero, [ast][0-9]+,'
+      if [[ $fn == overlap || $policy == off ]]; then
+        if grep -Eq "$dynamic" part.dump; then exit 1; fi
+      elif [[ $policy == auto && $fn != subU ]]; then
+        grep -Eq "$dynamic e(8|16), m4" part.dump
+        grep -Eq "$dynamic e(8|16), m1" part.dump
+      fi
+    done
+    "$ld" -static start.o integer-ref.o integer.o -o integer
+    "$emu" -cpu c906fdv ./integer
+    "$cc" "${isa[@]}" "${xt[@]}" -O"$level" "${flags[@]}" -flto=thin -c "$d/integer-tail.c" -o integer.bc
+    "$ld" --lto-O"$level" -mllvm -mattr=+m,+a,+f,+d,+c,+xtheadvector \
+      -mllvm -verify-machineinstrs "${flags[@]}" -static start.o integer-ref.o integer.bc -o integer-thin
+    "$emu" -cpu c906fdv ./integer-thin
+    echo "Integer streams O$level $policy with and without ThinLTO PASS"
+  done
+done
 # Force the wider indexed policy. A full-width unsigned index can wrap in a
 # signed SEW-sized byte offset. Dynamic masks must stay predicated or scalar.
 (
