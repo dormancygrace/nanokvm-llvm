@@ -1,8 +1,8 @@
 diff --git a/llvm/lib/Target/RISCV/RISCVXTheadVector071.h b/llvm/lib/Target/RISCV/RISCVXTheadVector071.h
-index a102045..921c35c 100644
+index c8cedd3..edf0b49 100644
 --- a/llvm/lib/Target/RISCV/RISCVXTheadVector071.h
 +++ b/llvm/lib/Target/RISCV/RISCVXTheadVector071.h
-@@ -676,6 +676,10 @@ static cl::opt<bool> C906AlignMaps(
+@@ -683,6 +683,10 @@ static cl::opt<bool> C906AlignMaps(
      "riscv-c906-align-maps", cl::Hidden, cl::init(false),
      cl::desc("Version packed C906 binary maps for aligned pointers"));
  
@@ -13,7 +13,7 @@ index a102045..921c35c 100644
  struct C906AlignedMap {
    BasicBlock *Pre, *Body, *Exit;
    Argument *X, *Y, *D;
-@@ -693,8 +697,13 @@ struct C906AlignedMap {
+@@ -700,8 +704,13 @@ struct C906AlignedMap {
          !S.isSimple() || S.getPointerAddressSpace())
        return false;
      Op = dyn_cast<BinaryOperator>(S.getValueOperand());
@@ -29,7 +29,7 @@ index a102045..921c35c 100644
        return false;
      Ty = dyn_cast<FixedVectorType>(Op->getType());
      if (!Ty || !Ty->getElementType()->isIntegerTy() ||
-@@ -782,6 +791,57 @@ struct C906AlignedMap {
+@@ -790,6 +799,60 @@ struct C906AlignedMap {
      B.CreateCondBr(B.CreateICmpEQ(Next, Stop), Done, LoopBB);
    }
  
@@ -48,13 +48,16 @@ index a102045..921c35c 100644
 +    auto *Head = B.CreateAnd(B.CreateNeg(Dst), 7);
 +    auto *Peel = B.CreateAnd(Same, B.CreateIsNotNull(Head));
 +    auto *Long = B.CreateICmpUGE(End, B.getInt64((C906Auto ? 2048 : 512) / Size));
++    // Only peeling converts the element count to bytes. Keep the original
++    // vector loop if the product would wrap, even for non-inbounds GEPs.
++    auto *Fits = B.CreateICmpULE(End, B.getInt64(UINT64_MAX / Size));
 +    auto *Prefix = block("xtv.prefix");
 +    auto *Middle = block("xtv.words");
 +    auto *Suffix = block("xtv.suffix");
 +    auto *Bytes = B.CreateMul(End, B.getInt64(Size));
 +    auto *Tail = B.CreateSub(B.getInt64(Width), Head);
 +    auto *Stop = B.CreateSub(Bytes, Tail);
-+    B.CreateCondBr(B.CreateAnd(Long, Peel), Prefix, Body);
++    B.CreateCondBr(B.CreateAnd(B.CreateAnd(Long, Fits), Peel), Prefix, Body);
 +    Jump->eraseFromParent();
 +
 +    // The full-group range is a multiple of Width. Partition it into
@@ -87,7 +90,7 @@ index a102045..921c35c 100644
    void version() {
      auto *Jump = Pre->getTerminator();
      IRBuilder<> B(Jump);
-@@ -801,7 +861,8 @@ struct C906AlignPass : OptionalPassInfoMixin<C906AlignPass> {
+@@ -809,7 +872,8 @@ struct C906AlignPass : OptionalPassInfoMixin<C906AlignPass> {
    const RISCVTargetMachine &TM;
    explicit C906AlignPass(const RISCVTargetMachine &TM) : TM(TM) {}
    PreservedAnalyses run(Function &F, FunctionAnalysisManager &AM) {
@@ -97,7 +100,7 @@ index a102045..921c35c 100644
          F.hasFnAttribute(Attribute::NoImplicitFloat) ||
          F.hasFnAttribute(Attribute::StrictFP) ||
          !useC906V071(*TM.getSubtargetImpl(F)))
-@@ -814,7 +875,10 @@ struct C906AlignPass : OptionalPassInfoMixin<C906AlignPass> {
+@@ -822,7 +886,10 @@ struct C906AlignPass : OptionalPassInfoMixin<C906AlignPass> {
          if (auto *S = dyn_cast<StoreInst>(&I)) {
            C906AlignedMap Map;
            if (Map.match(*L, *S)) {

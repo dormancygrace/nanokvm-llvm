@@ -15,10 +15,10 @@ index c0521b6..1306479 100644
  
    const auto &PTO = PB.getPipelineTuningOptions();
 diff --git a/llvm/lib/Target/RISCV/RISCVXTheadVector071.h b/llvm/lib/Target/RISCV/RISCVXTheadVector071.h
-index 1e9532a..a102045 100644
+index 944a6bf..c8cedd3 100644
 --- a/llvm/lib/Target/RISCV/RISCVXTheadVector071.h
 +++ b/llvm/lib/Target/RISCV/RISCVXTheadVector071.h
-@@ -669,6 +669,160 @@ bool isC906HalfCast(const Instruction *I) {
+@@ -676,6 +676,161 @@ bool isC906HalfCast(const Instruction *I) {
  }
  
  namespace {
@@ -77,11 +77,12 @@ index 1e9532a..a102045 100644
 +        Cmp->getOperand(0) != Next)
 +      return false;
 +    End = Cmp->getOperand(1);
-+    // Prove a multiple of VF and leave room for conversion to byte counts.
++    // Only the low bits matter for a whole number of groups. A size_t
++    // trip count normally produces an i64 mask of -VF.
 +    const APInt *Mask;
 +    if (!L.isLoopInvariant(End) ||
 +        !PatternMatch::match(End, m_And(m_Value(), m_APInt(Mask))) ||
-+        Mask->getActiveBits() > 60 || (Mask->getZExtValue() & (VF - 1)))
++        (Mask->getZExtValue() & (VF - 1)))
 +      return false;
 +    const DataLayout &DL = S.getModule()->getDataLayout();
 +    auto base = [&](Value *Ptr) -> Argument * {

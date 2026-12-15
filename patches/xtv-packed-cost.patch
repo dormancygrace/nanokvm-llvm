@@ -1,8 +1,8 @@
 diff --git a/llvm/lib/Target/RISCV/RISCVTargetTransformInfo.cpp b/llvm/lib/Target/RISCV/RISCVTargetTransformInfo.cpp
-index ae87108..bbfd388 100644
+index 326c6cb..eb93539 100644
 --- a/llvm/lib/Target/RISCV/RISCVTargetTransformInfo.cpp
 +++ b/llvm/lib/Target/RISCV/RISCVTargetTransformInfo.cpp
-@@ -2592,14 +2592,24 @@ InstructionCost RISCVTTIImpl::getMemoryOpCost(unsigned Opcode, Type *Src,
+@@ -2593,14 +2593,24 @@ InstructionCost RISCVTTIImpl::getMemoryOpCost(unsigned Opcode, Type *Src,
                                                TTI::TargetCostKind CostKind,
                                                TTI::OperandValueInfo OpInfo,
                                                const Instruction *I) const {
@@ -36,7 +36,7 @@ index ae87108..bbfd388 100644
        !Src->isVectorTy() && CostKind == TTI::TCK_RecipThroughput)
      return 5 * getTypeLegalizationCost(Src).first;
 diff --git a/llvm/lib/Target/RISCV/RISCVTargetTransformInfo.h b/llvm/lib/Target/RISCV/RISCVTargetTransformInfo.h
-index 21da06e..af6e0f5 100644
+index 68518e0..a80adb1 100644
 --- a/llvm/lib/Target/RISCV/RISCVTargetTransformInfo.h
 +++ b/llvm/lib/Target/RISCV/RISCVTargetTransformInfo.h
 @@ -33,6 +33,7 @@ bool isC906HalfArithmetic(const Instruction *I);
@@ -48,10 +48,10 @@ index 21da06e..af6e0f5 100644
  bool useC906V071(const RISCVSubtarget &ST);
  bool enableC906IndexedLoads(const Function &F);
 diff --git a/llvm/lib/Target/RISCV/RISCVXTheadVector071.h b/llvm/lib/Target/RISCV/RISCVXTheadVector071.h
-index a9f1baa..1e9532a 100644
+index 5af772e..944a6bf 100644
 --- a/llvm/lib/Target/RISCV/RISCVXTheadVector071.h
 +++ b/llvm/lib/Target/RISCV/RISCVXTheadVector071.h
-@@ -513,6 +513,39 @@ static bool c906LookupTail(const StoreInst &S, const LoadInst &Read) {
+@@ -520,6 +520,39 @@ static bool c906LookupTail(const StoreInst &S, const LoadInst &Read) {
           Dst != G->getPointerOperand();
  }
  
