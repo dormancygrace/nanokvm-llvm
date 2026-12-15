@@ -12,8 +12,19 @@ typedef long I;
 SCALE(scale, 64)
 SCALE(longer, 128)
 
-void butterfly(I *a) {
-  for (unsigned i = 0; i < 8; ++i) {
+void nonnegative(short *restrict out, const I *restrict src,
+                 const I *restrict q) {
+  for (unsigned i = 0; i < 64; ++i) {
+    I v = src[i];
+    if (v >= 0)
+      out[i] = (v + (q[i] >> 1)) / q[i];
+    else
+      out[i] = -((-v + (q[i] >> 1)) / q[i]);
+  }
+}
+
+static inline __attribute__((always_inline)) void transform(I *a, unsigned n) {
+  for (unsigned i = 0; i < n; ++i) {
     I *p = a + i;
     I c = (p[0] * p[8] - p[24] * p[40]) >> 13;
     I d = (p[16] * p[48] + p[32] * p[56]) >> 11;
@@ -31,6 +42,9 @@ void butterfly(I *a) {
     p[8 * 7] = (s - v) * 25;
   }
 }
+
+void butterfly(I *a) { transform(a, 8); }
+void other_trip_count(I *a) { transform(a, 9); }
 
 void reciprocal(short *restrict dst, const I *restrict src,
                 const I *restrict q) {
