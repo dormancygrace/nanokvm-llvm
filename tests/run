@@ -271,6 +271,23 @@ for mode in off size; do
   "$cc" "${isa[@]}" "${xt[@]}" "${flags[@]}" -S "$d/indexed.c" -o lut-control.s
   if grep -Fq 'th.vlx' lut-control.s; then exit 1; fi
 done
+# Only the independent pointer update should fill the shift/load gap.
+for mode in default off; do
+  flags=()
+  if [[ $mode == off ]]; then flags=(-mllvm -riscv-c906-mix=false); fi
+  "$cc" "${isa[@]}" "${xt[@]}" -O3 "${flags[@]}" -S "$d/indexed.c" -o mix.s
+  python3 - "$mode" <<'PY'
+from pathlib import Path
+import sys
+asm = Path('mix.s').read_text()
+for name, load in [('half', 'th.vlxhu.v'), ('word', 'th.vlxwu.v')]:
+    body = asm.split('\n' + name + ':')[1].split('.Lfunc_end')[0]
+    ops = [line.split()[0] for line in body.splitlines() if line.startswith('\t')]
+    i = ops.index('th.vlbu.v')
+    gap = ['th.vsll.vi', 'addi'] if sys.argv[1] == 'default' else ['addi', 'th.vsll.vi']
+    assert ops[i:i+5] == ['th.vlbu.v', 'addi', *gap, load], body
+PY
+done
 python3 "$d/segments.py"
 "$tool/bin/llc" -mtriple=riscv64-linux-gnu -mattr=+xtheadvector,+m,+a,+f,+d,+c -mtune=thead-c906 -verify-machineinstrs -filetype=obj segments.ll -o segments.o
 "$tool/bin/llvm-objdump" -d -M no-aliases segments.o >segments.asm
