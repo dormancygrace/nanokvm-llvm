@@ -368,7 +368,9 @@ for level in 2 3; do
        /th\.vlxbu\.v/ {seen = 1; if (!wide) bad = 1}
        END {exit !seen || bad}' part.dump
   for fn in zero8 bias times7 sub8 and8 or8 xor8; do
-    sed -n "/<$fn>:/,/^$/p" lut.dump >part.dump
+    # Global table references introduce local .Lpcrel_hi labels.
+    awk -v name="<$fn>:" '/^[[:xdigit:]]+ <[^.]/ { show = ($2 == name) }
+      show' lut.dump >part.dump
     grep -Eq 'th\.vsetvli[[:space:]]+zero, [ast][0-9]+, e16, m2' part.dump
   done
   for name in zero16 zero8 byte half word bias consumer subtract times7; do
