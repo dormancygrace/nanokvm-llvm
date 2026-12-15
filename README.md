@@ -373,7 +373,7 @@ are only for the self-contained finite test matrix.
 
 ### Byte difference reductions
 
-For a sum of absolute differences between two unsigned byte streams,
+For a 32-bit sum of absolute differences between two unsigned byte streams,
 the backend recognizes both an absolute value and the equivalent
 unsigned comparison with reversed subtractions. It zero-extends both
 loads into i32 lanes, subtracts the unsigned minimum from the maximum,
