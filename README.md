@@ -291,6 +291,13 @@ scratch registers, save and restore surround the loop. This also applies
 to saturating additions and subtractions. Small inputs can still be
 slower when setup or a scalar tail dominates.
 
+For a signed Q7, Q15 or Q31 product, the vectorizer can replace a
+bounded scalar remainder of at least three elements with one m1 group.
+It proves the range on both entries and requires contiguous accesses
+and a noalias output. The main loop retains its full VL. Smaller tails
+use scalar code. This adds a branch and a second path, so size-optimized
+functions skip it. Disable it with `-mllvm -riscv-c906-dynamic-vl=false`.
+
 ### Optional C906 vector half arithmetic
 
 Use `-march=rv64gc_xtheadvector -mtune=thead-c906 -mllvm -riscv-c906-vector-half`
