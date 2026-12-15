@@ -223,10 +223,10 @@ index 2201c44..06f8589 100644
          if (I.mayHaveSideEffects()) {
 diff --git a/llvm/lib/Target/RISCV/RISCVXTVFold.h b/llvm/lib/Target/RISCV/RISCVXTVFold.h
 new file mode 100644
-index 0000000..f4abcb2
+index 0000000..e257afc
 --- /dev/null
 +++ b/llvm/lib/Target/RISCV/RISCVXTVFold.h
-@@ -0,0 +1,238 @@
+@@ -0,0 +1,261 @@
 +//===-- RISCVXTVFold.h - Bounded C906 byte folds -------------*- C++ -*-===//
 +//
 +// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
@@ -315,6 +315,29 @@ index 0000000..f4abcb2
 +  return dyn_cast<Argument>(G->getPointerOperand());
 +}
 +
++// The VF estimate budgets only the two byte streams and SAD. Do not
++// force that width for a second reduction or unrelated work in the latch.
++static bool onlyByteSAD(BasicBlock &BB, PHINode &IV, BinaryOperator &Add) {
++  auto *Br = dyn_cast<CondBrInst>(BB.getTerminator());
++  auto *Cmp = Br ? dyn_cast<ICmpInst>(Br->getCondition()) : nullptr;
++  Value *Next = IV.getIncomingValueForBlock(&BB);
++  if (!Cmp || Cmp->getOperand(0) != Next || !llvm::hasNItems(BB.phis(), 2))
++    return false;
++  SmallPtrSet<Value *, 16> Chain{Br, Cmp, Next, &IV};
++  SmallVector<Value *, 16> Pending{&Add};
++  while (!Pending.empty()) {
++    auto *I = dyn_cast<Instruction>(Pending.pop_back_val());
++    if (!I || I->getParent() != &BB || !Chain.insert(I).second ||
++        isa<PHINode>(I))
++      continue;
++    for (Value *V : I->operands())
++      Pending.push_back(V);
++  }
++  return llvm::all_of(BB, [&](Instruction &I) {
++    return Chain.contains(&I) || isa<DbgInfoIntrinsic>(I);
++  });
++}
++
 +static bool preferByteSAD(Loop &L) {
 +  auto *BB = L.getHeader();
 +  auto *IV = L.getCanonicalInductionVariable();
@@ -336,7 +359,7 @@ index 0000000..f4abcb2
 +      if (Add->getOperand(I) != &P)
 +        continue;
 +      auto [X, Y] = byteDiffInputs(Add->getOperand(!I));
-+      if (byteInput(X, IV) && byteInput(Y, IV))
++      if (byteInput(X, IV) && byteInput(Y, IV) && onlyByteSAD(*BB, *IV, *Add))
 +        return true;
 +    }
 +  }
