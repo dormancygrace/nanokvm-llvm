@@ -173,7 +173,7 @@ for level in 2 3; do
       grep -Fq 'e8, m' part.dump
       grep -Fq "e${fn#add}, m" part.dump
     done
-    "$ld" -static start.o packed-ref.o packed.o -o packed-test
+    "$ld" -static ../start.o packed-ref.o packed.o -o packed-test
     "$emu" -cpu c906fdv ./packed-test
   done
 done
