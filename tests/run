@@ -626,6 +626,14 @@ for level in 2 3; do
     grep -Fq 'th.vwmaccu.vx' part.dump
     grep -Eq 'th\.vsetvli[[:space:]]+zero, [ast][0-9]+, e8, m1' part.dump
   done
+  for fn in wrong_shift signed_fields gray5 offset biased; do
+    sed -n "/<$fn>:/,/^$/p" weighted.dump >part.dump
+    test -s part.dump
+    if grep -Eq 'th\.vsetvli[[:space:]]+zero, [ast][0-9]+, e8, m1' part.dump; then
+      echo "Unexpected weighted tail in $fn" >&2
+      exit 1
+    fi
+  done
   "$ld" -static start.o auto-segments-ref.o weighted.o -o "weighted-$level"
   "$emu" -cpu c906fdv "./weighted-$level"
 done
@@ -699,6 +707,22 @@ for fn in add sub pair; do
 done
 "$ld" -static start.o auto-fixed-ref.o sat-tail.o -o sat-tail
 "$emu" -cpu c906fdv ./sat-tail
+riscv64-linux-gnu-gcc -march=rv64gc -mabi=lp64d -O2 -ffreestanding -DORACLE \
+  -c "$d/sat-tail.c" -o partial-ref.o
+"$cc" "${isa[@]}" "${xt[@]}" -O3 -c "$d/sat-tail.c" -o partial.o
+"$tool/bin/llvm-objdump" -d partial.o >partial.dump
+for fn in add8 sub8 add16 sub16 add32 sub32 reverse first; do
+  sed -n "/<$fn>:/,/^$/p" partial.dump >part.dump
+  bits=${fn//[!0-9]/}
+  grep -Eq "th\.vsetvli[[:space:]]+zero, [ast][0-9]+, e${bits:-8}, m1" part.dump
+  case $fn in
+    add*) grep -Fwq th.vsaddu.vv part.dump ;;
+    sub*) grep -Fwq th.vssubu.vv part.dump ;;
+    *) grep -Fwq th.vsadd.vv part.dump; grep -Fwq th.vssub.vv part.dump ;;
+  esac
+done
+"$ld" -static start.o partial-ref.o partial.o -o partial
+"$emu" -cpu c906fdv ./partial
 riscv64-linux-gnu-gcc -march=rv64gc -mabi=lp64d -O2 -ffreestanding -DORACLE \
   -c "$d/fixed-wide.c" -o fixed-wide-ref.o
 for level in 2 3; do
