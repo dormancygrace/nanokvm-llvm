@@ -10,6 +10,11 @@ TABLE(sign16, H, B, signed char);
 TABLE(zero8, B, B, B);
 TABLE(bias, B, B, B);
 TABLE(times7, B, B, B);
+B global_table[256];
+void sub8(B *, const B *, const B *, U, B);
+TABLE(and8, B, B, B);
+TABLE(or8, B, B, B);
+void xor8(B *, const B *, U, B);
 void subtract(U *restrict d, const U *a, const B *x, U n, U k);
 TABLE(consumer, U, U, B);
 TABLE(full16, H, H, H);
@@ -20,11 +25,12 @@ PROTO(high, B, U);
 PROTO(masked, B, U);
 int main(void) {
   B bytes[256], ix[131];
-  H halves[256], ids[131], h[131]; B b[131]; signed char s[131];
+  H halves[256], ids[131], h[131]; B b[132]; signed char s[131];
   U words[256], u[131], out[131];
   for (U i = 0; i < 256; ++i) {
     words[i] = ~i * 0x9e3779b9u;
     bytes[i] = halves[i] = words[i];
+    global_table[i] = bytes[i] ^ 0xdf;
   }
   for (U i = 0; i < 131; ++i) u[i] = ix[i] = ~i * 13;
 #define CHECK(name, a, ids)                                                    \
@@ -37,20 +43,40 @@ int main(void) {
   }
   for (U n = 0; n <= 131; ++n) {
     zero16(h, bytes, ix, n);
+    b[n] = 42;
     zero8(b, bytes, ix, n);
+    if (b[n] != 42) return 8;
     for (U i = 0; i < n; ++i)
       if (h[i] != bytes[ix[i]] || b[i] != h[i]) return 3;
+    b[n] = 42;
     bias(b, bytes, ix, n);
+    if (b[n] != 42) return 8;
     consumer(out, words, ix, n);
     for (U i = 0; i < n; ++i)
       if (b[i] != (B)(bytes[ix[i]] + 17) || out[i] != words[ix[i]] + 3)
         return 6;
+    b[n] = 42;
     times7(b, bytes, ix, n);
+    if (b[n] != 42) return 8;
     subtract(out, words, ix, n, 3 * n + 1);
     for (U i = 0; i < n; ++i)
       if (b[i] != (B)(bytes[ix[i]] * 7) ||
           out[i] != words[ix[i]] - (3 * n + 1))
         return 7;
+    B k = 13 * n + 151;
+    b[n] = 42;
+    sub8(b, bytes, ix, n, k);
+    if (b[n] != 42) return 9;
+    for (U i = 0; i < n; ++i) if (b[i] != (B)(bytes[ix[i]] - k)) return 9;
+    and8(b, bytes, ix, n);
+    if (b[n] != 42) return 10;
+    for (U i = 0; i < n; ++i) if (b[i] != (bytes[ix[i]] & 165)) return 10;
+    or8(b, bytes, ix, n);
+    if (b[n] != 42) return 11;
+    for (U i = 0; i < n; ++i) if (b[i] != (bytes[ix[i]] | 81)) return 11;
+    xor8(b, ix, n, k);
+    if (b[n] != 42) return 12;
+    for (U i = 0; i < n; ++i) if (b[i] != (global_table[ix[i]] ^ k)) return 12;
     sign16(h, bytes, s, n);
     for (U i = 0; i < n; ++i) if (h[i] != bytes[s[i]]) return 4;
     full16(h, halves, ids, n);
@@ -103,6 +129,19 @@ TABLE(stepout, U, U, B) {
 void indirect(U *restrict d, const U **table, const B *x, U n) {
   const U *a = *table;
   for (U i = 0; i < n; ++i) d[i] = a[x[i]];
+}
+void sub8(B *restrict d, const B *a, const B *x, U n, B k) {
+  for (U i = 0; i < n; ++i) d[i] = a[x[i]] - k;
+}
+TABLE(and8, B, B, B) {
+  for (U i = 0; i < n; ++i) d[i] = a[x[i]] & 165;
+}
+TABLE(or8, B, B, B) {
+  for (U i = 0; i < n; ++i) d[i] = a[x[i]] | 81;
+}
+extern B global_table[256];
+void xor8(B *restrict d, const B *x, U n, B k) {
+  for (U i = 0; i < n; ++i) d[i] = global_table[x[i]] ^ k;
 }
 TABLE(bias, B, B, B) {
   for (U i = 0; i < n; ++i) d[i] = a[x[i]] + 17;

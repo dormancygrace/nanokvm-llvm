@@ -416,3 +416,7 @@ Use `-mllvm -riscv-c906-dynamic-vl=false` to disable dynamic tails.
 Signed and unsigned saturating add and subtract can use the bounded
 m1 tail at e8, e16 and e32. A second operation may reuse either input.
 The expansion preserves the caller's sticky saturation state.
+
+Byte lookups can also finish up to 15 elements in one e16,m2 group.
+Both the index and the table byte are zero-extended. The final byte
+store preserves wrapping arithmetic with one scalar right operand.
