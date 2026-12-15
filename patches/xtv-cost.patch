@@ -1,12 +1,34 @@
+diff --git a/llvm/include/llvm/Passes/PassBuilder.h b/llvm/include/llvm/Passes/PassBuilder.h
+index 0221cda..de64daa 100644
+--- a/llvm/include/llvm/Passes/PassBuilder.h
++++ b/llvm/include/llvm/Passes/PassBuilder.h
+@@ -139,6 +139,9 @@
+       PassInstrumentationCallbacks *PIC = nullptr,
+       IntrusiveRefCntPtr<vfs::FileSystem> FS = vfs::getRealFileSystem());
+ 
++  /// Expose pipeline restrictions to target extension callbacks.
++  const PipelineTuningOptions &getPipelineTuningOptions() const { return PTO; }
++
+   /// Cross register the analysis managers through their proxies.
+   ///
+   /// This is an interface that can be used to cross register each
 diff --git a/llvm/lib/Target/RISCV/RISCVTargetMachine.cpp b/llvm/lib/Target/RISCV/RISCVTargetMachine.cpp
-index e47bfd1..95e5313 100644
+index e47bfd1..6388367 100644
 --- a/llvm/lib/Target/RISCV/RISCVTargetMachine.cpp
 +++ b/llvm/lib/Target/RISCV/RISCVTargetMachine.cpp
-@@ -700,6 +700,7 @@ void RISCVTargetMachine::registerPassBuilderCallbacks(PassBuilder &PB) {
+@@ -697,9 +697,14 @@
+           FPM.addPass(C906ProductTail(*this));
+       });
+ 
++  const auto &PTO = PB.getPipelineTuningOptions();
++  const bool AllowStoreHints = PTO.LoopVectorization && PTO.LoopInterleaving;
    PB.registerVectorizerStartEPCallback(
-       [this](FunctionPassManager &FPM, OptimizationLevel Level) {
+-      [this](FunctionPassManager &FPM, OptimizationLevel Level) {
++      [this, AllowStoreHints](FunctionPassManager &FPM, OptimizationLevel Level) {
          if (Level >= OptimizationLevel::O2) {
-+          FPM.addPass(C906StorePolicy(*this));
++          // Both the width and the interleave count are forced LV hints.
++          if (AllowStoreHints)
++            FPM.addPass(C906StorePolicy(*this));
            FPM.addPass(C906HalfWidth(*this));
            FPM.addPass(C906WeightedWidth(*this));
            FPM.addPass(C906ClipWidth(*this));
