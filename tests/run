@@ -307,8 +307,7 @@ for level in 2 3; do
     done
   done
 done
-# The cost hook cannot distinguish arithmetic consumers from direct stores.
-# At the default VF keep the original RGB arithmetic plan (8 pixels).
+# Only the complete weighted expression should request the 16-pixel plan.
 segcc() { "$cc" "${isa[@]}" "${xt[@]}" -O3 -S "$d/auto-segments.c" "$@"; }
 segcc -o segment-default.s
 for pair in split:3 pair16:2 quad32:4 five8:5; do
@@ -318,6 +317,35 @@ done
 sed -n '/^join:/,/^\.Lfunc_end/p' segment-default.s >part.s
 grep -Fq 'th.vsseg3e.v' part.s
 segcc -emit-llvm -o segment-default.ll
+# Check the specific functions executed by the unforced runtime oracle.
+for level in 2 3; do
+  "$cc" "${isa[@]}" "${xt[@]}" -O"$level" -c "$d/auto-segments.c" -o weighted.o
+  "$tool/bin/llvm-objdump" -d -M no-aliases weighted.o >weighted.dump
+  for item in gray2:2 blend:2 gray:3 gray4:4; do
+    sed -n "/<${item%:*}>:/,/^$/p" weighted.dump >part.dump
+    grep -Fq "th.vlseg${item#*:}e.v" part.dump
+    grep -Fq 'th.vwmaccu.vx' part.dump
+  done
+  "$ld" -static start.o auto-segments-ref.o weighted.o -o "weighted-$level"
+  "$emu" -cpu c906fdv "./weighted-$level"
+done
+sed -n '/^define .*@biased(/,/^}/p' segment-default.ll >part.ll
+grep -Fq 'load <24 x i8>' part.ll
+# LV may choose VF 16 for a pair even without a hint. Inspect its input.
+segcc -mllvm -print-before=loop-vectorize -mllvm -print-module-scope \
+  -o /dev/null 2>weighted.log
+python3 - <<'PY'
+import re
+from pathlib import Path
+log = Path('weighted.log').read_text()
+for name in ['gray2', 'low', 'high', 'wrong_shift', 'signed_fields', 'gray5', 'offset']:
+    dump = log.split('LoopVectorizePass on ' + name + ' ***')[1].split('*** IR Dump')[0]
+    body = dump.split('@' + name + '(')[1].split('}')[0]
+    loop = re.search(r'!llvm.loop (!\d+)', body)[1]
+    md = re.search(rf'^{loop} = distinct (.*)', dump, re.M)[1]
+    widths = re.findall(r'^(!\d+) = !\{!"llvm.loop.vectorize.width", i32 16\}', dump, re.M)
+    assert any(tag in re.findall(r'!\d+', md) for tag in widths) == (name == 'gray2')
+PY
 for item in 'pair64:4 x i64' 'five32:20 x i32' 'eight8:128 x i8'; do
   name=${item%:*}
   sed -n "/^define .*@$name(/,/^}/p" segment-default.ll >part.ll
@@ -343,7 +371,14 @@ if grep -Eq 'th\.v[ls]seg' nonpower.s; then exit 1; fi
 segcc -mllvm -riscv-c906-segments=false -o segment-off.s
 if grep -Eq 'th\.v[ls]seg' segment-off.s; then exit 1; fi
 sed -n '/^define .*@gray(/,/^}/p' segment-default.ll >gray.ll
-grep -Fq 'load <24 x i8>' gray.ll
+grep -Fq 'load <48 x i8>' gray.ll
+sed -n '/^gray:/,/^\.Lfunc_end/p' segment-default.s >part.s
+for op in vlseg3e.v vwmulu.vv vwmaccu.vx vnsrl.vi; do
+  grep -Fq "th.$op" part.s
+done
+segcc -mllvm -riscv-c906-segments=false -emit-llvm -o segment-off.ll
+sed -n '/^define .*@gray(/,/^}/p' segment-off.ll >gray-off.ll
+grep -Fq 'load <24 x i8>' gray-off.ll
 for level in 2 3; do
   for width in 16 32; do
     check_loop auto-fixed "$level" "$width" vsmul.vv vsmul.vx vnclip{,u}.v{i,x,v} vsadd.vv vssub.vv

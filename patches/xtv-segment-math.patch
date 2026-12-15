@@ -1,0 +1,267 @@
+diff --git a/llvm/lib/Target/RISCV/RISCVTargetMachine.cpp b/llvm/lib/Target/RISCV/RISCVTargetMachine.cpp
+index a787beb..b40ea16 100644
+--- a/llvm/lib/Target/RISCV/RISCVTargetMachine.cpp
++++ b/llvm/lib/Target/RISCV/RISCVTargetMachine.cpp
+@@ -700,6 +700,7 @@ void RISCVTargetMachine::registerPassBuilderCallbacks(PassBuilder &PB) {
+   PB.registerVectorizerStartEPCallback(
+       [this](FunctionPassManager &FPM, OptimizationLevel Level) {
+         if (Level >= OptimizationLevel::O2) {
++          FPM.addPass(C906WeightedWidth(*this));
+           FPM.addPass(C906ClipWidth(*this));
+           FPM.addPass(C906LastPolicy(*this));
+         }
+diff --git a/llvm/lib/Target/RISCV/RISCVXTVInterleave.h b/llvm/lib/Target/RISCV/RISCVXTVInterleave.h
+index c5613cf..563f769 100644
+--- a/llvm/lib/Target/RISCV/RISCVXTVInterleave.h
++++ b/llvm/lib/Target/RISCV/RISCVXTVInterleave.h
+@@ -184,6 +184,241 @@ struct XTVSegment {
+   }
+ };
+ 
++// Weighted high byte of a sum of 2..4 unsigned byte products. Recognize
++// the scalar expression to choose VF and prove the complete shuffle
++// network again after vectorization, without depending on the hint.
++struct XTVWeighted {
++  SmallVector<std::pair<Value *, unsigned>, 4> Terms;
++  static bool byte(Type *T) {
++    return T->isIntegerTy(8) ||
++           T == FixedVectorType::get(Type::getInt8Ty(T->getContext()), 16);
++  }
++  bool collect(Value *V, unsigned Depth = 0) {
++    if (Depth > 3 || Terms.size() >= 4 || !V->hasOneUse())
++      return false;
++    unsigned K = 1;
++    if (auto *Op = dyn_cast<BinaryOperator>(V)) {
++      if (Op->getOpcode() == Instruction::Add)
++        return collect(Op->getOperand(0), Depth + 1) &&
++               collect(Op->getOperand(1), Depth + 1);
++      auto *C = XTVFixed::constant(Op->getOperand(1));
++      if (Op->getOpcode() != Instruction::Mul || !C || !C->getValue().isIntN(8))
++        return false;
++      K = C->getZExtValue();
++      V = Op->getOperand(0);
++    }
++    auto *Ext = dyn_cast<ZExtInst>(V);
++    if (!Ext || !byte(Ext->getSrcTy()) || !Ext->hasOneUse())
++      return false;
++    Terms.emplace_back(Ext->getOperand(0), K);
++    return true;
++  }
++  bool match(StoreInst &S) {
++    auto *Tr = dyn_cast<TruncInst>(S.getValueOperand());
++    auto *Shr = Tr ? dyn_cast<BinaryOperator>(Tr->getOperand(0)) : nullptr;
++    if (!Tr || !Tr->hasOneUse() || !byte(Tr->getType()) || !Shr ||
++        Shr->getOpcode() != Instruction::LShr || !Shr->hasOneUse() ||
++        !Shr->getType()->getScalarType()->isIntegerTy(16) ||
++        !XTVSegment::simple(&S, 8))
++      return false;
++    auto *C = XTVFixed::constant(Shr->getOperand(1));
++    return C && C->equalsInt(8) && collect(Shr->getOperand(0)) &&
++           Terms.size() >= 2 && allowC906Segments(8, Terms.size());
++  }
++  bool contiguous(Loop &L, StoreInst &S) {
++    auto *IV = L.getCanonicalInductionVariable();
++    auto *Out = dyn_cast<GetElementPtrInst>(S.getPointerOperand());
++    if (!IV || !Out || !Out->getSourceElementType()->isIntegerTy(8) ||
++        Out->getNumIndices() != 1 || Out->getOperand(1) != IV ||
++        !L.isLoopInvariant(Out->getPointerOperand()))
++      return false;
++    const auto &DL = S.getModule()->getDataLayout();
++    Value *Base = nullptr;
++    unsigned Seen = 0;
++    for (auto [V, K] : Terms) {
++      auto *Load = dyn_cast<LoadInst>(V);
++      if (!Load || !Load->hasOneUse() || !XTVSegment::simple(Load, 8) ||
++          Load->getParent() != S.getParent())
++        return false;
++      int64_t Offset = 0;
++      auto *B = GetPointerBaseWithConstantOffset(Load->getPointerOperand(),
++                                                 Offset, DL);
++      if ((Base && Base != B) || uint64_t(Offset) >= Terms.size())
++        return false;
++      Seen |= 1u << Offset;
++      Base = B;
++    }
++    auto *G = dyn_cast<GetElementPtrInst>(Base);
++    if (Seen != (1u << Terms.size()) - 1 || !G ||
++        !G->getSourceElementType()->isIntegerTy(8) || G->getNumIndices() != 1 ||
++        !L.isLoopInvariant(G->getPointerOperand()))
++      return false;
++    auto *Op = dyn_cast<BinaryOperator>(G->getOperand(1));
++    if (!Op || Op->getOperand(0) != IV)
++      return false;
++    auto *C = dyn_cast<ConstantInt>(Op->getOperand(1));
++    return C && ((Op->getOpcode() == Instruction::Mul &&
++                  C->equalsInt(Terms.size())) ||
++                 (Op->getOpcode() == Instruction::Shl &&
++                  isPowerOf2_32(Terms.size()) &&
++                  C->equalsInt(Log2_32(Terms.size()))));
++  }
++  // InstCombine may fold two zext shuffles into a little-endian word:
++  // (lo + hi*256)*A + hi*B. Recover the byte coefficients modulo 2^16.
++  static LoadInst *packedPair(StoreInst &S,
++                              SmallVectorImpl<unsigned> &Weights) {
++    auto *Tr = dyn_cast<TruncInst>(S.getValueOperand());
++    if (!Tr ||
++        Tr->getType() !=
++            FixedVectorType::get(Type::getInt8Ty(S.getContext()), 16) ||
++        !Tr->hasOneUse() || !XTVSegment::simple(&S, 8) ||
++        !allowC906Segments(8, 2) ||
++        !S.getModule()->getDataLayout().isLittleEndian())
++      return nullptr;
++    auto high = [](Value *V) -> Value * {
++      auto *Op = dyn_cast<BinaryOperator>(V);
++      if (!Op || !Op->hasOneUse() || Op->getOpcode() != Instruction::LShr ||
++          !Op->getType()->getScalarType()->isIntegerTy(16))
++        return nullptr;
++      auto *C = XTVFixed::constant(Op->getOperand(1));
++      return C && C->equalsInt(8) ? Op->getOperand(0) : nullptr;
++    };
++    auto *Sum = dyn_cast_or_null<BinaryOperator>(high(Tr->getOperand(0)));
++    if (!Sum || !Sum->hasOneUse() || Sum->getOpcode() != Instruction::Add)
++      return nullptr;
++    auto *X = dyn_cast<BinaryOperator>(Sum->getOperand(0));
++    auto *Y = dyn_cast<BinaryOperator>(Sum->getOperand(1));
++    if (!X || !Y || !X->hasOneUse() || !Y->hasOneUse() ||
++        X->getOpcode() != Instruction::Mul ||
++        Y->getOpcode() != Instruction::Mul)
++      return nullptr;
++    if (!isa<BitCastInst>(X->getOperand(0)))
++      std::swap(X, Y);
++    auto *Word = dyn_cast<BitCastInst>(X->getOperand(0));
++    auto *A = XTVFixed::constant(X->getOperand(1));
++    auto *B = XTVFixed::constant(Y->getOperand(1));
++    if (!Word || !Word->hasNUses(2) || high(Y->getOperand(0)) != Word || !A ||
++        !B)
++      return nullptr;
++    auto *Freeze = dyn_cast<FreezeInst>(Word->getOperand(0));
++    if (!Freeze || !Freeze->hasOneUse())
++      return nullptr;
++    auto *L = dyn_cast<LoadInst>(Freeze->getOperand(0));
++    if (!L || L->getParent() != S.getParent() || !L->hasOneUse() ||
++        !XTVSegment::simple(L, 8) ||
++        L->getType() !=
++            FixedVectorType::get(Type::getInt8Ty(S.getContext()), 32))
++      return nullptr;
++    unsigned Lo = A->getZExtValue(),
++             Hi = (Lo * 256 + B->getZExtValue()) & 65535;
++    if (Lo > 255 || Hi > 255)
++      return nullptr;
++    Weights.append({Lo, Hi});
++    return L;
++  }
++  bool lower(StoreInst &S) {
++    using namespace Intrinsic;
++    if (!S.getValueOperand()->getType()->isVectorTy())
++      return false;
++    SmallVector<unsigned, 4> Weights;
++    LoadInst *L = packedPair(S, Weights);
++    if (!L && !match(S))
++      return false;
++    unsigned NF = L ? 2 : Terms.size(), Seen = 0;
++    Weights.resize(NF);
++    for (auto [V, K] : Terms) {
++      auto *Sh = dyn_cast<ShuffleVectorInst>(V);
++      if (!Sh || !Sh->hasOneUse())
++        return false;
++      auto *Input = dyn_cast<LoadInst>(Sh->getOperand(0));
++      if (!Input || (L && L != Input) || !Input->hasNUses(NF) ||
++          !XTVSegment::simple(Input, 8) ||
++          Input->getParent() != S.getParent() ||
++          Input->getType() !=
++              FixedVectorType::get(Type::getInt8Ty(S.getContext()), 16 * NF))
++        return false;
++      L = Input;
++      unsigned Field = Sh->getMaskValue(0);
++      if (Field >= NF || (Seen & (1u << Field)))
++        return false;
++      for (unsigned I = 0; I < 16; ++I)
++        if (Sh->getMaskValue(I) != int(I * NF + Field))
++          return false;
++      Seen |= 1u << Field;
++      Weights[Field] = K;
++    }
++    XTVSegment Seg{NF, 1, 8};
++    Value *Tuple = Seg.load(L, true);
++    IRBuilder<> B(&S);
++    Type *T = Seg.carrier(B), *W = ScalableVectorType::get(B.getInt8Ty(), 16);
++    auto *Mode = Seg.mode(B);
++    Value *Scale = B.CreateIntrinsic(xtheadvector_vmv_v_x, {T},
++                                     {B.getInt64(Weights[0]), Mode});
++    Value *Acc =
++        B.CreateIntrinsic(xtheadvector_vwmulu_vv, {W, T},
++                          {B.CreateExtractValue(Tuple, 0), Scale, Mode});
++    for (unsigned I = 1; I < NF; ++I)
++      Acc = B.CreateIntrinsic(
++          xtheadvector_vwmaccu_vx, {W, T},
++          {Acc, B.getInt64(Weights[I]), B.CreateExtractValue(Tuple, I), Mode});
++    Value *Result = B.CreateIntrinsic(xtheadvector_vnsrl_vi, {T, W},
++                                      {Acc, B.getInt64(8), Mode});
++    Value *Old = S.getValueOperand();
++    Seg.store(&S, {Result});
++    RecursivelyDeleteTriviallyDeadInstructions(Old);
++    return true;
++  }
++};
++
++struct C906WeightedWidth : OptionalPassInfoMixin<C906WeightedWidth> {
++  const RISCVTargetMachine &TM;
++  explicit C906WeightedWidth(const RISCVTargetMachine &TM) : TM(TM) {}
++  PreservedAnalyses run(Function &F, FunctionAnalysisManager &AM) {
++    if (!useC906V071(*TM.getSubtargetImpl(F)) || F.hasOptSize() ||
++        F.hasFnAttribute(Attribute::NoImplicitFloat) ||
++        F.hasFnAttribute(Attribute::StrictFP) ||
++        VectorizerParams::VectorizationFactor.getKnownMinValue() ||
++        VectorizerParams::isInterleaveForced() || C906LMUL.getNumOccurrences())
++      return PreservedAnalyses::all();
++    bool Changed = false;
++    for (Loop *L : AM.getResult<LoopAnalysis>(F).getLoopsInPreorder()) {
++      if (L->getNumBlocks() != 1 ||
++          hasVectorizeTransformation(L) != TM_Unspecified ||
++          hasDisableAllTransformsHint(L) ||
++          findOptionMDForLoop(L, "llvm.loop.vectorize.width") ||
++          findOptionMDForLoop(L, "llvm.loop.interleave.count") ||
++          findOptionMDForLoop(L, "llvm.loop.isvectorized"))
++        continue;
++      StoreInst *Out = nullptr;
++      for (auto &I : *L->getHeader())
++        if (I.mayHaveSideEffects()) {
++          if (Out || !isa<StoreInst>(I)) {
++            Out = nullptr;
++            break;
++          }
++          Out = cast<StoreInst>(&I);
++        }
++      XTVWeighted M;
++      if (!Out || !Out->getValueOperand()->getType()->isIntegerTy(8) ||
++          !M.match(*Out) || !M.contiguous(*L, *Out))
++        continue;
++      // Unit weights can fold to a bare word, a masked low byte or a
++      // subtraction. None matches the two-multiply packedPair contract.
++      if (M.Terms.size() == 2 &&
++          (M.Terms[0].second == 1 || M.Terms[1].second == 1))
++        continue;
++      addStringMetadataToLoop(L, "llvm.loop.vectorize.width", 16);
++      addStringMetadataToLoop(L, "llvm.loop.interleave.count", 1);
++      Changed = true;
++    }
++    if (!Changed)
++      return PreservedAnalyses::all();
++    PreservedAnalyses PA;
++    PA.preserveSet<CFGAnalyses>();
++    return PA;
++  }
++};
++
+ static bool lowerXTVSegments(Function &F) {
+   bool Changed = false;
+   for (auto &BB : F) {
+@@ -196,7 +431,7 @@ static bool lowerXTVSegments(Function &F) {
+       Changed |= XTVSegment::split(L);
+     for (auto &I : make_early_inc_range(BB))
+       if (auto *S = dyn_cast<StoreInst>(&I))
+-        Changed |= XTVSegment::join(S);
++        Changed |= XTVWeighted().lower(*S) || XTVSegment::join(S);
+   }
+   return Changed;
+ }
