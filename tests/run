@@ -259,7 +259,9 @@ for level in 2 3; do
   "$cc" "${isa[@]}" "${xt[@]}" -O"$level" -S -emit-llvm "$d/indexed.c" -o lut.ll
   sed -n "/<zero8>:/,/^$/p" lut.dump >part.dump
   grep -Fwq th.vsb.v part.dump
-  grep -Fq e16 part.dump
+  awk '/th\.vsetvli/ {wide = /, e16, /}
+       /th\.vlxbu\.v/ {seen = 1; if (!wide) bad = 1}
+       END {exit !seen || bad}' part.dump
   for name in zero16 zero8 byte half word; do
     sed -n "/<$name>:/,/^$/p" lut.dump >part.dump
     grep -Fq 'th.vlx' part.dump
