@@ -1,0 +1,166 @@
+diff --git a/llvm/lib/Target/RISCV/RISCVTargetTransformInfo.cpp b/llvm/lib/Target/RISCV/RISCVTargetTransformInfo.cpp
+index ae87108..326c6cb 100644
+--- a/llvm/lib/Target/RISCV/RISCVTargetTransformInfo.cpp
++++ b/llvm/lib/Target/RISCV/RISCVTargetTransformInfo.cpp
+@@ -2061,8 +2061,9 @@ InstructionCost RISCVTTIImpl::getCastInstrCost(unsigned Opcode, Type *Dst,
+         (Opcode == Instruction::SIToFP || Opcode == Instruction::UIToFP) &&
+         Dst->getScalarSizeInBits() == Src->getScalarSizeInBits())
+       return c906Cost(Dst, CostKind);
+-    if (CostKind == TTI::TCK_RecipThroughput && c906ScalarProducer(I))
+-      return cast<FixedVectorType>(Dst)->getNumElements() *
++    unsigned VF = cast<FixedVectorType>(Dst)->getNumElements();
++    if (CostKind == TTI::TCK_RecipThroughput && c906ScalarProducer(I, VF))
++      return VF *
+              (2 + TTI::TCC_Expensive);
+     if (CCH == TTI::CastContextHint::Normal &&
+         (((Opcode == Instruction::SExt || Opcode == Instruction::ZExt) &&
+diff --git a/llvm/lib/Target/RISCV/RISCVTargetTransformInfo.h b/llvm/lib/Target/RISCV/RISCVTargetTransformInfo.h
+index 21da06e..68518e0 100644
+--- a/llvm/lib/Target/RISCV/RISCVTargetTransformInfo.h
++++ b/llvm/lib/Target/RISCV/RISCVTargetTransformInfo.h
+@@ -37,7 +37,7 @@ bool c906UseShortTail(const Function &F, unsigned Iters);
+ bool useC906V071(const RISCVSubtarget &ST);
+ bool enableC906IndexedLoads(const Function &F);
+ const Value *c906LookupResult(const Instruction &Lookup);
+-bool c906ScalarProducer(const Instruction *I);
++bool c906ScalarProducer(const Instruction *I, unsigned VF = 0);
+ bool allowC906Index(const GetElementPtrInst &G);
+ bool forceC906Segments();
+ 
+diff --git a/llvm/lib/Target/RISCV/RISCVXTVFixed.h b/llvm/lib/Target/RISCV/RISCVXTVFixed.h
+index 0163da2..57e99bc 100644
+--- a/llvm/lib/Target/RISCV/RISCVXTVFixed.h
++++ b/llvm/lib/Target/RISCV/RISCVXTVFixed.h
+@@ -605,11 +605,10 @@ struct C906StorePolicy : OptionalPassInfoMixin<C906StorePolicy> {
+         Changed = true;
+         continue;
+       }
+-      // Avoid interfering with cross-loop policies, including last-index scans.
+-      if (Loops.size() != 1 || L->getNumBlocks() != 1)
++      if (L->getParentLoop() || L->getNumBlocks() != 1)
+         continue;
+       // The SAD matcher accounts for an optional second accumulator.
+-      if (unsigned VF = C906Auto ? preferredSADWidth(*L) : 0) {
++      if (unsigned VF = Loops.size() == 1 && C906Auto ? preferredSADWidth(*L) : 0) {
+         addStringMetadataToLoop(L, "llvm.loop.vectorize.width", VF);
+         addStringMetadataToLoop(L, "llvm.loop.interleave.count", 1);
+         Changed = true;
+@@ -628,6 +627,17 @@ struct C906StorePolicy : OptionalPassInfoMixin<C906StorePolicy> {
+       if (!S || !L->getCanonicalInductionVariable() ||
+           !hasSingleElement(L->getHeader()->phis()))
+         continue;
++      // Each packed map needs a full narrow group, including when there
++      // are several independent maps in a function. LV still proves safety.
++      if (packedHalfMap(*S)) {
++        addStringMetadataToLoop(L, "llvm.loop.vectorize.width", C906Auto ? 16 : 8);
++        addStringMetadataToLoop(L, "llvm.loop.interleave.count", 1);
++        Changed = true;
++        continue;
++      }
++      // Keep other policies local to single-loop functions.
++      if (Loops.size() != 1)
++        continue;
+       auto *Root = dyn_cast<Instruction>(S->getValueOperand());
+       auto *Bin = dyn_cast_or_null<BinaryOperator>(Root);
+       auto lane = [](const Value *V) {
+diff --git a/llvm/lib/Target/RISCV/RISCVXTheadVector071.h b/llvm/lib/Target/RISCV/RISCVXTheadVector071.h
+index cbc4f76..e266d51 100644
+--- a/llvm/lib/Target/RISCV/RISCVXTheadVector071.h
++++ b/llvm/lib/Target/RISCV/RISCVXTheadVector071.h
+@@ -65,9 +65,7 @@ static bool c906AlignedLoad(const LoadInst &Load) {
+ static Intrinsic::ID wrappedOpcode(const BinaryOperator &Op) {
+   using namespace Intrinsic;
+   if (!is_contained({8u, 16u}, Op.getType()->getScalarSizeInBits()) ||
+-      !isa<LoadInst>(Op.getOperand(0)) || !isa<LoadInst>(Op.getOperand(1)) ||
+-      !c906AlignedLoad(*cast<LoadInst>(Op.getOperand(0))) ||
+-      !c906AlignedLoad(*cast<LoadInst>(Op.getOperand(1))))
++      !isa<LoadInst>(Op.getOperand(0)) || !isa<LoadInst>(Op.getOperand(1)))
+     return not_intrinsic;
+   switch (Op.getOpcode()) {
+   case Instruction::Add:
+@@ -87,11 +85,28 @@ static Intrinsic::ID wrappedOpcode(const BinaryOperator &Op) {
+   }
+ }
+ 
++// A packed halfword expression must fit a complete narrow group before
++// widening. Match the same two forward streams as the aligned recipe.
++static bool packedHalfMap(const StoreInst &S) {
++  auto *Ext = dyn_cast<CastInst>(S.getValueOperand());
++  if (!Ext || !isa<ZExtInst, SExtInst>(Ext) || !Ext->getType()->isIntegerTy(32))
++    return false;
++  auto *Op = dyn_cast<BinaryOperator>(Ext->getOperand(0));
++  if (!Op || !Op->getType()->isIntegerTy(16) || !wrappedOpcode(*Op) ||
++      Op->getParent() != S.getParent() || !Op->hasOneUse() || !Ext->hasOneUse())
++    return false;
++  auto *A = cast<LoadInst>(Op->getOperand(0));
++  auto *B = cast<LoadInst>(Op->getOperand(1));
++  return (!c906AlignedLoad(*A) || !c906AlignedLoad(*B) ||
++          S.getAlign() < Align(4)) &&
++         c906ForwardStream(*A, S) && c906ForwardStream(*B, S);
++}
++
+ // The fixed vector tree lowers a store as a unit. A lane-only producer
+ // also loses the contiguous vector memory operations. Limit this query to
+ // a direct result or one arithmetic consumer, without following PHIs,
+ // reductions, special narrowing patterns or other basic blocks.
+-bool c906ScalarProducer(const Instruction *I) {
++bool c906ScalarProducer(const Instruction *I, unsigned VF) {
+   if (!I || !I->getParent() || !I->getType()->isIntegerTy() || !I->hasOneUse())
+     return false;
+   auto *User = dyn_cast<Instruction>(*I->user_begin());
+@@ -104,7 +119,18 @@ bool c906ScalarProducer(const Instruction *I) {
+     return false;
+   if (isa<ZExtInst, SExtInst>(I)) {
+     auto *Op = dyn_cast<BinaryOperator>(I->getOperand(0));
++    if (packedHalfMap(*S)) {
++      // Price the actual LV candidate, even when no width hint was added.
++      // Packed inputs need a full e16 group before widening. An unaligned
++      // output alone can still use the ordinary extending loads at VF 4.
++      if (!is_contained({4u, 8u, 16u, 32u}, VF))
++        return true;
++      return VF == 4 && (!c906AlignedLoad(*cast<LoadInst>(Op->getOperand(0))) ||
++                         !c906AlignedLoad(*cast<LoadInst>(Op->getOperand(1))));
++    }
+     if (Op && wrappedOpcode(*Op) &&
++        c906AlignedLoad(*cast<LoadInst>(Op->getOperand(0))) &&
++        c906AlignedLoad(*cast<LoadInst>(Op->getOperand(1))) &&
+         S->getAlign().value() * 8 >=
+             S->getValueOperand()->getType()->getScalarSizeInBits() &&
+         is_contained({16u, 32u}, I->getType()->getIntegerBitWidth()) &&
+@@ -1504,6 +1530,36 @@ private:
+     unsigned Bits = Op.getType()->getScalarSizeInBits();
+     if (!Code || Bits >= SEW || SEW > 32 || Op.getParent() != Store.getParent())
+       return 0;
++    auto *X = cast<LoadInst>(Op.getOperand(0));
++    auto *Y = cast<LoadInst>(Op.getOperand(1));
++    if (!c906AlignedLoad(*X) || !c906AlignedLoad(*Y)) {
++      // The arithmetic wraps at e16. Transfer both inputs at e8 and
++      // widen the wrapped result once, preserving the sign of bit 15.
++      if (M < 2 || SEW != 32 || Bits != 16 ||
++          X->getType() !=
++              FixedVectorType::get(Type::getInt16Ty(Op.getContext()), 4 * M) ||
++          !canSink(X, nullptr, true) || !canSink(Y, nullptr, true))
++        return 0;
++      unsigned A = input(X->getPointerOperand());
++      unsigned B = input(Y->getPointerOperand());
++      unsigned Z =
++          input(ConstantInt::get(Type::getInt64Ty(Op.getContext()), 0));
++      if (!A || !B || !Z)
++        return 0;
++      Group = M / 2;
++      Width = 16;
++      unsigned L = alloc(), R = alloc(), Sum = alloc(), Zero = alloc(),
++               D = alloc();
++      Ops.push_back({xtheadvector_vle_v, L, A, 0, 0, Group, 8});
++      Ops.push_back({xtheadvector_vle_v, R, B, 0, 0, Group, 8});
++      record(Code, Sum, L, R);
++      record(xtheadvector_vmv_v_x, Zero, Z);
++      record(Signed ? xtheadvector_vwadd_vv : xtheadvector_vwaddu_vv, D, Sum,
++             Zero);
++      Width = SEW;
++      Group = M;
++      return D;
++    }
+     // Sign and zero extension distribute over bitwise operations.
+     bool Logic = Op.isBitwiseLogicOp();
+     unsigned L = load(cast<LoadInst>(Op.getOperand(0)), Logic && Signed);

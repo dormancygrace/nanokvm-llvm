@@ -1,0 +1,114 @@
+diff --git a/llvm/lib/Target/RISCV/RISCVXTheadVector071.h b/llvm/lib/Target/RISCV/RISCVXTheadVector071.h
+index c8cedd3..edf0b49 100644
+--- a/llvm/lib/Target/RISCV/RISCVXTheadVector071.h
++++ b/llvm/lib/Target/RISCV/RISCVXTheadVector071.h
+@@ -683,6 +683,10 @@ static cl::opt<bool> C906AlignMaps(
+     "riscv-c906-align-maps", cl::Hidden, cl::init(false),
+     cl::desc("Version packed C906 binary maps for aligned pointers"));
+ 
++static cl::opt<bool> C906PeelLogic(
++    "riscv-c906-peel-logic", cl::Hidden, cl::init(false),
++    cl::desc("Peel co-misaligned packed C906 bitwise streams"));
++
+ struct C906AlignedMap {
+   BasicBlock *Pre, *Body, *Exit;
+   Argument *X, *Y, *D;
+@@ -700,8 +704,13 @@ struct C906AlignedMap {
+         !S.isSimple() || S.getPointerAddressSpace())
+       return false;
+     Op = dyn_cast<BinaryOperator>(S.getValueOperand());
+-    if (!Op || (Op->getOpcode() != Instruction::Add &&
+-                Op->getOpcode() != Instruction::Sub))
++    if (!Op)
++      return false;
++    if (Op->isBitwiseLogicOp()) {
++      if (!C906PeelLogic || !C906DynamicVL)
++        return false;
++    } else if (!C906AlignMaps || (Op->getOpcode() != Instruction::Add &&
++                                  Op->getOpcode() != Instruction::Sub))
+       return false;
+     Ty = dyn_cast<FixedVectorType>(Op->getType());
+     if (!Ty || !Ty->getElementType()->isIntegerTy() ||
+@@ -790,6 +799,60 @@ struct C906AlignedMap {
+     B.CreateCondBr(B.CreateICmpEQ(Next, Stop), Done, LoopBB);
+   }
+ 
++  // An element step cannot repair a misaligned element address. Only
++  // bitwise maps allow byte peeling without splitting carries. On the fast
++  // edge the three residues match, so a single prefix aligns every stream.
++  void peel() {
++    using namespace Intrinsic;
++    auto *Jump = Pre->getTerminator();
++    IRBuilder<> B(Jump);
++    unsigned Width = VF * Size;
++    auto addr = [&](Value *P) { return B.CreatePtrToInt(P, B.getInt64Ty()); };
++    auto *Dst = addr(D);
++    auto *Diff = B.CreateOr(B.CreateXor(Dst, addr(X)), B.CreateXor(Dst, addr(Y)));
++    auto *Same = B.CreateIsNull(B.CreateAnd(Diff, 7));
++    auto *Head = B.CreateAnd(B.CreateNeg(Dst), 7);
++    auto *Peel = B.CreateAnd(Same, B.CreateIsNotNull(Head));
++    auto *Long = B.CreateICmpUGE(End, B.getInt64((C906Auto ? 2048 : 512) / Size));
++    // Only peeling converts the element count to bytes. Keep the original
++    // vector loop if the product would wrap, even for non-inbounds GEPs.
++    auto *Fits = B.CreateICmpULE(End, B.getInt64(UINT64_MAX / Size));
++    auto *Prefix = block("xtv.prefix");
++    auto *Middle = block("xtv.words");
++    auto *Suffix = block("xtv.suffix");
++    auto *Bytes = B.CreateMul(End, B.getInt64(Size));
++    auto *Tail = B.CreateSub(B.getInt64(Width), Head);
++    auto *Stop = B.CreateSub(Bytes, Tail);
++    B.CreateCondBr(B.CreateAnd(B.CreateAnd(Long, Fits), Peel), Prefix, Body);
++    Jump->eraseFromParent();
++
++    // The full-group range is a multiple of Width. Partition it into
++    // Head in [1,7], at least one whole group and Width - Head bytes.
++    auto *Byte = B.getInt8Ty();
++    emitLoop(Pre, Prefix, Middle, B.getInt64(0), Head, Byte, Byte, 1, Align(1));
++    emitLoop(Prefix, Middle, Suffix, Head, Stop, Byte,
++             FixedVectorType::get(Byte, Width), Width, Align(8));
++
++    B.SetInsertPoint(Suffix);
++    bool Wide = Width == 64;
++    auto *Mode = B.getInt64(Wide ? 2 : 0);
++    auto address = [&](Value *P) { return B.CreateGEP(Byte, P, Stop); };
++    auto load = [&](Value *P) {
++      return B.CreateIntrinsic(Wide ? xtheadvector_vle_m4_avl
++                                    : xtheadvector_vle_avl,
++                               {}, {address(P), Tail, Mode});
++    };
++    ID Logic = Wide ? xtheadvector_vxor_vv_m4_avl : xtheadvector_vxor_vv_avl;
++    if (Op->getOpcode() == Instruction::And)
++      Logic = Wide ? xtheadvector_vand_vv_m4_avl : xtheadvector_vand_vv_avl;
++    if (Op->getOpcode() == Instruction::Or)
++      Logic = Wide ? xtheadvector_vor_vv_m4_avl : xtheadvector_vor_vv_avl;
++    auto *V = B.CreateIntrinsic(Logic, {}, {load(X), load(Y), Tail, Mode});
++    B.CreateIntrinsic(Wide ? xtheadvector_vse_m4_avl : xtheadvector_vse_avl,
++                      {}, {V, address(D), Tail, Mode});
++    B.CreateBr(Exit);
++  }
++
+   void version() {
+     auto *Jump = Pre->getTerminator();
+     IRBuilder<> B(Jump);
+@@ -809,7 +872,8 @@ struct C906AlignPass : OptionalPassInfoMixin<C906AlignPass> {
+   const RISCVTargetMachine &TM;
+   explicit C906AlignPass(const RISCVTargetMachine &TM) : TM(TM) {}
+   PreservedAnalyses run(Function &F, FunctionAnalysisManager &AM) {
+-    if (!C906AlignMaps || C906LMUL.getNumOccurrences() || F.hasOptSize() ||
++    if ((!C906AlignMaps && !C906PeelLogic) || C906LMUL.getNumOccurrences() ||
++        F.hasOptSize() ||
+         F.hasFnAttribute(Attribute::NoImplicitFloat) ||
+         F.hasFnAttribute(Attribute::StrictFP) ||
+         !useC906V071(*TM.getSubtargetImpl(F)))
+@@ -822,7 +886,10 @@ struct C906AlignPass : OptionalPassInfoMixin<C906AlignPass> {
+         if (auto *S = dyn_cast<StoreInst>(&I)) {
+           C906AlignedMap Map;
+           if (Map.match(*L, *S)) {
+-            Map.version();
++            if (Map.Op->isBitwiseLogicOp())
++              Map.peel();
++            else
++              Map.version();
+             return PreservedAnalyses::none();
+           }
+         }

@@ -154,6 +154,83 @@ for policy in default auto; do
   "$ld" -static ../start.o wrapped-ref.o wrapped.o -o wrapped-test
   "$emu" -cpu c906fdv ./wrapped-test
 done
+riscv64-linux-gnu-gcc -march=rv64gc -O2 -ffreestanding -fno-tree-vectorize \
+  -DORACLE -c "$d/packed.c" -o packed-ref.o
+for level in 2 3; do
+  for mode in default auto; do
+    flags=()
+    if [[ $mode == auto ]]; then flags=(-mllvm -riscv-c906-auto-lmul); fi
+    "$cc" "${isa[@]}" "${xt[@]}" -O"$level" "${flags[@]}" -c "$d/packed.c" -o packed.o
+    "$tool/bin/llvm-objdump" -d packed.o >packed.dump
+    sed -n "/<unaligned>:/,/^$/p" packed.dump >explicit.dump
+    test "$(grep -Fc th.vle.v explicit.dump)" -eq 2
+    grep -Fq th.vse.v explicit.dump
+    grep -Fq th.vadd.vv explicit.dump
+    test "$(grep -Fc 'e8, m1' explicit.dump)" -eq 2
+    for fn in add16 add32 add64; do
+      sed -n "/<$fn>:/,/^$/p" packed.dump >part.dump
+      grep -Fq th.vadd.vv part.dump
+      grep -Fq 'e8, m' part.dump
+      grep -Fq "e${fn#add}, m" part.dump
+      if [[ $fn != add64 ]]; then
+        for m in 1 $([[ $mode == auto ]] && echo 4); do
+          for e in 8 "${fn#add}"; do
+            grep -Eq "th\.vsetvli[[:space:]]+zero, [ast][0-9]+, e$e, m$m" part.dump
+          done
+        done
+      fi
+    done
+    sed -n "/<every_other>:/,/^$/p" packed.dump >part.dump
+    test -s part.dump
+    if grep -Fq th.vadd.vv part.dump; then exit 1; fi
+    for op in xor16:vxor xor16_size:vxor and32:vand or64:vor; do
+      sed -n "/<${op%:*}>:/,/^$/p" packed.dump >part.dump
+      grep -Fwq "th.${op#*:}.vv" part.dump
+      if [[ $op != or64:* || $mode == auto ]]; then
+        grep -Eq 'th\.vsetvli[[:space:]]+zero, [ast][0-9]+, e8, m1' part.dump
+      fi
+      if grep -E 'th\.vsetvli.*e(16|32|64),' part.dump; then exit 1; fi
+    done
+    for fn in sub16 sub32 or16 or32; do
+      sed -n "/<$fn>:/,/^$/p" packed.dump >part.dump
+      grep -Eq 'th\.vsetvli[[:space:]]+zero, [ast][0-9]+, e8, m1' part.dump
+      grep -Fq "th.v${fn%??}.vv" part.dump
+    done
+    for op in wide_u:vwaddu wide_s:vwadd wide_sub:vwadd wide_mul:vwadd \
+              wide_and:vwadd wide_or:vwadd wide_xor:vwadd; do
+      sed -n "/<${op%:*}>:/,/^$/p" packed.dump >part.dump
+      grep -Fwq "th.${op#*:}.vv" part.dump
+      grep -Fq 'e8, m' part.dump
+    done
+    sed -n "/<wide_pair>:/,/^$/p" packed.dump >part.dump
+    grep -Fwq th.vwaddu.vv part.dump
+    grep -Fwq th.vwadd.vv part.dump
+    "$ld" -static ../start.o packed-ref.o packed.o -o packed-test
+    "$emu" -cpu c906fdv ./packed-test
+    "$cc" "${isa[@]}" "${xt[@]}" -O"$level" "${flags[@]}" \
+      -mllvm -riscv-c906-align-maps -mllvm -riscv-c906-peel-logic \
+      -mllvm -verify-machineinstrs \
+      -Xclang -llvm-verify-each -c "$d/packed.c" -o align.o
+    "$tool/bin/llvm-objdump" -d align.o >align.dump
+    for fn in add16 add16_size add32 add64 sub32; do
+      sed -n "/<$fn>:/,/^$/p" align.dump >part.dump
+      sed -n "/<$fn>:/,/^$/p" packed.dump >base.dump
+      count=$(grep -Ec 'th\.v(add|sub)\.vv' base.dump)
+      test "$(grep -Ec 'th\.v(add|sub)\.vv' part.dump)" -eq "$((count+1))"
+    done
+    for op in xor16:vxor xor16_size:vxor and32:vand or64:vor; do
+      sed -n "/<${op%:*}>:/,/^$/p" align.dump >part.dump
+      sed -n "/<${op%:*}>:/,/^$/p" packed.dump >base.dump
+      count=$(grep -Fwc "th.${op#*:}.vv" base.dump)
+      test "$(grep -Fwc "th.${op#*:}.vv" part.dump)" -eq "$((count+2))"
+      grep -Ewq 'lbu|lb' part.dump
+      grep -wq sb part.dump
+      if grep -E 'th\.vsetvli.*e(16|32|64),' part.dump; then exit 1; fi
+    done
+    "$ld" -static ../start.o packed-ref.o align.o -o align-test
+    "$emu" -cpu c906fdv ./align-test
+  done
+done
 echo "Byte SAD forms, seed wrap and reversed arms PASS"
 for option in -riscv-c906-dynamic-vl=false -riscv-c906-lmul=4; do
   "$cc" "${isa[@]}" "${xt[@]}" -O3 -mllvm -riscv-c906-auto-lmul -mllvm "$option" \
@@ -240,10 +317,13 @@ import re, sys
 from pathlib import Path
 log = Path('policy.log').read_text()
 count = int(sys.argv[1])
-scalar = ['imm8', 'diff8', 'swap32', 'packed_a', 'packed_b', 'packed_out']
-for fn in scalar + ['wrap8', 'both', 'hinted', 'load8', 'sad_energy', 'sad_energy64', 'sad_foreign', 'sad_three']:
+scalar = ['imm8', 'diff8', 'swap32']
+packed = ['packed_a', 'packed_b', 'packed_out']
+for fn in scalar + packed + ['wrap8', 'both', 'hinted', 'load8', 'sad_energy', 'sad_energy64', 'sad_foreign', 'sad_three']:
     expected = count if fn in scalar else 0
     width = 1
+    if count and fn in packed:
+        expected, width = 1, 16 if count == 16 else 8
     if count == 16 and fn in ('sad_energy', 'sad_energy64'):
         expected, width = 1, 8 if fn.endswith('64') else 16
     dump = log.split('LoopVectorizePass on ' + fn + ' ***')[1].split('*** IR Dump')[0]

@@ -11,7 +11,7 @@ for name in utilities:
  for td in sorted((T/name).glob('*Opts.td')):
   if td.name == 'CommonOpts.td':continue
   # nm, readobj and size each include a different file called Opts.inc.
-  sp.run(['llvm-tblgen','-I',S/'llvm/include','-I',td.parent,'-gen-opt-parser-defs',td,'-o',td.with_suffix('.inc')],check=True)
+  sp.run(['llvm-tblgen','--write-if-changed','-I',S/'llvm/include','-I',td.parent,'-gen-opt-parser-defs',td,'-o',td.with_suffix('.inc')],check=True)
 cflags=sp.check_output(['llvm-config','--cxxflags'],text=True).strip()
 out=['''rule compile
   command = clang++ -I'''+str(T/'llvm-mca')+''' -Iinc -I'''+str(L)+' -I'+str(L/'GISel')+' '+cflags+''' -DNDEBUG -Werror -O1 -fvisibility=hidden -ffunction-sections -fdata-sections -MMD -MF $out.d -c $in -o $out
@@ -34,9 +34,12 @@ for tool,files,extra in [('llvm-mca',sorted((T/'llvm-mca').rglob('*.cpp')),''),(
  objs=group(files)
  out.append(f'build tool/bin/{tool}: link {objs} {common}\n  extra = '+(str(X/'lib'/extra) if extra else ''))
 
-
 for name in utilities:
  driver=O/(name.replace('-','_')+'-main.cpp')
  objs=group([driver,*sorted((T/name).glob('*.cpp'))])
  out.append(f'build tool/bin/{name}: link {objs} {common}')
+
+# The cost check needs the patched target objects, not the SDK's stock TTI.
+probe=group([Path(__file__).resolve().parents[1]/'tests/packed-cost.cpp'])
+out.append(f'build packed-cost: link {probe} {common}\n')
 Path('build.ninja').write_text('\n'.join(out)+'\n')

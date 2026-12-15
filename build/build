@@ -27,3 +27,10 @@ ln -s clang tool/bin/clang++
 ln -s llvm-ar tool/bin/llvm-ranlib
 ln -s llvm-objcopy tool/bin/llvm-strip
 ln -s llvm-readobj tool/bin/llvm-readelf
+# Keep the host test outside tool/bin and the release archive.
+ninja -j "${JOBS:-8}" packed-cost
+tool/bin/clang --target=riscv64-linux-gnu -march=rv64gc_xtheadvector \
+  -mtune=thead-c906 -mabi=lp64d -O1 -ffreestanding -fno-vectorize \
+  -fno-slp-vectorize -S -emit-llvm "$d/../tests/packed.c" -o - \
+  | ./packed-cost
+echo 'C906 packed TTI costs passed'

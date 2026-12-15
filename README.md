@@ -230,6 +230,10 @@ control masked arithmetic.
 
 ## Validation
 
+The build runs a host-side TTI check linked against the patched target.
+It queries the m1 packed load and store costs and the VF 4 and 8 extension
+costs on scalar IR. The test executable stays outside the release archive.
+
 The code generation check verifies scalar fallback, vector instruction counts,
 reductions and ThinLTO. For execution tests install RISC-V GNU cross GCC and
 binutils, Meson, GLib development files, pkg-config and a native C compiler.
@@ -470,3 +474,52 @@ arithmetic, and 31 byte lookups with e16 offsets. A simple byte
 lookup can skip the extra vector epilogue for at most 32 iterations
 per vector step with direct, distinct index and noalias output arguments.
 The table itself may be global.
+
+### Packed integer streams
+
+On C906 a misaligned vector element access can fault. For a complete
+integer register group, an e8 load or store transfers exactly the same
+bytes in lane order. The backend uses that mode when the declared
+alignment is insufficient, with the original element width for arithmetic.
+This does not change the alignment required by other memory operations.
+
+For a pair of packed halfword loads followed by wrapping add, subtract,
+multiply, AND, OR or XOR and a 32-bit result, the backend computes the
+low 16 bits first. A widening add with zero then preserves the requested
+signed or unsigned interpretation. The default width is eight lanes and
+auto LMUL uses sixteen. Existing loop hints take precedence.
+
+For a bounded tail of packed 16- or 32-bit add, subtract or bitwise
+maps, loads and stores use the remaining byte count. Arithmetic still
+uses the element count. The proof requires direct input arguments and
+a distinct noalias output. Saturating and floating-point operations
+keep their alignment requirements.
+
+Packed AND, OR and XOR of complete integer groups can stay at e8
+throughout. The same holds for bounded tails, including 64-bit elements.
+This does not apply to arithmetic with carries or to scalar broadcasts.
+
+The cost model recognizes full-group packed transfers for simple
+unit-stride, single-use integer binary maps with direct arguments and a
+noalias destination. For throughput it adds one cycle per potentially
+misaligned m1 transfer and counts entry to and exit from arithmetic
+mode separately. These are estimates for SG2002. A strided or indirect
+access does not get this packed transfer cost.
+
+`-mllvm -riscv-c906-align-maps` opts into a second full-group loop for
+packed integer add and subtract. The pass checks all three addresses at
+run time and requires at least 64 bytes of complete groups (512 with
+auto LMUL). The packed path and its tail remain available. This is
+limited to one simple loop per function, direct arguments, a noalias
+output, a zero-based induction and a group-aligned trip count (including size_t). Explicit
+LMUL and size optimization disable it. The extra code and branches can
+hurt short inputs, so this option is off by default.
+
+`-mllvm -riscv-c906-peel-logic` independently opts into byte peeling
+for packed AND, OR and XOR. It requires dynamic VL and the same direct
+loop shape. All three pointers must have the same nonzero residue modulo
+eight. At 512 bytes of complete groups (2048 with auto LMUL) the fast
+path handles one to seven bytes scalarly, runs an aligned e8 loop and
+finishes the group range with an exact byte AVL. The ordinary remainder
+is shared. Different residues and shorter arrays retain the packed loop.
+This option increases code size and is off by default.
