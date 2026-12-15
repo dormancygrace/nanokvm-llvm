@@ -11,10 +11,10 @@ index 6388367..c0521b6 100644
  #include "llvm/Analysis/OptimizationRemarkEmitter.h"
  #include "llvm/Transforms/Utils/LoopUtils.h"
 diff --git a/llvm/lib/Target/RISCV/RISCVXTVFixed.h b/llvm/lib/Target/RISCV/RISCVXTVFixed.h
-index 1c3fd60..fa0ed36 100644
+index 1c3fd60..0163da2 100644
 --- a/llvm/lib/Target/RISCV/RISCVXTVFixed.h
 +++ b/llvm/lib/Target/RISCV/RISCVXTVFixed.h
-@@ -525,6 +525,54 @@ struct C906ClipWidth : OptionalPassInfoMixin<C906ClipWidth> {
+@@ -525,6 +525,58 @@ struct C906ClipWidth : OptionalPassInfoMixin<C906ClipWidth> {
      return PA;
    }
  };
@@ -43,8 +43,12 @@ index 1c3fd60..fa0ed36 100644
 +        return false;
 +      }
 +      if (auto *Cmp = dyn_cast<ICmpInst>(&I))
-+        Sign |= Cmp->getPredicate() == ICmpInst::ICMP_SLT &&
-+                PatternMatch::match(Cmp->getOperand(1), PatternMatch::m_Zero());
++        Sign |=
++            (Cmp->getPredicate() == ICmpInst::ICMP_SLT &&
++             PatternMatch::match(Cmp->getOperand(1), PatternMatch::m_Zero())) ||
++            (Cmp->getPredicate() == ICmpInst::ICMP_SGT &&
++             PatternMatch::match(Cmp->getOperand(1),
++                                 PatternMatch::m_AllOnes()));
 +      if (!I.getType()->isIntegerTy(64))
 +        continue;
 +      Products += I.getOpcode() == Instruction::Mul;
@@ -69,7 +73,7 @@ index 1c3fd60..fa0ed36 100644
  // LV can choose a fixed VF before querying the cost of an individual
  // scalarized recipe. For an unhinted straight-line map, reject the vector
  // plan when the only result necessarily goes through scalar lanes.
-@@ -539,18 +587,23 @@ struct C906StorePolicy : OptionalPassInfoMixin<C906StorePolicy> {
+@@ -539,18 +591,23 @@ struct C906StorePolicy : OptionalPassInfoMixin<C906StorePolicy> {
          VectorizerParams::isInterleaveForced())
        return PreservedAnalyses::all();
      auto Loops = AM.getResult<LoopAnalysis>(F).getLoopsInPreorder();

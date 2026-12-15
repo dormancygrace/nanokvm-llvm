@@ -1,3 +1,17 @@
+diff --git a/llvm/include/llvm/IR/IntrinsicsXTV.td b/llvm/include/llvm/IR/IntrinsicsXTV.td
+index c2fe338..5e072db 100644
+--- a/llvm/include/llvm/IR/IntrinsicsXTV.td
++++ b/llvm/include/llvm/IR/IntrinsicsXTV.td
+@@ -339,7 +339,8 @@ def int_xtheadvector_vmul_vx_m2_avl : Intrinsic<[LLVMType<nxv16i8>],
+     [LLVMType<nxv16i8>, llvm_i64_ty, llvm_i64_ty, llvm_i64_ty],
+     [IntrHasSideEffects, ImmArg<ArgIndex<3>>, IntrNoMem]>;
+ 
+-// Byte folds have between one and 32 active e32 lanes.
++// Byte folds use up to 32 active e32 lanes. Wide SAD tails use up to
++// seven e64 lanes in one m4 group.
+ let TargetPrefix = "xtheadvector" in {
+ def int_xtheadvector_vlbu_fold : Intrinsic<[llvm_anyvector_ty],
+     [llvm_ptr_ty, llvm_i64_ty, llvm_i64_ty],
 diff --git a/llvm/lib/Target/RISCV/RISCVISelDAGToDAG.cpp b/llvm/lib/Target/RISCV/RISCVISelDAGToDAG.cpp
 index 5c93224..eff8afd 100644
 --- a/llvm/lib/Target/RISCV/RISCVISelDAGToDAG.cpp
@@ -14,7 +28,7 @@ index 5c93224..eff8afd 100644
                              Node->getOperand(2).getValueType() : Node->getValueType(0)) !=
                            (Group == 0 ? MVT::nxv8i8 : Group == 2 ? MVT::nxv32i8 : MVT::nxv64i8))
 diff --git a/llvm/lib/Target/RISCV/RISCVXTVFold.h b/llvm/lib/Target/RISCV/RISCVXTVFold.h
-index 65a2e6c..c5166c1 100644
+index d97d6da..78e493c 100644
 --- a/llvm/lib/Target/RISCV/RISCVXTVFold.h
 +++ b/llvm/lib/Target/RISCV/RISCVXTVFold.h
 @@ -182,7 +182,8 @@ static unsigned preferredSADWidth(Loop &L) {
@@ -89,7 +103,7 @@ index 65a2e6c..c5166c1 100644
                  : boundedRemainder(Start, End, 16, DL) ? 16
                                                         : 32;
    if ((SAD && VF > 16) || !boundedRemainder(Start, End, VF, DL))
-@@ -324,6 +336,8 @@ static bool foldByteTail(Loop &L) {
+@@ -323,6 +335,8 @@ static bool foldByteTail(Loop &L) {
            SAD ? R.CreateBinaryIntrinsic(Intrinsic::abs,
                                          R.CreateSub(Left, Right), R.getFalse())
                : R.CreateMul(Left, Right);
@@ -98,7 +112,7 @@ index 65a2e6c..c5166c1 100644
        if (!SAD) {
          auto *Two = BasicBlock::Create(BB->getContext(), "xtv.two",
                                         BB->getParent(), Pre);
-@@ -354,7 +368,7 @@ static bool foldByteTail(Loop &L) {
+@@ -353,7 +367,7 @@ static bool foldByteTail(Loop &L) {
          BasicBlock::Create(BB->getContext(), "xtv.fold", BB->getParent(), Exit);
      IRBuilder<> R(Block);
      auto *VT = ScalableVectorType::get(R.getInt8Ty(), 8 * M);
@@ -107,7 +121,7 @@ index 65a2e6c..c5166c1 100644
      auto load = [&](Value *Base) {
        return R.CreateIntrinsic(
            xtheadvector_vlbu_fold, {VT},
-@@ -373,7 +387,7 @@ static bool foldByteTail(Loop &L) {
+@@ -372,7 +386,7 @@ static bool foldByteTail(Loop &L) {
      auto *Low =
          R.CreateIntrinsic(xtheadvector_vext_fold, {VT}, {Reduced, AVL, Mode});
      auto *Result = R.CreateAdd(Sum->getIncomingValueForBlock(Pre),
@@ -116,11 +130,13 @@ index 65a2e6c..c5166c1 100644
      R.CreateBr(Exit);
      for (auto &P : Exit->phis()) {
        Value *Old = P.getIncomingValueForBlock(BB);
-@@ -381,7 +395,9 @@ static bool foldByteTail(Loop &L) {
+@@ -380,7 +394,11 @@ static bool foldByteTail(Loop &L) {
      }
      return Block;
    };
 -  if (VF == 4)
++  // The bound covers every incoming edge. One m4 group avoids another
++  // runtime dispatch between short and long e64 tails.
 +  if (Wide)
 +    Top.CreateBr(group(4));
 +  else if (VF == 4)

@@ -12,7 +12,7 @@ index 3a83ff2..9dd63bf 100644
          addStringMetadataToLoop(L, "llvm.loop.vectorize.width", VF);
          addStringMetadataToLoop(L, "llvm.loop.interleave.count", 1);
 diff --git a/llvm/lib/Target/RISCV/RISCVXTVFold.h b/llvm/lib/Target/RISCV/RISCVXTVFold.h
-index b133b06..65a2e6c 100644
+index b133b06..d97d6da 100644
 --- a/llvm/lib/Target/RISCV/RISCVXTVFold.h
 +++ b/llvm/lib/Target/RISCV/RISCVXTVFold.h
 @@ -92,16 +92,53 @@ static Argument *byteInput(LoadInst *I, PHINode *IV) {
@@ -83,26 +83,6 @@ index b133b06..65a2e6c 100644
          return 512 / P.getType()->getIntegerBitWidth();
      }
    }
-@@ -225,12 +263,13 @@ static bool foldByteTail(Loop &L) {
-   if (Seed && Seed->getParent() == Pre && &*Pre->getFirstNonPHIIt() == Jump &&
-       // The tiny path skips Pre. Its PHIs must not supply values used
-       // after the loop, even by non-PHI instructions in the exit block.
--      llvm::all_of(Pre->phis(), [BB](PHINode &P) {
--        return llvm::all_of(P.users(), [BB](User *U) {
--          auto *I = dyn_cast<Instruction>(U);
--          return I && I->getParent() == BB;
--        });
--      }) &&
-+      llvm::all_of(Pre->phis(),
-+                   [BB](PHINode &P) {
-+                     return llvm::all_of(P.users(), [BB](User *U) {
-+                       auto *I = dyn_cast<Instruction>(U);
-+                       return I && I->getParent() == BB;
-+                     });
-+                   }) &&
-       llvm::all_of(Exit->phis(), [&](PHINode &P) {
-         auto *V = P.getIncomingValueForBlock(BB);
-         return V == Add || isa<Constant, Argument>(V);
 diff --git a/llvm/lib/Target/RISCV/RISCVXTheadVector071.h b/llvm/lib/Target/RISCV/RISCVXTheadVector071.h
 index 002e39d..c52fa96 100644
 --- a/llvm/lib/Target/RISCV/RISCVXTheadVector071.h

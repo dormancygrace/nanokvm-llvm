@@ -203,10 +203,13 @@ for cap in auto 2; do
       grep -Eq "icmp ule i32 .*, $limit$" part.ll
       test "$(grep -c 'load i8,' part.ll)" -eq "$((2 * limit))"
     done
-    for fn in sad_energy sad_energy64; do
+    for fn in sad_energy sad_energy64 sad_energy_rhs; do
       sed -n "/^$fn:/,/^\\.Lfunc_end/p" auto-lmul.s >energy.s
       test "$(grep -Fc 'th.vredsum.vs' energy.s)" -eq 2
       grep -Fwq th.vmul.vv energy.s
+      sew=64
+      if [[ $fn == sad_energy ]]; then sew=32; fi
+      grep -Fq "e$sew, m4" energy.s
     done
     for pair in dot8:32 pressure:16 sad:16 sad64:8; do
       sed -n "/^define .*@${pair%:*}(/,/^}/p" auto-lmul.ll >part.ll
@@ -689,16 +692,19 @@ for mode in default explicit; do
 import re, sys
 from pathlib import Path
 log = Path('block.log').read_text()
-for name in ('scale', 'longer', 'butterfly', 'reciprocal'):
+for name in ('scale', 'longer', 'nonnegative', 'butterfly', 'other_trip_count', 'reciprocal'):
     dump = log.split('LoopVectorizePass on ' + name + ' ***')[1].split('*** IR Dump')[0]
     body = dump.split('@' + name + '(')[1].split('}')[0]
+    if name == 'nonnegative':
+        assert re.search(r'icmp sgt i64 .*, -1', body)
     loop = re.search(r'!llvm.loop (!\d+)', body)[1]
     md = re.search(rf'^{loop} = distinct (.*)', dump, re.M)[1]
     for kind in ('vectorize.width', 'interleave.count'):
         pattern = rf'^(!\d+) = !\{{!"llvm.loop.{kind}", i32 1\}}'
         ids = re.findall(pattern, dump, re.M)
         found = any(i in re.findall(r'!\d+', md) for i in ids)
-        assert found == (name != 'longer' and sys.argv[1] == 'default'), (name, kind, md)
+        expected = name not in ('longer', 'other_trip_count') and sys.argv[1] == 'default'
+        assert found == expected, (name, kind, md)
 PY
 done
 segcc() { "$cc" "${isa[@]}" "${xt[@]}" -O3 -S "$d/auto-segments.c" "$@"; }
@@ -714,7 +720,7 @@ segcc -emit-llvm -o segment-default.ll
 for level in 2 3; do
   "$cc" "${isa[@]}" "${xt[@]}" -O"$level" -c "$d/auto-segments.c" -o weighted.o
   "$tool/bin/llvm-objdump" -d -M no-aliases weighted.o >weighted.dump
-  for item in gray2:2 blend:2 gray:3 gray4:4 biased:3 power:3 shifted:3 purepow:3; do
+  for item in gray2:2 blend:2 gray:3 gray4:4 biased:3 wrapbias:3 power:3 shifted:3 purepow:3; do
     sed -n "/<${item%:*}>:/,/^$/p" weighted.dump >part.dump
     grep -Fq "th.vlseg${item#*:}e.v" part.dump
     grep -Fq 'th.vwmaccu.vx' part.dump
@@ -731,7 +737,7 @@ for level in 2 3; do
   "$ld" -static start.o auto-segments-ref.o weighted.o -o "weighted-$level"
   "$emu" -cpu c906fdv "./weighted-$level"
 done
-for fn in biased power shifted purepow; do
+for fn in biased wrapbias power shifted purepow; do
   sed -n "/^define .*@$fn(/,/^}/p" segment-default.ll >part.ll
   grep -Fq 'load <48 x i8>' part.ll
   sed -n "/^$fn:/,/^\.Lfunc_end/p" segment-default.s >part.s
@@ -832,23 +838,31 @@ for source in indexed sat-tail; do
     ref=indexed-ref.o
     cases=(zero8:16 bias:16 times7:16 sub8:16 and8:16 or8:16 xor8:16)
   fi
-  for vl in true false; do
-    "$cc" "${isa[@]}" "${xt[@]}" -O3 -mllvm -riscv-c906-auto-lmul \
-      -mllvm -riscv-c906-dynamic-vl="$vl" -S "$d/$source.c" -o wide-tail.s
-    for item in "${cases[@]}"; do
-      sed -n "/^${item%:*}:/,/^\\.Lfunc_end/p" wide-tail.s >part.s
-      test -s part.s
-      found=false
-      if grep -Eq "th\.vsetvli[[:space:]]+zero, [ast][0-9]+, e${item#*:}, m4" part.s; then
-        found=true
+  for level in 2 3; do
+    for vl in true false; do
+      "$cc" "${isa[@]}" "${xt[@]}" -O"$level" -mllvm -riscv-c906-auto-lmul \
+        -mllvm -riscv-c906-dynamic-vl="$vl" -S "$d/$source.c" -o wide-tail.s
+      if [[ $source == indexed ]]; then
+        # A global index stream cannot be rebased by the dynamic tail.
+        sed -n '/^global_index:/,/^\.Lfunc_end/p' wide-tail.s >part.s
+        grep -Eq 'th\.vsetvli[[:space:]]+zero, zero, e16, m1' part.s
+        test "$(grep -Fc th.vlxbu.v part.s)" -ge 2
       fi
-      test "$found" = "$vl"
+      for item in "${cases[@]}"; do
+        sed -n "/^${item%:*}:/,/^\\.Lfunc_end/p" wide-tail.s >part.s
+        test -s part.s
+        found=false
+        if grep -Eq "th\.vsetvli[[:space:]]+zero, [ast][0-9]+, e${item#*:}, m4" part.s; then
+          found=true
+        fi
+        test "$found" = "$vl"
+      done
     done
+    "$cc" "${isa[@]}" "${xt[@]}" -O"$level" -mllvm -riscv-c906-auto-lmul \
+      -c "$d/$source.c" -o wide-tail.o
+    "$ld" -static start.o "$ref" wide-tail.o -o wide-tail
+    "$emu" -cpu c906fdv ./wide-tail
   done
-  "$cc" "${isa[@]}" "${xt[@]}" -O3 -mllvm -riscv-c906-auto-lmul \
-    -c "$d/$source.c" -o wide-tail.o
-  "$ld" -static start.o "$ref" wide-tail.o -o wide-tail
-  "$emu" -cpu c906fdv ./wide-tail
 done
 riscv64-linux-gnu-gcc -march=rv64gc -mabi=lp64d -O2 -ffreestanding -DORACLE \
   -c "$d/fixed-wide.c" -o fixed-wide-ref.o

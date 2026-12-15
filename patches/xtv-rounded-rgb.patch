@@ -57,7 +57,7 @@ index 563f769..95100b9 100644
        addStringMetadataToLoop(L, "llvm.loop.vectorize.width", 16);
        addStringMetadataToLoop(L, "llvm.loop.interleave.count", 1);
 diff --git a/llvm/lib/Target/RISCV/RISCVXTVMedia.h b/llvm/lib/Target/RISCV/RISCVXTVMedia.h
-index 5724f43..543fd51 100644
+index 9d790fb..69bc789 100644
 --- a/llvm/lib/Target/RISCV/RISCVXTVMedia.h
 +++ b/llvm/lib/Target/RISCV/RISCVXTVMedia.h
 @@ -6,18 +6,37 @@
@@ -116,7 +116,7 @@ index 5724f43..543fd51 100644
        V = Mul->getOperand(0);
      }
      auto *Z = dyn_cast<ZExtInst>(V);
-@@ -293,7 +311,8 @@ struct C906Map {
+@@ -281,7 +299,8 @@ struct C906Map {
          !PatternMatch::match(Shr->getOperand(1),
                               PatternMatch::m_SpecificInt(8)))
        return false;
@@ -126,7 +126,7 @@ index 5724f43..543fd51 100644
             allowC906Segments(8, Fields);
    }
  
-@@ -321,6 +340,9 @@ struct C906Map {
+@@ -309,6 +328,9 @@ struct C906Map {
        Sum = B.CreateIntrinsic(xtheadvector_vwmaccu_vx_avl, {},
                                {Sum, B.getInt64(Weights[I]),
                                 B.CreateExtractValue(Tuple, I), AVL, Mode});
