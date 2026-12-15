@@ -55,3 +55,10 @@ int main(void) {
 typedef unsigned v4 __attribute__((vector_size(16), aligned(1)));
 void unaligned(v4 *d, const v4 *a, const v4 *b) { *d = *a + *b; }
 #endif
+#ifndef ORACLE
+// A stride of two must never turn into a contiguous byte load.
+void every_other(U1 *restrict d, const U1 *a, const U1 *b, U n) {
+  for (U i = 0; i < n; ++i)
+    d[i] = a[2 * i] + b[i];
+}
+#endif
