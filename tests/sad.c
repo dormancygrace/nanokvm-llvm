@@ -60,6 +60,10 @@ int main(void) {
   static B zeros[N], ones[N];
   for (U i = 0; i < N; ++i)
     ones[i] = 255;
+  // A two-byte tail carries the full-group result across 2^32.
+  if (selected64(ones, zeros, 0x01010102) != 0x1000000feUL ||
+      sad64(ones, zeros, N - 1) != 255UL * (N - 1))
+    return 7;
   if (sad64(ones, zeros, N) != 255UL * N)
     return 5;
   return 0;

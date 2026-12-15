@@ -379,8 +379,11 @@ the backend recognizes both an absolute value and the equivalent
 unsigned comparison with reversed subtractions. It zero-extends both
 loads into lanes of the accumulator width, subtracts the unsigned minimum from the maximum,
 and reduces the vector accumulator once at loop exit for a zero seed.
-Auto LMUL uses eight elements per full e64,m4 group. The 64-bit
-form retains scalar cleanup for partial groups.
+Auto LMUL uses eight elements per full e64,m4 group. A proven remainder
+of up to seven byte pairs uses one e64,m4 group with a register AVL.
+The partial result is added to the full 64-bit sum. A single byte pair
+on the short-input path can use scalar code. Explicit LMUL and disabled
+dynamic VL retain scalar cleanup.
 
 ### Variable-length integer remainders
 
