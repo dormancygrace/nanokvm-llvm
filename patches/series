@@ -34,3 +34,4 @@ xtv-adaptive.patch
 xtv-integer-tail.patch
 xtv-half-tail.patch
 xtv-lut-math.patch
+xtv-cost.patch

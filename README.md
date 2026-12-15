@@ -387,3 +387,16 @@ a full m1 loop can finish with a single bounded group. The compiler
 requires a noalias destination, forward streams and a proven bound on
 every incoming remainder. Explicit LMUL settings retain the original
 cleanup. Use `-mllvm -riscv-c906-dynamic-vl=false` as a control.
+
+### Scalarized integer maps
+
+A narrow integer calculation followed by an extension cannot use a
+widening load. Likewise a per-element absolute value, byte swap or
+unsupported rotate can lose the whole vector store. For simple unhinted
+maps the C906 cost model charges for lane transfers and the loop policy
+limits independent scalar work to four copies by default or sixteen with
+auto LMUL. Both loop vectorization and interleaving must be enabled in the
+current pipeline. Clang skips the hints with `-fno-vectorize` or
+`-fno-unroll-loops`. ThinLTO has its own link-time pipeline options.
+Later SLP packing remains possible. This policy leaves explicit
+widths, reductions and native load extensions alone.

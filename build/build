@@ -16,6 +16,8 @@ while read -r p;do patch -p1 --fuzz=0 -d "$S" <"$d/../patches/$p";done <"$d/../p
 cd "$B"
 mkdir -p inc/llvm/{IR,TargetParser,Config} obj tool/bin
 ln -s "$X/lib" tool/lib
+# Use the matching PassBuilder header for the target pipeline callback.
+install -D -m644 "$S/llvm/include/llvm/Passes/PassBuilder.h" inc/llvm/Passes/PassBuilder.h
 echo '#include "llvm/Config/llvm-config.h"' >inc/llvm/Config/config.h
 bash "$d/irgen"
 python3 "$d/gens"
