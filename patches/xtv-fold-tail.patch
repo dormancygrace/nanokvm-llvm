@@ -1,0 +1,536 @@
+diff --git a/llvm/include/llvm/IR/IntrinsicsXTV.td b/llvm/include/llvm/IR/IntrinsicsXTV.td
+index c81f27b..b72ed1c 100644
+--- a/llvm/include/llvm/IR/IntrinsicsXTV.td
++++ b/llvm/include/llvm/IR/IntrinsicsXTV.td
+@@ -338,3 +338,17 @@ let TargetPrefix = "xtheadvector" in
+ def int_xtheadvector_vmul_vx_m2_avl : Intrinsic<[LLVMType<nxv16i8>],
+     [LLVMType<nxv16i8>, llvm_i64_ty, llvm_i64_ty, llvm_i64_ty],
+     [IntrHasSideEffects, ImmArg<ArgIndex<3>>, IntrNoMem]>;
++
++// Byte folds have between one and 32 active e32 lanes.
++let TargetPrefix = "xtheadvector" in {
++def int_xtheadvector_vlbu_fold : Intrinsic<[llvm_anyvector_ty],
++    [llvm_ptr_ty, llvm_i64_ty, llvm_i64_ty],
++    [IntrHasSideEffects, ImmArg<ArgIndex<2>>, IntrArgMemOnly, IntrReadMem]>;
++foreach op = ["vminu", "vmaxu", "vsub", "vmul", "vredsum"] in
++  def int_xtheadvector_#op#_fold : Intrinsic<[llvm_anyvector_ty],
++      [LLVMMatchType<0>, LLVMMatchType<0>, llvm_i64_ty, llvm_i64_ty],
++      [IntrHasSideEffects, ImmArg<ArgIndex<3>>, IntrNoMem]>;
++def int_xtheadvector_vext_fold : Intrinsic<[llvm_i64_ty],
++    [llvm_anyvector_ty, llvm_i64_ty, llvm_i64_ty],
++    [IntrHasSideEffects, ImmArg<ArgIndex<2>>, IntrNoMem]>;
++}
+diff --git a/llvm/lib/Target/RISCV/RISCVISelDAGToDAG.cpp b/llvm/lib/Target/RISCV/RISCVISelDAGToDAG.cpp
+index ef4b452..1ca5d50 100644
+--- a/llvm/lib/Target/RISCV/RISCVISelDAGToDAG.cpp
++++ b/llvm/lib/Target/RISCV/RISCVISelDAGToDAG.cpp
+@@ -1237,6 +1237,7 @@ void RISCVDAGToDAGISel::Select(SDNode *Node) {
+         return;
+       }
+       unsigned FPMode = 0;
++      bool Fold = false;
+       bool PairAVL = false;
+       bool WideAVL = false;
+       unsigned AVL = 0;
+@@ -1309,6 +1310,48 @@ void RISCVDAGToDAGISel::Select(SDNode *Node) {
+         PairAVL = true;
+         AVL = RISCV::PseudoXTV_VMUL_VX_M2_AVL;
+         break;
++      case Intrinsic::xtheadvector_vlbu_fold:
++        Fold = true;
++        AVL = Group == 0 ? RISCV::PseudoXTV_VLBU_FOLD_M1
++              : Group == 2 ? RISCV::PseudoXTV_VLBU_FOLD_M4
++                           : RISCV::PseudoXTV_VLBU_FOLD_M8;
++        break;
++      case Intrinsic::xtheadvector_vminu_fold:
++        Fold = true;
++        AVL = Group == 0 ? RISCV::PseudoXTV_VMINU_FOLD_M1
++              : Group == 2 ? RISCV::PseudoXTV_VMINU_FOLD_M4
++                           : RISCV::PseudoXTV_VMINU_FOLD_M8;
++        break;
++      case Intrinsic::xtheadvector_vmaxu_fold:
++        Fold = true;
++        AVL = Group == 0 ? RISCV::PseudoXTV_VMAXU_FOLD_M1
++              : Group == 2 ? RISCV::PseudoXTV_VMAXU_FOLD_M4
++                           : RISCV::PseudoXTV_VMAXU_FOLD_M8;
++        break;
++      case Intrinsic::xtheadvector_vsub_fold:
++        Fold = true;
++        AVL = Group == 0 ? RISCV::PseudoXTV_VSUB_FOLD_M1
++              : Group == 2 ? RISCV::PseudoXTV_VSUB_FOLD_M4
++                           : RISCV::PseudoXTV_VSUB_FOLD_M8;
++        break;
++      case Intrinsic::xtheadvector_vmul_fold:
++        Fold = true;
++        AVL = Group == 0 ? RISCV::PseudoXTV_VMUL_FOLD_M1
++              : Group == 2 ? RISCV::PseudoXTV_VMUL_FOLD_M4
++                           : RISCV::PseudoXTV_VMUL_FOLD_M8;
++        break;
++      case Intrinsic::xtheadvector_vredsum_fold:
++        Fold = true;
++        AVL = Group == 0 ? RISCV::PseudoXTV_VREDSUM_FOLD_M1
++              : Group == 2 ? RISCV::PseudoXTV_VREDSUM_FOLD_M4
++                           : RISCV::PseudoXTV_VREDSUM_FOLD_M8;
++        break;
++      case Intrinsic::xtheadvector_vext_fold:
++        Fold = true;
++        AVL = Group == 0 ? RISCV::PseudoXTV_VEXT_FOLD_M1
++              : Group == 2 ? RISCV::PseudoXTV_VEXT_FOLD_M4
++                           : RISCV::PseudoXTV_VEXT_FOLD_M8;
++        break;
+       case Intrinsic::xtheadvector_vle_m4_avl:
+         AVL = RISCV::PseudoXTV_VLE_M4_AVL;
+         WideAVL = true;
+@@ -1427,6 +1470,10 @@ void RISCVDAGToDAGISel::Select(SDNode *Node) {
+       }
+       if (AVL) {
+         if (FPMode ? (!Subtarget->hasStdExtF() || Type != FPMode)
++                   : Fold ? (Group == 1 || (Type >> 2) != 2 ||
++                       (ID == Intrinsic::xtheadvector_vext_fold ?
++                            Node->getOperand(2).getValueType() : Node->getValueType(0)) !=
++                          (Group == 0 ? MVT::nxv8i8 : Group == 2 ? MVT::nxv32i8 : MVT::nxv64i8))
+                    : PairAVL ? Type != 5
+                    : WideAVL ? (Type != 2 && Type != 6) : (Group || Type > 8))
+           report_fatal_error("invalid XTheadVector AVL type");
+diff --git a/llvm/lib/Target/RISCV/RISCVXTVExpand.h b/llvm/lib/Target/RISCV/RISCVXTVExpand.h
+index 72625fc..b73218b 100644
+--- a/llvm/lib/Target/RISCV/RISCVXTVExpand.h
++++ b/llvm/lib/Target/RISCV/RISCVXTVExpand.h
+@@ -601,6 +601,48 @@ public:
+           XTV_AVL(VOR_VX_M2, VOR_VX)
+           XTV_AVL(VXOR_VX_M2, VXOR_VX)
+           XTV_AVL(VMUL_VX_M2, VMUL_VX)
++        case RISCV::PseudoXTV_VLBU_FOLD_M1:
++        case RISCV::PseudoXTV_VLBU_FOLD_M4:
++        case RISCV::PseudoXTV_VLBU_FOLD_M8:
++          Dynamic = true;
++          Real = RISCV::TH_VLBU_V;
++          break;
++        case RISCV::PseudoXTV_VMINU_FOLD_M1:
++        case RISCV::PseudoXTV_VMINU_FOLD_M4:
++        case RISCV::PseudoXTV_VMINU_FOLD_M8:
++          Dynamic = true;
++          Real = RISCV::TH_VMINU_VV;
++          break;
++        case RISCV::PseudoXTV_VMAXU_FOLD_M1:
++        case RISCV::PseudoXTV_VMAXU_FOLD_M4:
++        case RISCV::PseudoXTV_VMAXU_FOLD_M8:
++          Dynamic = true;
++          Real = RISCV::TH_VMAXU_VV;
++          break;
++        case RISCV::PseudoXTV_VSUB_FOLD_M1:
++        case RISCV::PseudoXTV_VSUB_FOLD_M4:
++        case RISCV::PseudoXTV_VSUB_FOLD_M8:
++          Dynamic = true;
++          Real = RISCV::TH_VSUB_VV;
++          break;
++        case RISCV::PseudoXTV_VMUL_FOLD_M1:
++        case RISCV::PseudoXTV_VMUL_FOLD_M4:
++        case RISCV::PseudoXTV_VMUL_FOLD_M8:
++          Dynamic = true;
++          Real = RISCV::TH_VMUL_VV;
++          break;
++        case RISCV::PseudoXTV_VREDSUM_FOLD_M1:
++        case RISCV::PseudoXTV_VREDSUM_FOLD_M4:
++        case RISCV::PseudoXTV_VREDSUM_FOLD_M8:
++          Dynamic = true;
++          Real = RISCV::TH_VREDSUM_VS;
++          break;
++        case RISCV::PseudoXTV_VEXT_FOLD_M1:
++        case RISCV::PseudoXTV_VEXT_FOLD_M4:
++        case RISCV::PseudoXTV_VEXT_FOLD_M8:
++          Dynamic = true;
++          Real = RISCV::TH_VEXT_X_V;
++          break;
+ #undef XTV_AVL
+ #define XTV(OP, NAME, K)                                                       \
+   case RISCV::PseudoXTV_##OP##_M1:                                             \
+diff --git a/llvm/lib/Target/RISCV/RISCVXTVFixed.h b/llvm/lib/Target/RISCV/RISCVXTVFixed.h
+index 2201c44..06f8589 100644
+--- a/llvm/lib/Target/RISCV/RISCVXTVFixed.h
++++ b/llvm/lib/Target/RISCV/RISCVXTVFixed.h
+@@ -158,6 +158,7 @@ struct XTVFixed {
+   }
+ };
+ 
++#include "RISCVXTVFold.h"
+ #include "RISCVXTVMedia.h"
+ 
+ // Fold the scalar remainder only when every entry proves that the
+@@ -262,36 +263,8 @@ static bool stripTail(Loop &L, StoreInst &S, const C906Tail &P,
+     return false;
+   auto *End = Cmp->getOperand(1);
+   const DataLayout &DL = S.getModule()->getDataLayout();
+-  // Bound each incoming remainder by the actual group used below.
+-  unsigned VF = (P.Wide ? 512 : 128) / E;
+-  for (unsigned I = 0; I < Start->getNumIncomingValues(); ++I) {
+-    Value *V = Start->getIncomingValue(I);
+-    if (PatternMatch::match(V, PatternMatch::m_Zero())) {
+-      // The short input bypasses the full loop.
+-      auto *Gate =
+-          dyn_cast<BranchInst>(Start->getIncomingBlock(I)->getTerminator());
+-      if (!Gate || !Gate->isConditional() || Gate->getSuccessor(0) != Pre ||
+-          Gate->getSuccessor(1) == Pre)
+-        return false;
+-      auto *Test = dyn_cast<ICmpInst>(Gate->getCondition());
+-      if (!Test || Test->getPredicate() != ICmpInst::ICMP_ULT)
+-        return false;
+-      auto *Limit = dyn_cast<ConstantInt>(Test->getOperand(1));
+-      Value *N = Test->getOperand(0);
+-      if (!Limit || Limit->getValue().ugt(VF) ||
+-          (N != End &&
+-           (!isa<ZExtInst>(End) || cast<ZExtInst>(End)->getOperand(0) != N)))
+-        return false;
+-      continue;
+-    }
+-    auto *Mask = dyn_cast<BinaryOperator>(V);
+-    if (!Mask || Mask->getOpcode() != Instruction::And ||
+-        Mask->getOperand(0) != End)
+-      return false;
+-    auto *C = dyn_cast<ConstantInt>(Mask->getOperand(1));
+-    if (!C || (~C->getValue() & ~computeKnownBits(End, DL).Zero).uge(VF))
+-      return false;
+-  }
++  if (!boundedRemainder(Start, End, (P.Wide ? 512 : 128) / E, DL))
++    return false;
+   auto base = [&](Value *Ptr, Type *MemTy) -> Argument * {
+     auto *G = dyn_cast<GetElementPtrInst>(Ptr);
+     if (!G || !G->getSourceElementType()->isSized() ||
+@@ -444,6 +417,10 @@ struct C906ProductTail : OptionalPassInfoMixin<C906ProductTail> {
+       if (L->getNumBlocks() != 1 ||
+           !findOptionMDForLoop(L, "llvm.loop.isvectorized"))
+         continue;
++      if (C906Auto && !C906LMUL.getNumOccurrences() &&
++          AM.getResult<LoopAnalysis>(F).getLoopsInPreorder().size() == 2 &&
++          foldByteTail(*L))
++        return PreservedAnalyses::none();
+       for (auto &I : *L->getHeader()) {
+         auto *S = dyn_cast<StoreInst>(&I);
+         if (!S)
+@@ -567,6 +544,13 @@ struct C906StorePolicy : OptionalPassInfoMixin<C906StorePolicy> {
+           findOptionMDForLoop(L, "llvm.loop.interleave.count") ||
+           findOptionMDForLoop(L, "llvm.loop.isvectorized"))
+         continue;
++      // Four groups keep both inputs and the min/max temporaries live.
++      if (C906Auto && preferByteSAD(*L)) {
++        addStringMetadataToLoop(L, "llvm.loop.vectorize.width", 16);
++        addStringMetadataToLoop(L, "llvm.loop.interleave.count", 1);
++        Changed = true;
++        continue;
++      }
+       StoreInst *S = nullptr;
+       for (auto &I : *L->getHeader()) {
+         if (I.mayHaveSideEffects()) {
+diff --git a/llvm/lib/Target/RISCV/RISCVXTVFold.h b/llvm/lib/Target/RISCV/RISCVXTVFold.h
+new file mode 100644
+index 0000000..f4abcb2
+--- /dev/null
++++ b/llvm/lib/Target/RISCV/RISCVXTVFold.h
+@@ -0,0 +1,238 @@
++//===-- RISCVXTVFold.h - Bounded C906 byte folds -------------*- C++ -*-===//
++//
++// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
++// See https://llvm.org/LICENSE.txt for license information.
++// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
++//
++//===----------------------------------------------------------------------===//
++
++static std::pair<LoadInst *, LoadInst *> byteDiffInputs(Value *V) {
++  auto *Sel = dyn_cast<SelectInst>(V);
++  auto *Abs = dyn_cast<IntrinsicInst>(V);
++  if (!Sel && (!Abs || Abs->getIntrinsicID() != Intrinsic::abs))
++    return {};
++  auto *Sub = dyn_cast<BinaryOperator>(Sel ? Sel->getTrueValue()
++                                           : Abs->getArgOperand(0));
++  if (!Sub || Sub->getOpcode() != Instruction::Sub)
++    return {};
++  auto *A = dyn_cast<ZExtInst>(Sub->getOperand(0));
++  auto *B = dyn_cast<ZExtInst>(Sub->getOperand(1));
++  if (!A || !B || A->getSrcTy() != B->getSrcTy() ||
++      !A->getSrcTy()->getScalarType()->isIntegerTy(8))
++    return {};
++  Value *X = A->getOperand(0), *Y = B->getOperand(0);
++  if (Sel) {
++    auto *Reverse = dyn_cast<BinaryOperator>(Sel->getFalseValue());
++    auto *Cmp = dyn_cast<ICmpInst>(Sel->getCondition());
++    if (!Reverse || Reverse->getOpcode() != Instruction::Sub ||
++        Reverse->getOperand(0) != B || Reverse->getOperand(1) != A || !Cmp)
++      return {};
++    auto Pred = Cmp->getPredicate();
++    if (Cmp->getOperand(0) == Y && Cmp->getOperand(1) == X)
++      Pred = Cmp->getSwappedPredicate();
++    else if (Cmp->getOperand(0) != X || Cmp->getOperand(1) != Y)
++      return {};
++    if (Pred != ICmpInst::ICMP_UGT && Pred != ICmpInst::ICMP_UGE)
++      return {};
++  }
++  auto *LX = dyn_cast<LoadInst>(X), *LY = dyn_cast<LoadInst>(Y);
++  return {LX, LY};
++}
++
++static bool boundedRemainder(PHINode *Start, Value *End, unsigned VF,
++                             const DataLayout &DL) {
++  auto *Pre = Start->getParent();
++  // Bound each incoming remainder by the actual group used below.
++  for (unsigned I = 0; I < Start->getNumIncomingValues(); ++I) {
++    Value *V = Start->getIncomingValue(I);
++    if (PatternMatch::match(V, PatternMatch::m_Zero())) {
++      // The short input bypasses the full loop.
++      auto *Gate =
++          dyn_cast<BranchInst>(Start->getIncomingBlock(I)->getTerminator());
++      if (!Gate || !Gate->isConditional() || Gate->getSuccessor(0) != Pre ||
++          Gate->getSuccessor(1) == Pre)
++        return false;
++      auto *Test = dyn_cast<ICmpInst>(Gate->getCondition());
++      if (!Test || Test->getPredicate() != ICmpInst::ICMP_ULT)
++        return false;
++      auto *Limit = dyn_cast<ConstantInt>(Test->getOperand(1));
++      Value *N = Test->getOperand(0);
++      if (!Limit || Limit->getValue().ugt(VF) ||
++          (N != End &&
++           (!isa<ZExtInst>(End) || cast<ZExtInst>(End)->getOperand(0) != N)))
++        return false;
++      continue;
++    }
++    auto *Mask = dyn_cast<BinaryOperator>(V);
++    if (!Mask || Mask->getOpcode() != Instruction::And ||
++        Mask->getOperand(0) != End)
++      return false;
++    auto *C = dyn_cast<ConstantInt>(Mask->getOperand(1));
++    if (!C || (~C->getValue() & ~computeKnownBits(End, DL).Zero).uge(VF))
++      return false;
++  }
++  return true;
++}
++
++static Argument *byteInput(LoadInst *I, PHINode *IV) {
++  auto *BB = IV->getParent();
++  if (!I || !I->isSimple() || I->getParent() != BB ||
++      I->getPointerAddressSpace())
++    return nullptr;
++  auto *G = dyn_cast<GetElementPtrInst>(I->getPointerOperand());
++  if (!G || !G->getSourceElementType()->isIntegerTy(8) ||
++      G->getNumIndices() != 1 || G->getOperand(1) != IV)
++    return nullptr;
++  return dyn_cast<Argument>(G->getPointerOperand());
++}
++
++static bool preferByteSAD(Loop &L) {
++  auto *BB = L.getHeader();
++  auto *IV = L.getCanonicalInductionVariable();
++  auto *Pre = L.getLoopPreheader();
++  if (!IV || !Pre || !L.isLoopLatch(BB))
++    return false;
++  for (auto &I : *BB)
++    if (I.mayHaveSideEffects())
++      return false;
++  for (auto &P : BB->phis()) {
++    if (!P.getType()->isIntegerTy(32) ||
++        !PatternMatch::match(P.getIncomingValueForBlock(Pre),
++                             PatternMatch::m_Zero()))
++      continue;
++    auto *Add = dyn_cast<BinaryOperator>(P.getIncomingValueForBlock(BB));
++    if (!Add || Add->getOpcode() != Instruction::Add)
++      continue;
++    for (unsigned I : {0u, 1u}) {
++      if (Add->getOperand(I) != &P)
++        continue;
++      auto [X, Y] = byteDiffInputs(Add->getOperand(!I));
++      if (byteInput(X, IV) && byteInput(Y, IV))
++        return true;
++    }
++  }
++  return false;
++}
++
++// After LV, a remainder of a VF32 dot product can use m4 for up to 16
++// lanes. SAD uses m1 for up to four lanes and m4 for the remaining cases.
++static bool foldByteTail(Loop &L) {
++  using namespace Intrinsic;
++  auto *BB = L.getHeader();
++  auto *Pre = L.getLoopPreheader();
++  auto *Exit = L.getExitBlock();
++  if (!Pre || !Exit || Exit->isEHPad() || BB->hasAddressTaken() ||
++      BB->getSingleSuccessor() || !L.isLoopLatch(BB))
++    return false;
++  auto *Jump = dyn_cast<BranchInst>(Pre->getTerminator());
++  auto *Br = dyn_cast<BranchInst>(BB->getTerminator());
++  if (!Jump || Jump->isConditional() || !Br || !Br->isConditional() ||
++      Br->getSuccessor(1) != BB || Br->getSuccessor(0) != Exit)
++    return false;
++  auto *Cmp = dyn_cast<ICmpInst>(Br->getCondition());
++  PHINode *IV = nullptr, *Sum = nullptr;
++  for (auto &P : BB->phis()) {
++    if (P.getType()->isIntegerTy(64) && !IV)
++      IV = &P;
++    else if (P.getType()->isIntegerTy(32) && !Sum)
++      Sum = &P;
++    else
++      return false;
++  }
++  if (!IV || !Sum || !Cmp || Cmp->getPredicate() != ICmpInst::ICMP_EQ)
++    return false;
++  auto *Start = dyn_cast<PHINode>(IV->getIncomingValueForBlock(Pre));
++  auto *Inc = dyn_cast<BinaryOperator>(IV->getIncomingValueForBlock(BB));
++  auto *End = Cmp->getOperand(1);
++  if (!Start || Start->getParent() != Pre || !Inc ||
++      Inc != Cmp->getOperand(0) || Inc->getOpcode() != Instruction::Add ||
++      Inc->getOperand(0) != IV || !Inc->hasNoUnsignedWrap() ||
++      !PatternMatch::match(Inc->getOperand(1), PatternMatch::m_One()) ||
++      !L.isLoopInvariant(End))
++    return false;
++  auto *Add = dyn_cast<BinaryOperator>(Sum->getIncomingValueForBlock(BB));
++  if (!Add || Add->getOpcode() != Instruction::Add ||
++      (Add->getOperand(0) != Sum && Add->getOperand(1) != Sum))
++    return false;
++  Value *Term = Add->getOperand(Add->getOperand(0) == Sum);
++  auto [A, B] = byteDiffInputs(Term);
++  bool SAD = A && B;
++  if (!SAD) {
++    auto *Mul = dyn_cast<BinaryOperator>(Term);
++    if (!Mul || Mul->getOpcode() != Instruction::Mul)
++      return false;
++    auto byte = [&](unsigned I) -> LoadInst * {
++      auto *Z = dyn_cast<ZExtInst>(Mul->getOperand(I));
++      return Z && Z->getSrcTy()->isIntegerTy(8)
++                 ? dyn_cast<LoadInst>(Z->getOperand(0))
++                 : nullptr;
++    };
++    A = byte(0);
++    B = byte(1);
++  }
++  auto *X = byteInput(A, IV), *Y = byteInput(B, IV);
++  if (!X || !Y)
++    return false;
++  const auto &DL = BB->getModule()->getDataLayout();
++  unsigned VF = boundedRemainder(Start, End, 4, DL)    ? 4
++                : boundedRemainder(Start, End, 16, DL) ? 16
++                                                       : 32;
++  if ((SAD && VF > 16) || !boundedRemainder(Start, End, VF, DL))
++    return false;
++  for (auto &I : *BB) {
++    if ((I.mayReadOrWriteMemory() && &I != A && &I != B) ||
++        (&I != Br && I.mayHaveSideEffects()) || isa<FreezeInst>(I))
++      return false;
++    for (auto *U : I.users()) {
++      auto *Use = dyn_cast<Instruction>(U);
++      if (!Use || (Use->getParent() != BB && (&I != Add || !isa<PHINode>(Use) ||
++                                              Use->getParent() != Exit)))
++        return false;
++    }
++  }
++  IRBuilder<> Top(Jump);
++  auto *AVL = Top.CreateSub(End, Start);
++  auto group = [&](unsigned M) {
++    auto *Block =
++        BasicBlock::Create(BB->getContext(), "xtv.fold", BB->getParent(), Exit);
++    IRBuilder<> R(Block);
++    auto *VT = ScalableVectorType::get(R.getInt8Ty(), 8 * M);
++    auto *Mode = R.getInt64(8 + Log2_32(M));
++    auto load = [&](Value *Base) {
++      return R.CreateIntrinsic(
++          xtheadvector_vlbu_fold, {VT},
++          {R.CreateGEP(R.getInt8Ty(), Base, Start), AVL, Mode});
++    };
++    Value *Left = load(X), *Right = load(Y);
++    auto binary = [&](ID Op, Value *LHS, Value *RHS) {
++      return R.CreateIntrinsic(Op, {VT}, {LHS, RHS, AVL, Mode});
++    };
++    Value *V = SAD ? binary(xtheadvector_vsub_fold,
++                            binary(xtheadvector_vmaxu_fold, Left, Right),
++                            binary(xtheadvector_vminu_fold, Left, Right))
++                   : binary(xtheadvector_vmul_fold, Left, Right);
++    auto *Zero = binary(xtheadvector_vsub_fold, V, V);
++    auto *Reduced = binary(xtheadvector_vredsum_fold, V, Zero);
++    auto *Low =
++        R.CreateIntrinsic(xtheadvector_vext_fold, {VT}, {Reduced, AVL, Mode});
++    auto *Result = R.CreateAdd(Sum->getIncomingValueForBlock(Pre),
++                               R.CreateTrunc(Low, R.getInt32Ty()));
++    R.CreateBr(Exit);
++    for (auto &P : Exit->phis()) {
++      Value *Old = P.getIncomingValueForBlock(BB);
++      P.addIncoming(Old == Add ? Result : Old, Block);
++    }
++    return Block;
++  };
++  if (VF == 4)
++    Top.CreateBr(group(1));
++  else {
++    auto *Short = group(VF == 16 ? 1 : 4);
++    auto *Long = group(VF / 4);
++    Top.CreateCondBr(Top.CreateICmpULE(AVL, Top.getInt64(VF == 16 ? 4 : 16)),
++                     Short, Long);
++  }
++  Jump->eraseFromParent();
++  removeUnreachableBlocks(*BB->getParent());
++  return true;
++}
+diff --git a/llvm/lib/Target/RISCV/RISCVXTVPseudos.td b/llvm/lib/Target/RISCV/RISCVXTVPseudos.td
+index 0ce0457..3e773f6 100644
+--- a/llvm/lib/Target/RISCV/RISCVXTVPseudos.td
++++ b/llvm/lib/Target/RISCV/RISCVXTVPseudos.td
+@@ -1662,3 +1662,23 @@ let hasSideEffects = 1, mayLoad = 0, mayStore = 0 in
+ def PseudoXTV_VMUL_VX_M2_AVL : Pseudo<(outs VRM2NoV0:$dst),
+     (ins VRM2NoV0:$s0, GPR:$s1, GPRNoX0:$avl, uimm5:$vtype), []>,
+     Sched<[WriteVIMulX_M2]>;
++
++let hasSideEffects = 1, mayStore = 0 in
++foreach m = [1, 4, 8] in {
++  defvar RC = !cast<RegisterClass>(!if(!eq(m, 1), "VRNoV0", "VRM"#m#"NoV0"));
++  let mayLoad = 1 in
++  def PseudoXTV_VLBU_FOLD_M#m : Pseudo<(outs RC:$dst),
++      (ins GPR:$src, GPRNoX0:$avl, uimm5:$vtype), []>,
++      Sched<[!cast<SchedWrite>("WriteVLD"#m#"R")]>;
++  let mayLoad = 0 in {
++    foreach op = ["VMINU", "VMAXU", "VSUB", "VMUL", "VREDSUM"] in {
++      defvar sched = !if(!eq(op, "VREDSUM"), "WriteVIRedV_From_M"#m#"_E32",
++          !if(!eq(op, "VMUL"), "WriteVIMulV_M"#m, "WriteVIALUV_M"#m));
++      def PseudoXTV_#op#_FOLD_M#m : Pseudo<(outs RC:$dst),
++          (ins RC:$x, RC:$y, GPRNoX0:$avl, uimm5:$vtype), []>,
++          Sched<[!cast<SchedWrite>(sched)]>;
++    }
++    def PseudoXTV_VEXT_FOLD_M#m : Pseudo<(outs GPR:$dst),
++        (ins RC:$src, GPRNoX0:$avl, uimm5:$vtype), []>, Sched<[WriteVMovXS]>;
++  }
++}
+diff --git a/llvm/lib/Target/RISCV/RISCVXTheadVector071.h b/llvm/lib/Target/RISCV/RISCVXTheadVector071.h
+index 83b057b..51db7d5 100644
+--- a/llvm/lib/Target/RISCV/RISCVXTheadVector071.h
++++ b/llvm/lib/Target/RISCV/RISCVXTheadVector071.h
+@@ -1406,35 +1406,7 @@ private:
+   unsigned byteDifference(Value *V) {
+     if (SEW != 32 || !valid(V->getType()))
+       return 0;
+-    auto *Sel = dyn_cast<SelectInst>(V);
+-    auto *Abs = dyn_cast<IntrinsicInst>(V);
+-    if (!Sel && (!Abs || Abs->getIntrinsicID() != Intrinsic::abs))
+-      return 0;
+-    auto *Sub = dyn_cast<BinaryOperator>(Sel ? Sel->getTrueValue()
+-                                            : Abs->getArgOperand(0));
+-    if (!Sub || Sub->getOpcode() != Instruction::Sub)
+-      return 0;
+-    auto *A = dyn_cast<ZExtInst>(Sub->getOperand(0));
+-    auto *B = dyn_cast<ZExtInst>(Sub->getOperand(1));
+-    if (!A || !B || A->getSrcTy() != B->getSrcTy() ||
+-        !A->getSrcTy()->getScalarType()->isIntegerTy(8))
+-      return 0;
+-    Value *X = A->getOperand(0), *Y = B->getOperand(0);
+-    if (Sel) {
+-      auto *Reverse = dyn_cast<BinaryOperator>(Sel->getFalseValue());
+-      auto *Cmp = dyn_cast<ICmpInst>(Sel->getCondition());
+-      if (!Reverse || Reverse->getOpcode() != Instruction::Sub ||
+-          Reverse->getOperand(0) != B || Reverse->getOperand(1) != A || !Cmp)
+-        return 0;
+-      auto Pred = Cmp->getPredicate();
+-      if (Cmp->getOperand(0) == Y && Cmp->getOperand(1) == X)
+-        Pred = Cmp->getSwappedPredicate();
+-      else if (Cmp->getOperand(0) != X || Cmp->getOperand(1) != Y)
+-        return 0;
+-      if (Pred != ICmpInst::ICMP_UGT && Pred != ICmpInst::ICMP_UGE)
+-        return 0;
+-    }
+-    auto *LX = dyn_cast<LoadInst>(X), *LY = dyn_cast<LoadInst>(Y);
++    auto [LX, LY] = byteDiffInputs(V);
+     if (!LX || !LY || !canSink(LX) || !canSink(LY))
+       return 0;
+     unsigned L = load(LX), R = load(LY);

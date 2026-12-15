@@ -417,3 +417,9 @@ The expansion preserves the caller's sticky saturation state.
 Byte lookups can also finish up to 15 elements in one e16,m2 group.
 Both the index and the table byte are zero-extended. The final byte
 store preserves wrapping arithmetic with one scalar right operand.
+
+With auto LMUL, a byte dot product can finish a partial group of
+32 elements at e32,m4 or m8. Byte sums of absolute differences use
+a width of 16 with an m1 or m4 remainder. Both paths require a proven
+bound on every incoming remainder and two contiguous byte streams.
+Explicit LMUL and disabled dynamic VL suppress the adaptive cleanup.
