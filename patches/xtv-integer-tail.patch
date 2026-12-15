@@ -1,0 +1,52 @@
+diff --git a/llvm/lib/Target/RISCV/RISCVXTVFixed.h b/llvm/lib/Target/RISCV/RISCVXTVFixed.h
+index 9709b03..6afac69 100644
+--- a/llvm/lib/Target/RISCV/RISCVXTVFixed.h
++++ b/llvm/lib/Target/RISCV/RISCVXTVFixed.h
+@@ -171,9 +171,10 @@ struct C906Tail {
+ static std::optional<C906Tail> binaryTail(StoreInst &S) {
+   using namespace Intrinsic;
+   auto *Op = dyn_cast<BinaryOperator>(S.getValueOperand());
+-  if (!Op || !S.isSimple() || !C906Auto || C906LMUL.getNumOccurrences() ||
++  if (!Op || !S.isSimple() || C906LMUL.getNumOccurrences() ||
+       S.getAlign().value() * 8 < Op->getType()->getScalarSizeInBits() ||
+-      (!Op->getType()->isIntegerTy(8) && !Op->getType()->isIntegerTy(16)))
++      (!Op->getType()->isIntegerTy(8) && !Op->getType()->isIntegerTy(16) &&
++       !Op->getType()->isIntegerTy(32)))
+     return std::nullopt;
+   auto *X = dyn_cast<LoadInst>(Op->getOperand(0));
+   auto *Y = dyn_cast<LoadInst>(Op->getOperand(1));
+@@ -289,7 +290,7 @@ static bool stripTail(Loop &L, StoreInst &S, const C906Tail &P) {
+   auto *Exit = Br->getSuccessor(0);
+   if (!Jump || Jump->isConditional() || Exit == BB || Exit->isEHPad())
+     return false;
+-  if (P.Wide) {
++  if (P.Op) {
+     if (BB->hasAddressTaken() || !Other)
+       return false;
+     IRBuilder<> B(Jump);
+@@ -316,8 +317,13 @@ static bool stripTail(Loop &L, StoreInst &S, const C906Tail &P) {
+         Phi.addIncoming(Phi.getIncomingValueForBlock(BB), Tail);
+       return Tail;
+     };
+-    auto *Short = group(false), *Long = group(true);
+-    B.CreateCondBr(B.CreateICmpULE(AVL, B.getInt64(128 / E)), Short, Long);
++    auto *Short = group(false);
++    if (P.Wide) {
++      auto *Long = group(true);
++      B.CreateCondBr(B.CreateICmpULE(AVL, B.getInt64(128 / E)), Short, Long);
++    } else {
++      B.CreateBr(Short);
++    }
+     Jump->eraseFromParent();
+     removeUnreachableBlocks(*S.getFunction());
+     return true;
+@@ -375,6 +381,9 @@ struct C906ProductTail : OptionalPassInfoMixin<C906ProductTail> {
+         if (AM.getResult<LoopAnalysis>(F).getLoopsInPreorder().size() != 2)
+           continue;
+         auto Binary = binaryTail(*S);
++        if (Binary &&
++            (!C906Auto || S->getValueOperand()->getType()->isIntegerTy(32)))
++          Binary->Wide = Intrinsic::not_intrinsic;
+         if (Binary && stripTail(*L, *S, *Binary))
+           return PreservedAnalyses::none();
+       }

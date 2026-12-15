@@ -234,6 +234,13 @@ for level in 2 3; do
     fi
   done
 done
+# Default m1 cleanup must be a bounded load and store, even for words.
+"$cc" "${isa[@]}" "${xt[@]}" -O3 -S "$d/auto-lmul.c" -o bounded.s
+for pair in bytes:8 words:32; do
+  sed -n "/^${pair%:*}:/,/^\.Lfunc_end/p" bounded.s >part.s
+  grep -Eq "th\.vsetvli[[:space:]]+zero, [ast][0-9]+, e${pair#*:}, m1" part.s
+  test "$(grep -Fc th.vse.v part.s)" -eq 2
+done
 riscv64-linux-gnu-gcc -march=rv64gc -O2 -ffreestanding -fno-tree-vectorize \
   -DORACLE -c "$d/integer-tail.c" -o integer-ref.o
 for level in 2 3; do
@@ -254,6 +261,8 @@ for level in 2 3; do
       elif [[ $policy == auto && $fn != subU ]]; then
         grep -Eq "$dynamic e(8|16), m4" part.dump
         grep -Eq "$dynamic e(8|16), m1" part.dump
+      elif [[ $policy == default ]]; then
+        grep -Eq "$dynamic e(8|16|32), m1" part.dump
       fi
     done
     "$ld" -static start.o integer-ref.o integer.o -o integer

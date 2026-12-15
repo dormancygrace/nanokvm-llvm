@@ -374,3 +374,11 @@ the backend recognizes both an absolute value and the equivalent
 unsigned comparison with reversed subtractions. It zero-extends both
 loads into i32 lanes, subtracts the unsigned minimum from the maximum,
 and reduces the vector accumulator once at loop exit for a zero seed.
+
+### Variable-length integer remainders
+
+For simple byte, halfword and word add, subtract, AND, OR and XOR loops,
+a full m1 loop can finish with a single bounded group. The compiler
+requires a noalias destination, forward streams and a proven bound on
+every incoming remainder. Explicit LMUL settings retain the original
+cleanup. Use `-mllvm -riscv-c906-dynamic-vl=false` as a control.
