@@ -367,6 +367,12 @@ riscv64-linux-gnu-gcc -march=rv64gc -O2 -ffreestanding -c "$d/fixed.c" -o fxref.
 echo "8 fixed-point forms x 65536 inputs, m2 clip and wider products, vxrm and vxsat PASS"
 riscv64-linux-gnu-gcc -march=rv64gc -O2 -ffreestanding -c "$d/half-runtime.c" -o hfrt.o
 riscv64-linux-gnu-gcc -march=rv64gc -O2 -ffreestanding -DORACLE -c "$d/half.c" -o half-ref.o
+check_no_zfh() {
+  if riscv64-linux-gnu-readelf -A "$1" | grep -i 'zfh'; then exit 1; fi
+  # Decode Zfh too, so an accidental scalar instruction cannot hide as unknown.
+  "$tool/bin/llvm-objdump" -d -M no-aliases --mattr=+zfh "$1" >half-zfh.dump
+  if grep -Eq '[[:space:]](flh|fsh|f[a-z]+[.]h|fcvt[.][a-z]+[.]h|fcvt[.]h[.][a-z]+|fmv[.](x[.]h|h[.]x))[[:space:]]' half-zfh.dump; then exit 1; fi
+}
 hf=(-Xclang -ffloat16-excess-precision=none -ffp-contract=off)
 "$cc" "${isa[@]}" "${xt[@]}" "${hf[@]}" -O3 -S "$d/half.c" -o half-off.s
 if grep -Fq 'th.vf' half-off.s; then exit 1; fi
@@ -374,19 +380,75 @@ if grep -Fq 'th.vf' half-off.s; then exit 1; fi
   -S "$d/half.c" -o half-strict.s
 "$cc" "${isa[@]}" "${xt[@]}" "${hf[@]}" -O3 -mllvm -riscv-c906-vector-half \
   -DNEGATIVE -S "$d/half.c" -o half-other.s
-if grep -Fq 'th.vf' half-strict.s half-other.s; then exit 1; fi
+if grep -Fq 'th.vf' half-strict.s; then exit 1; fi
+for name in other chain; do
+  sed -n "/^$name:/,/^\.Lfunc_end/p" half-other.s >half-neg.s
+  test -s half-neg.s
+  if grep -Fq 'th.vf' half-neg.s; then exit 1; fi
+done
+sed -n '/^convert:/,/^\.Lfunc_end/p' half-other.s >half-convert.s
+grep -Fq 'th.vfncvt.f.f.v' half-convert.s
+"$cc" "${isa[@]}" "${xt[@]}" "${hf[@]}" -O3 -DNEGATIVE -S "$d/half.c" -o half-disabled.s
+if grep -Fq 'th.vf' half-disabled.s; then exit 1; fi
 for level in 2 3; do
   "$cc" "${isa[@]}" "${xt[@]}" "${hf[@]}" -O"$level" -mllvm -riscv-c906-vector-half -c "$d/half.c" -o half.o
   "$tool/bin/llvm-objdump" -d -M no-aliases half.o >half.dump
   for op in add sub mul div; do grep -Fq "th.vf$op.vv" half.dump; done
-  if riscv64-linux-gnu-readelf -A half.o | grep -i 'zfh'; then exit 1; fi
-  # Decode Zfh too, so an accidental scalar instruction cannot hide as unknown.
-  "$tool/bin/llvm-objdump" -d -M no-aliases --mattr=+zfh half.o >half-zfh.dump
-  if grep -Eq '[[:space:]](flh|fsh|f[a-z]+[.]h|fcvt[.][a-z]+[.]h|fcvt[.]h[.][a-z]+|fmv[.](x[.]h|h[.]x))[[:space:]]' half-zfh.dump; then exit 1; fi
+  check_no_zfh half.o
   "$ld" -static start.o half-ref.o half.o hfrt.o -o "half-$level"
   "$emu" -cpu c906fdv "./half-$level"
   echo "FP16 O$level without Zfh PASS"
 done
+# Exercise half conversions and signs, including their scalar cleanups.
+riscv64-linux-gnu-gcc -march=rv64gc -O2 -ffreestanding -DORACLE \
+  -c "$d/half-casts.c" -o casts-ref.o
+castcc() {
+  "$cc" "${isa[@]}" "${xt[@]}" "${hf[@]}" -mllvm -riscv-c906-vector-half \
+    "$d/half-casts.c" "$@"
+}
+castcc -O3 -ffp-model=strict -S -o casts-strict.s
+if grep -Fq 'th.vf' casts-strict.s; then exit 1; fi
+castcc -O3 -S -emit-llvm -o casts.ll
+for name in reverse strided reverse_neg; do
+  sed -n "/^define .*@$name(/,/^}/p" casts.ll >part.ll
+  if [[ $name == reverse_neg ]]; then
+    grep -Fq 'fneg half' part.ll
+    if grep -Fq 'fneg <' part.ll; then exit 1; fi
+  else
+    grep -Fq 'sitofp i16' part.ll
+    if grep -Fq 'sitofp <' part.ll; then exit 1; fi
+  fi
+done
+for vf in auto 8 16 32; do
+  flags=()
+  group=1
+  if [[ $vf != auto ]]; then
+    flags+=(-mllvm -force-vector-width="$vf")
+    group=$((vf/8))
+  fi
+  castcc -O3 "${flags[@]}" -c -o casts.o
+  "$tool/bin/llvm-objdump" -d -M no-aliases casts.o >casts.dump
+  for pair in widen:vfwcvt.f.f.v narrow:vfncvt.f.f.v from_s:vfcvt.f.x.v \
+    from_u:vfcvt.f.xu.v to_s:vfcvt.x.f.v to_u:vfcvt.xu.f.v neg:vfsgnjn.vv \
+    mag:vfsgnjx.vv sign:vfsgnj.vv; do
+    sed -n "/<${pair%:*}>:/,/^$/p" casts.dump >part.dump
+    grep -Fq "th.${pair#*:}" part.dump
+    grep -Fq "e16, m$group" part.dump
+    if [[ $pair == to_* ]]; then
+      grep -Eq 'csrrwi[[:space:]]+t0, frm, 0x1' part.dump
+      grep -Eq 'csrrw[[:space:]]+zero, frm, t0' part.dump
+    fi
+  done
+  for name in reverse strided reverse_neg reverse32; do
+    sed -n "/<$name>:/,/^$/p" casts.dump >part.dump
+    test -s part.dump
+    if grep -Fq 'th.vf' part.dump; then exit 1; fi
+  done
+  check_no_zfh casts.o
+  "$ld" -static start.o casts-ref.o casts.o hfrt.o -o "casts-$vf"
+  "$emu" -cpu c906fdv "./casts-$vf"
+done
+echo "FP16 conversions, signs, rounding and FRM PASS"
 for level in 2 3; do
   for width in 16 32; do
     check_loop auto-segments "$level" "$width" vlseg3e.v vsseg3e.v
