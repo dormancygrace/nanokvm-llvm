@@ -6,24 +6,27 @@ typedef unsigned U1 __attribute__((aligned(1), may_alias));
 typedef unsigned long L1 __attribute__((aligned(1), may_alias));
 
 #ifdef ORACLE
-#define MAP(name, T, D, C, OP)                                                 \
-  void name(D *, const T *, const T *, U);                                     \
+#define MAP_N(name, T, D, C, OP, N)                                            \
+  void name(D *, const T *, const T *, N);                                     \
   static int check_##name(void) {                                              \
-    B a[536], b[536], d[536];                                                  \
-    for (U k = 0; k < 8; ++k) {                                                \
-      T *x = (T *)(a + k), *y = (T *)(b + 7 - k);                              \
-      D *z = (D *)(d + 1 + (3 * k) % 8);                                       \
-      for (U i = 0; i < 65; ++i) {                                             \
+    _Alignas(16) B a[8256], b[8256], d[8256];                                  \
+    for (U k = 0; k < 16; ++k) {                                               \
+      T *x = (T *)(a + k % 8);                                                 \
+      T *y = (T *)(b + (k < 8 ? 7 - k : k % 8));                               \
+      D *z = (D *)(d + 8 + (k < 8 ? (3 * k + 1) % 8 : k % 8));                 \
+      for (U i = 0; i < 1025; ++i) {                                           \
         x[i] = (T)(0x9e3779b97f4a7c15UL * (i + 5));                            \
         y[i] = (T)(0xd562ac24e1297b91UL * (i + 11));                           \
       }                                                                        \
-      for (U n = 0; n <= 65; ++n) {                                            \
+      for (U j = 0; j <= 74; ++j) {                                            \
+        U n = j <= 65 ? j : (U[]){127, 128,  129,  255, 256,                   \
+                                  257, 1023, 1024, 1025}[j - 66];              \
         ((B *)z)[-1] = 57;                                                     \
         z[n] = 42;                                                             \
         name(z, x, y, n);                                                      \
         if (((B *)z)[-1] != 57 || z[n] != 42)                                  \
           return 1;                                                            \
-        for (U i = 0; i < n; ++i)                                              \
+        for (N i = 0; i < n; ++i)                                              \
           if (z[i] != (D)(C)((x[i] + 0u) OP y[i]))                             \
             return 1;                                                          \
       }                                                                        \
@@ -31,12 +34,14 @@ typedef unsigned long L1 __attribute__((aligned(1), may_alias));
     return 0;                                                                  \
   }
 #else
-#define MAP(name, T, D, C, OP)                                                 \
-  void name(D *restrict d, const T *a, const T *b, U n) {                      \
-    for (U i = 0; i < n; ++i)                                                  \
+#define MAP_N(name, T, D, C, OP, N)                                            \
+  void name(D *restrict d, const T *a, const T *b, N n) {                      \
+    for (N i = 0; i < n; ++i)                                                  \
       d[i] = (C)((a[i] + 0u) OP b[i]);                                         \
   }
 #endif
+#define MAP(name, T, D, C, OP) MAP_N(name, T, D, C, OP, U)
+MAP_N(add16_size, H1, H1, H1, +, __SIZE_TYPE__)
 MAP(add16, H1, H1, H1, +)
 MAP(add32, U1, U1, U1, +)
 MAP(add64, L1, L1, L1, +)
@@ -56,11 +61,12 @@ MAP(wide_or, H1, U1, short, |)
 MAP(wide_xor, H1, U1, short, ^)
 #ifdef ORACLE
 int main(void) {
-  return check_add16() || check_add32() || check_add64() || check_wide_u() ||
-         check_wide_s() || check_wide_sub() || check_wide_mul() ||
-         check_wide_and() || check_wide_or() || check_wide_xor() ||
-         check_sub16() || check_sub32() || check_or16() || check_or32() ||
-         check_xor16() || check_and32() || check_or64();
+  return check_add16_size() || check_add16() || check_add32() ||
+         check_add64() || check_wide_u() || check_wide_s() ||
+         check_wide_sub() || check_wide_mul() || check_wide_and() ||
+         check_wide_or() || check_wide_xor() || check_sub16() ||
+         check_sub32() || check_or16() || check_or32() || check_xor16() ||
+         check_and32() || check_or64();
 }
 #endif
 #ifndef ORACLE

@@ -504,3 +504,12 @@ noalias destination. For throughput it adds one cycle per potentially
 misaligned m1 transfer and counts entry to and exit from arithmetic
 mode separately. These are estimates for SG2002. A strided or indirect
 access does not get this packed transfer cost.
+
+`-mllvm -riscv-c906-align-maps` opts into a second full-group loop for
+packed integer add and subtract. The pass checks all three addresses at
+run time and requires at least 64 bytes of complete groups (512 with
+auto LMUL). The packed path and its tail remain available. This is
+limited to one simple loop per function, direct arguments, a noalias
+output, a zero-based induction and a group-aligned trip count (including size_t). Explicit
+LMUL and size optimization disable it. The extra code and branches can
+hurt short inputs, so this option is off by default.

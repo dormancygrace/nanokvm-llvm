@@ -1,0 +1,182 @@
+diff --git a/llvm/lib/Target/RISCV/RISCVTargetMachine.cpp b/llvm/lib/Target/RISCV/RISCVTargetMachine.cpp
+index c0521b6..1306479 100644
+--- a/llvm/lib/Target/RISCV/RISCVTargetMachine.cpp
++++ b/llvm/lib/Target/RISCV/RISCVTargetMachine.cpp
+@@ -694,8 +694,10 @@ void RISCVTargetMachine::registerPassBuilderCallbacks(PassBuilder &PB) {
+ 
+   PB.registerVectorizerEndEPCallback(
+       [this](FunctionPassManager &FPM, OptimizationLevel Level) {
+-        if (Level >= OptimizationLevel::O2)
++        if (Level >= OptimizationLevel::O2) {
+           FPM.addPass(C906ProductTail(*this));
++          FPM.addPass(C906AlignPass(*this));
++        }
+       });
+ 
+   const auto &PTO = PB.getPipelineTuningOptions();
+diff --git a/llvm/lib/Target/RISCV/RISCVXTheadVector071.h b/llvm/lib/Target/RISCV/RISCVXTheadVector071.h
+index 944a6bf..c8cedd3 100644
+--- a/llvm/lib/Target/RISCV/RISCVXTheadVector071.h
++++ b/llvm/lib/Target/RISCV/RISCVXTheadVector071.h
+@@ -676,6 +676,161 @@ bool isC906HalfCast(const Instruction *I) {
+ }
+ 
+ namespace {
++
++// Only version full groups after LoopVectorize. The short-trip guard, the
++// middle block and the original remainder all remain shared.
++static cl::opt<bool> C906AlignMaps(
++    "riscv-c906-align-maps", cl::Hidden, cl::init(false),
++    cl::desc("Version packed C906 binary maps for aligned pointers"));
++
++struct C906AlignedMap {
++  BasicBlock *Pre, *Body, *Exit;
++  Argument *X, *Y, *D;
++  BinaryOperator *Op;
++  FixedVectorType *Ty;
++  Value *End;
++  unsigned Size, VF;
++
++  bool match(Loop &L, StoreInst &S) {
++    using namespace PatternMatch;
++    Pre = L.getLoopPreheader();
++    Body = L.getHeader();
++    Exit = L.getExitBlock();
++    if (!Pre || !Exit || !Exit->phis().empty() || Body->hasAddressTaken() ||
++        !S.isSimple() || S.getPointerAddressSpace())
++      return false;
++    Op = dyn_cast<BinaryOperator>(S.getValueOperand());
++    if (!Op || (Op->getOpcode() != Instruction::Add &&
++                Op->getOpcode() != Instruction::Sub))
++      return false;
++    Ty = dyn_cast<FixedVectorType>(Op->getType());
++    if (!Ty || !Ty->getElementType()->isIntegerTy() ||
++        !is_contained({16u, 32u, 64u}, Ty->getScalarSizeInBits()))
++      return false;
++    Size = Ty->getScalarSizeInBits() / 8;
++    VF = Ty->getNumElements();
++    if (VF * Size != (C906Auto ? 64u : 16u))
++      return false;
++    auto *A = dyn_cast<LoadInst>(Op->getOperand(0));
++    auto *B = dyn_cast<LoadInst>(Op->getOperand(1));
++    if (!A || !B || A == B || !A->isSimple() || !B->isSimple() ||
++        (A->getAlign() >= Size && B->getAlign() >= Size && S.getAlign() >= Size))
++      return false;
++    auto *IV = dyn_cast<PHINode>(&Body->front());
++    auto *Br = dyn_cast<CondBrInst>(Body->getTerminator());
++    if (!IV || !IV->getType()->isIntegerTy(64) || !Br ||
++        Br->getSuccessor(1) != Body ||
++        !PatternMatch::match(IV->getIncomingValueForBlock(Pre), m_Zero()))
++      return false;
++    auto *Next = dyn_cast<BinaryOperator>(IV->getIncomingValueForBlock(Body));
++    auto *Cmp = dyn_cast<ICmpInst>(Br->getCondition());
++    if (!Next || Next->getOpcode() != Instruction::Add ||
++        Next->getOperand(0) != IV ||
++        !PatternMatch::match(Next->getOperand(1), m_SpecificInt(VF)) ||
++        !Cmp || Cmp->getPredicate() != ICmpInst::ICMP_EQ ||
++        Cmp->getOperand(0) != Next)
++      return false;
++    End = Cmp->getOperand(1);
++    // Only the low bits matter for a whole number of groups. A size_t
++    // trip count normally produces an i64 mask of -VF.
++    const APInt *Mask;
++    if (!L.isLoopInvariant(End) ||
++        !PatternMatch::match(End, m_And(m_Value(), m_APInt(Mask))) ||
++        (Mask->getZExtValue() & (VF - 1)))
++      return false;
++    const DataLayout &DL = S.getModule()->getDataLayout();
++    auto base = [&](Value *Ptr) -> Argument * {
++      auto *G = dyn_cast<GetElementPtrInst>(Ptr);
++      if (!G || G->getParent() != Body || G->getPointerAddressSpace() ||
++          G->getNumIndices() != 1 || G->getOperand(1) != IV ||
++          DL.getTypeAllocSize(G->getSourceElementType()) != Size)
++        return nullptr;
++      return dyn_cast<Argument>(G->getPointerOperand());
++    };
++    X = base(A->getPointerOperand());
++    Y = base(B->getPointerOperand());
++    D = base(S.getPointerOperand());
++    if (!X || !Y || !D || !D->hasNoAliasAttr() || X == D || Y == D)
++      return false;
++    // No other memory effects, conditions or values escaping on the exit.
++    for (Instruction &I : *Body) {
++      if (&I != IV && &I != Next && &I != Cmp && &I != Br && &I != A &&
++          &I != B && &I != Op && &I != &S && &I != A->getPointerOperand() &&
++          &I != B->getPointerOperand() && &I != S.getPointerOperand())
++        return false;
++      for (User *U : I.users())
++        if (!isa<Instruction>(U) || cast<Instruction>(U)->getParent() != Body)
++          return false;
++    }
++    return A->getParent() == Body && B->getParent() == Body &&
++           Op->getParent() == Body && Next->getParent() == Body &&
++           Cmp->getParent() == Body;
++  }
++
++  BasicBlock *block(StringRef Name) {
++    return BasicBlock::Create(Body->getContext(), Name, Body->getParent(), Body);
++  }
++
++  void emitLoop(BasicBlock *From, BasicBlock *LoopBB, BasicBlock *Done,
++                Value *Start, Value *Stop, Type *Element, Type *Data,
++                unsigned Step, Align Alignment) {
++    IRBuilder<> B(LoopBB);
++    B.SetCurrentDebugLocation(Op->getDebugLoc());
++    auto *I = B.CreatePHI(B.getInt64Ty(), 2);
++    I->addIncoming(Start, From);
++    auto load = [&](Argument *P) {
++      return B.CreateAlignedLoad(Data, B.CreateGEP(Element, P, I), Alignment);
++    };
++    Value *Left = load(X);
++    Value *Right = load(Y);
++    auto *V = B.CreateBinOp(Op->getOpcode(), Left, Right);
++    B.CreateAlignedStore(V, B.CreateGEP(Element, D, I), Alignment);
++    auto *Next = B.CreateAdd(I, B.getInt64(Step));
++    I->addIncoming(Next, LoopBB);
++    B.CreateCondBr(B.CreateICmpEQ(Next, Stop), Done, LoopBB);
++  }
++
++  void version() {
++    auto *Jump = Pre->getTerminator();
++    IRBuilder<> B(Jump);
++    auto addr = [&](Value *P) { return B.CreatePtrToInt(P, B.getInt64Ty()); };
++    auto *Bits = B.CreateOr(addr(D), B.CreateOr(addr(X), addr(Y)));
++    auto *Aligned = B.CreateIsNull(B.CreateAnd(Bits, Size - 1));
++    auto *Long = B.CreateICmpUGE(End, B.getInt64((C906Auto ? 512 : 64) / Size));
++    auto *Fast = block("xtv.aligned");
++    B.CreateCondBr(B.CreateAnd(Long, Aligned), Fast, Body);
++    Jump->eraseFromParent();
++    emitLoop(Pre, Fast, Exit, B.getInt64(0), End, Ty->getElementType(), Ty, VF,
++             Align(Size));
++  }
++};
++
++struct C906AlignPass : OptionalPassInfoMixin<C906AlignPass> {
++  const RISCVTargetMachine &TM;
++  explicit C906AlignPass(const RISCVTargetMachine &TM) : TM(TM) {}
++  PreservedAnalyses run(Function &F, FunctionAnalysisManager &AM) {
++    if (!C906AlignMaps || C906LMUL.getNumOccurrences() || F.hasOptSize() ||
++        F.hasFnAttribute(Attribute::NoImplicitFloat) ||
++        F.hasFnAttribute(Attribute::StrictFP) ||
++        !useC906V071(*TM.getSubtargetImpl(F)))
++      return PreservedAnalyses::all();
++    for (Loop *L : AM.getResult<LoopAnalysis>(F).getLoopsInPreorder()) {
++      if (L->getNumBlocks() != 1 || L->getParentLoop() ||
++          !findOptionMDForLoop(L, "llvm.loop.isvectorized"))
++        continue;
++      for (Instruction &I : *L->getHeader())
++        if (auto *S = dyn_cast<StoreInst>(&I)) {
++          C906AlignedMap Map;
++          if (Map.match(*L, *S)) {
++            Map.version();
++            return PreservedAnalyses::none();
++          }
++        }
++    }
++    return PreservedAnalyses::all();
++  }
++};
++
+ #include "RISCVXTVFixed.h"
+ static CastInst *halfCast(StoreInst &S) {
+   auto *C = dyn_cast<CastInst>(S.getValueOperand());
