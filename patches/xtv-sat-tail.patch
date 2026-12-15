@@ -1,0 +1,184 @@
+diff --git a/llvm/include/llvm/IR/IntrinsicsXTV.td b/llvm/include/llvm/IR/IntrinsicsXTV.td
+index 6fafa2e..bc5cda2 100644
+--- a/llvm/include/llvm/IR/IntrinsicsXTV.td
++++ b/llvm/include/llvm/IR/IntrinsicsXTV.td
+@@ -286,3 +286,19 @@ let TargetPrefix = "xtheadvector" in
+ def int_xtheadvector_vnsrl_vx_avl : Intrinsic<[LLVMType<nxv8i8>],
+     [LLVMType<nxv16i8>, llvm_i64_ty, llvm_i64_ty, llvm_i64_ty],
+     [IntrHasSideEffects, ImmArg<ArgIndex<3>>, IntrNoMem]>;
++let TargetPrefix = "xtheadvector" in
++def int_xtheadvector_vsadd_vv_avl : Intrinsic<[LLVMType<nxv8i8>],
++    [LLVMType<nxv8i8>, LLVMType<nxv8i8>, llvm_i64_ty, llvm_i64_ty],
++    [IntrHasSideEffects, ImmArg<ArgIndex<3>>, IntrNoMem]>;
++let TargetPrefix = "xtheadvector" in
++def int_xtheadvector_vsaddu_vv_avl : Intrinsic<[LLVMType<nxv8i8>],
++    [LLVMType<nxv8i8>, LLVMType<nxv8i8>, llvm_i64_ty, llvm_i64_ty],
++    [IntrHasSideEffects, ImmArg<ArgIndex<3>>, IntrNoMem]>;
++let TargetPrefix = "xtheadvector" in
++def int_xtheadvector_vssub_vv_avl : Intrinsic<[LLVMType<nxv8i8>],
++    [LLVMType<nxv8i8>, LLVMType<nxv8i8>, llvm_i64_ty, llvm_i64_ty],
++    [IntrHasSideEffects, ImmArg<ArgIndex<3>>, IntrNoMem]>;
++let TargetPrefix = "xtheadvector" in
++def int_xtheadvector_vssubu_vv_avl : Intrinsic<[LLVMType<nxv8i8>],
++    [LLVMType<nxv8i8>, LLVMType<nxv8i8>, llvm_i64_ty, llvm_i64_ty],
++    [IntrHasSideEffects, ImmArg<ArgIndex<3>>, IntrNoMem]>;
+diff --git a/llvm/lib/Target/RISCV/RISCVISelDAGToDAG.cpp b/llvm/lib/Target/RISCV/RISCVISelDAGToDAG.cpp
+index 9770916..775a856 100644
+--- a/llvm/lib/Target/RISCV/RISCVISelDAGToDAG.cpp
++++ b/llvm/lib/Target/RISCV/RISCVISelDAGToDAG.cpp
+@@ -1260,6 +1260,18 @@ void RISCVDAGToDAGISel::Select(SDNode *Node) {
+           report_fatal_error("invalid XTheadVector vnsrl_vx configuration");
+         AVL = RISCV::PseudoXTV_VNSRL_VX_AVL;
+         break;
++      case Intrinsic::xtheadvector_vsadd_vv_avl:
++        AVL = RISCV::PseudoXTV_VSADD_VV_AVL;
++        break;
++      case Intrinsic::xtheadvector_vsaddu_vv_avl:
++        AVL = RISCV::PseudoXTV_VSADDU_VV_AVL;
++        break;
++      case Intrinsic::xtheadvector_vssub_vv_avl:
++        AVL = RISCV::PseudoXTV_VSSUB_VV_AVL;
++        break;
++      case Intrinsic::xtheadvector_vssubu_vv_avl:
++        AVL = RISCV::PseudoXTV_VSSUBU_VV_AVL;
++        break;
+       case Intrinsic::xtheadvector_vle_m4_avl:
+         AVL = RISCV::PseudoXTV_VLE_M4_AVL;
+         WideAVL = true;
+diff --git a/llvm/lib/Target/RISCV/RISCVXTVExpand.h b/llvm/lib/Target/RISCV/RISCVXTVExpand.h
+index f63469c..08b7714 100644
+--- a/llvm/lib/Target/RISCV/RISCVXTVExpand.h
++++ b/llvm/lib/Target/RISCV/RISCVXTVExpand.h
+@@ -588,6 +588,10 @@ public:
+           XTV_AVL(VWMULU_VV, VWMULU_VV)
+           XTV_AVL(VWMACCU_VX, VWMACCU_VX)
+           XTV_AVL(VNSRL_VX, VNSRL_VX)
++          XTV_AVL(VSADD_VV, VSADD_VV)
++          XTV_AVL(VSADDU_VV, VSADDU_VV)
++          XTV_AVL(VSSUB_VV, VSSUB_VV)
++          XTV_AVL(VSSUBU_VV, VSSUBU_VV)
+ #undef XTV_AVL
+ #define XTV(OP, NAME, K)                                                       \
+   case RISCV::PseudoXTV_##OP##_M1:                                             \
+diff --git a/llvm/lib/Target/RISCV/RISCVXTVMedia.h b/llvm/lib/Target/RISCV/RISCVXTVMedia.h
+index 2ab7d8d..d75ecf9 100644
+--- a/llvm/lib/Target/RISCV/RISCVXTVMedia.h
++++ b/llvm/lib/Target/RISCV/RISCVXTVMedia.h
+@@ -84,7 +84,84 @@ struct C906Map {
+     return true;
+   }
+ 
++  // One saturating operation, or a pair reusing one of its inputs.
++  Intrinsic::ID First = Intrinsic::not_intrinsic;
++  Intrinsic::ID Second = Intrinsic::not_intrinsic;
++  Argument *Other = nullptr;
++  bool ReuseFirst = false;
++  bool Reverse = false;
++
++  static Intrinsic::ID satID(Value *V) {
++    using namespace Intrinsic;
++    auto *I = dyn_cast<IntrinsicInst>(V);
++    if (!I)
++      return not_intrinsic;
++    switch (I->getIntrinsicID()) {
++    case uadd_sat:
++      return xtheadvector_vsaddu_vv_avl;
++    case sadd_sat:
++      return xtheadvector_vsadd_vv_avl;
++    case usub_sat:
++      return xtheadvector_vssubu_vv_avl;
++    case ssub_sat:
++      return xtheadvector_vssub_vv_avl;
++    default:
++      return not_intrinsic;
++    }
++  }
++
++  bool saturation(StoreInst &S) {
++    Type *T = S.getValueOperand()->getType();
++    if (!T->isIntegerTy(8) && !T->isIntegerTy(16) && !T->isIntegerTy(32))
++      return false;
++    auto *I = cast<IntrinsicInst>(S.getValueOperand());
++    if (satID(I->getOperand(0)) || satID(I->getOperand(1))) {
++      Reverse = !satID(I->getOperand(0));
++      Second = satID(I);
++      Value *Reuse = I->getOperand(!Reverse);
++      I = cast<IntrinsicInst>(I->getOperand(Reverse));
++      ReuseFirst = Reuse == I->getOperand(0);
++      if (!ReuseFirst && Reuse != I->getOperand(1))
++        return false;
++    }
++    auto *A = dyn_cast<LoadInst>(I->getOperand(0));
++    auto *B = dyn_cast<LoadInst>(I->getOperand(1));
++    if (!c906BoundedStreams(S, A, B))
++      return false;
++    auto base = [](LoadInst *L) {
++      return cast<Argument>(
++          cast<GetElementPtrInst>(L->getPointerOperand())->getPointerOperand());
++    };
++    Inputs = {A, B};
++    First = satID(I);
++    Src = base(A);
++    Other = base(B);
++    return true;
++  }
++
++  void emitSat(IRBuilder<> &B, Argument *Dst, Value *Start, Value *AVL) const {
++    using namespace Intrinsic;
++    Type *T = Inputs[0]->getType();
++    auto *Mode = B.getInt64(Log2_32(T->getIntegerBitWidth() / 8) << 2);
++    auto load = [&](Argument *A) {
++      return B.CreateIntrinsic(xtheadvector_vle_avl, {},
++                               {B.CreateGEP(T, A, Start), AVL, Mode});
++    };
++    auto *X = load(Src), *Y = load(Other);
++    Value *V = B.CreateIntrinsic(First, {}, {X, Y, AVL, Mode});
++    if (Second) {
++      Value *R = ReuseFirst ? X : Y;
++      if (Reverse)
++        std::swap(V, R);
++      V = B.CreateIntrinsic(Second, {}, {V, R, AVL, Mode});
++    }
++    B.CreateIntrinsic(xtheadvector_vse_avl, {},
++                      {V, B.CreateGEP(T, Dst, Start), AVL, Mode});
++  }
++
+   bool match(StoreInst &S, PHINode *IV) {
++    if (satID(S.getValueOperand()))
++      return saturation(S);
+     if (!S.isSimple() || !S.getValueOperand()->getType()->isIntegerTy(8))
+       return false;
+     auto *Tr = dyn_cast<TruncInst>(S.getValueOperand());
+@@ -100,6 +177,8 @@ struct C906Map {
+ 
+   void emit(IRBuilder<> &B, Argument *Dst, Value *Start, Value *AVL) const {
+     using namespace Intrinsic;
++    if (First)
++      return emitSat(B, Dst, Start, AVL);
+     auto *Byte = B.getInt8Ty();
+     auto *Out = B.CreateGEP(Byte, Dst, Start);
+     auto *Mode = B.getInt64(0);
+diff --git a/llvm/lib/Target/RISCV/RISCVXTVPseudos.td b/llvm/lib/Target/RISCV/RISCVXTVPseudos.td
+index 263ed3a..db79817 100644
+--- a/llvm/lib/Target/RISCV/RISCVXTVPseudos.td
++++ b/llvm/lib/Target/RISCV/RISCVXTVPseudos.td
+@@ -1610,3 +1610,19 @@ let hasSideEffects = 1, mayLoad = 0, mayStore = 0, Constraints = "@earlyclobber
+ def PseudoXTV_VNSRL_VX_AVL : Pseudo<(outs VRNoV0:$dst),
+     (ins VRM2NoV0:$s0, GPR:$s1, GPRNoX0:$avl, uimm5:$vtype), []>,
+     Sched<[WriteVNShiftX_M1]>;
++let hasSideEffects = 1, mayLoad = 0, mayStore = 0 in
++def PseudoXTV_VSADD_VV_AVL : Pseudo<(outs VRNoV0:$dst),
++    (ins VRNoV0:$s0, VRNoV0:$s1, GPRNoX0:$avl, uimm5:$vtype), []>,
++    Sched<[WriteVIALUV_M1]>;
++let hasSideEffects = 1, mayLoad = 0, mayStore = 0 in
++def PseudoXTV_VSADDU_VV_AVL : Pseudo<(outs VRNoV0:$dst),
++    (ins VRNoV0:$s0, VRNoV0:$s1, GPRNoX0:$avl, uimm5:$vtype), []>,
++    Sched<[WriteVIALUV_M1]>;
++let hasSideEffects = 1, mayLoad = 0, mayStore = 0 in
++def PseudoXTV_VSSUB_VV_AVL : Pseudo<(outs VRNoV0:$dst),
++    (ins VRNoV0:$s0, VRNoV0:$s1, GPRNoX0:$avl, uimm5:$vtype), []>,
++    Sched<[WriteVIALUV_M1]>;
++let hasSideEffects = 1, mayLoad = 0, mayStore = 0 in
++def PseudoXTV_VSSUBU_VV_AVL : Pseudo<(outs VRNoV0:$dst),
++    (ins VRNoV0:$s0, VRNoV0:$s1, GPRNoX0:$avl, uimm5:$vtype), []>,
++    Sched<[WriteVIALUV_M1]>;

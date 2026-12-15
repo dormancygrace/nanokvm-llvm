@@ -36,3 +36,4 @@ xtv-half-tail.patch
 xtv-lut-math.patch
 xtv-cost.patch
 xtv-pixel-tail.patch
+xtv-sat-tail.patch
