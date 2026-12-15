@@ -112,6 +112,10 @@ for cap in auto 2; do
     grep -Fq th.vwmulu.vv fold.s
     # The 4x reduction keeps VF 32. The 2x sum really hits the pressure
     # cap (m2/m4 instead of m4/m8), and two loops preclude byte cleanup.
+    sed -n '/^sad:/,/^\.Lfunc_end/p' auto-lmul.s >sad.s
+    for op in vmaxu.vv vminu.vv vsub.vv vadd.vv vredsum.vs; do
+      grep -Fwq "th.$op" sad.s
+    done
     test "$(groups dot8)" = 'e32,m8'
     test "$(groups pressure)" = $'e16,m2\ne32,m4'
     test "$(groups two)" = $'e8,m4\ne32,m4'

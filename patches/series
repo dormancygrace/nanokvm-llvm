@@ -28,3 +28,4 @@ xtv-csr-groups.patch
 xtv-small-lut.patch
 xtv-mix-index.patch
 xtv-half-casts.patch
+xtv-sad.patch
