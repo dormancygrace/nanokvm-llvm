@@ -173,6 +173,11 @@ for level in 2 3; do
       grep -Fq 'e8, m' part.dump
       grep -Fq "e${fn#add}, m" part.dump
     done
+    for op in wide_u:vwaddu wide_s:vwadd; do
+      sed -n "/<${op%:*}>:/,/^$/p" packed.dump >part.dump
+      grep -Fwq "th.${op#*:}.vv" part.dump
+      grep -Fq 'e8, m' part.dump
+    done
     "$ld" -static ../start.o packed-ref.o packed.o -o packed-test
     "$emu" -cpu c906fdv ./packed-test
   done
@@ -263,10 +268,13 @@ import re, sys
 from pathlib import Path
 log = Path('policy.log').read_text()
 count = int(sys.argv[1])
-scalar = ['imm8', 'diff8', 'swap32', 'packed_a', 'packed_b', 'packed_out']
-for fn in scalar + ['wrap8', 'both', 'hinted', 'load8', 'sad_energy', 'sad_energy64', 'sad_foreign', 'sad_three']:
+scalar = ['imm8', 'diff8', 'swap32']
+packed = ['packed_a', 'packed_b', 'packed_out']
+for fn in scalar + packed + ['wrap8', 'both', 'hinted', 'load8', 'sad_energy', 'sad_energy64', 'sad_foreign', 'sad_three']:
     expected = count if fn in scalar else 0
     width = 1
+    if count and fn in packed:
+        expected, width = 1, 16 if count == 16 else 8
     if count == 16 and fn in ('sad_energy', 'sad_energy64'):
         expected, width = 1, 8 if fn.endswith('64') else 16
     dump = log.split('LoopVectorizePass on ' + fn + ' ***')[1].split('*** IR Dump')[0]

@@ -477,3 +477,9 @@ integer register group, an e8 load or store transfers exactly the same
 bytes in lane order. The backend uses that mode when the declared
 alignment is insufficient, with the original element width for arithmetic.
 This does not change the alignment required by other memory operations.
+
+For a pair of packed halfword loads followed by wrapping add, subtract,
+multiply, AND, OR or XOR and a 32-bit result, the backend computes the
+low 16 bits first. A widening add with zero then preserves the requested
+signed or unsigned interpretation. The default width is eight lanes and
+auto LMUL uses sixteen. Existing loop hints take precedence.

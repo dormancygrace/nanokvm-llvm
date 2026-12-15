@@ -40,8 +40,13 @@ typedef unsigned long L1 __attribute__((aligned(1), may_alias));
 ADD(add16, H1, H1, H1)
 ADD(add32, U1, U1, U1)
 ADD(add64, L1, L1, L1)
+ADD(wide_u, H1, U1, unsigned short)
+ADD(wide_s, H1, U1, short)
 #ifdef ORACLE
-int main(void) { return check_add16() || check_add32() || check_add64(); }
+int main(void) {
+  return check_add16() || check_add32() || check_add64() || check_wide_u() ||
+         check_wide_s();
+}
 #endif
 #ifndef ORACLE
 typedef unsigned v4 __attribute__((vector_size(16), aligned(1)));
