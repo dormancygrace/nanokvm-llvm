@@ -483,3 +483,9 @@ multiply, AND, OR or XOR and a 32-bit result, the backend computes the
 low 16 bits first. A widening add with zero then preserves the requested
 signed or unsigned interpretation. The default width is eight lanes and
 auto LMUL uses sixteen. Existing loop hints take precedence.
+
+For a bounded tail of packed 16- or 32-bit add, subtract or bitwise
+maps, loads and stores use the remaining byte count. Arithmetic still
+uses the element count. The proof requires direct input arguments and
+a distinct noalias output. Saturating and floating-point operations
+keep their alignment requirements.

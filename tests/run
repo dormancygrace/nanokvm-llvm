@@ -172,6 +172,13 @@ for level in 2 3; do
       grep -Fq th.vadd.vv part.dump
       grep -Fq 'e8, m' part.dump
       grep -Fq "e${fn#add}, m" part.dump
+      if [[ $fn != add64 ]]; then
+        for m in 1 $([[ $mode == auto ]] && echo 4); do
+          for e in 8 "${fn#add}"; do
+            grep -Eq "th\.vsetvli[[:space:]]+zero, [ast][0-9]+, e$e, m$m" part.dump
+          done
+        done
+      fi
     done
     for op in wide_u:vwaddu wide_s:vwadd; do
       sed -n "/<${op%:*}>:/,/^$/p" packed.dump >part.dump
