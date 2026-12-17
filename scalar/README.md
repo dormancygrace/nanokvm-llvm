@@ -35,3 +35,19 @@ underscores. For example `__riscv_th_fmadd_h(a, b, c)` computes a fused
 half-precision multiply-add. The operations use the current FRM where
 rounding applies, accrue floating exceptions and require Zfh. The two
 double conversions also require D.
+
+## Scope and privilege
+
+The inventory in `tests/scalar/c906.txt` follows chapter 15 of the
+[June 2024 OpenC906 manual](https://github.com/XUANTIE-RV/openc906/tree/main/doc).
+It covers 19 integer and conditional operations, 57 memory forms, 34 half
+operations, two synchronization instructions and 16 cache operations. The
+test disassembles every form without aliases at both optimization levels
+in both languages. The base RV64GC instruction set is outside this list.
+
+Use `__riscv_th_sync()` and `__riscv_th_sync_i()` for synchronization.
+Cache operations use the instruction name with underscores and accept a
+`uintptr_t` operand for an address or encoded set/way when required. They
+have compiler memory clobbers. Check the execution mode and platform policy
+before use. The test suite only compiles and disassembles cache operations.
+It never executes them.

@@ -100,15 +100,17 @@
 #define __riscv_th_sdib(v, pp, d, k) __TH_STORE_UPDATE(sdib, v, pp, d, k)
 #endif
 
-#if defined(__riscv_xtheadfmemidx)
+#if defined(__riscv_xtheadfmemidx) && defined(__riscv_f)
 #define __riscv_th_flrw(p, i, k) __TH_LOAD(flrw, float, "f", p, i, k)
 #define __riscv_th_fsrw(v, p, i, k) __TH_STORE(fsrw, float, "f", v, p, i, k)
 #define __riscv_th_flurw(p, i, k) __TH_LOAD(flurw, float, "f", p, i, k)
 #define __riscv_th_fsurw(v, p, i, k) __TH_STORE(fsurw, float, "f", v, p, i, k)
+#if defined(__riscv_d)
 #define __riscv_th_flrd(p, i, k) __TH_LOAD(flrd, double, "f", p, i, k)
 #define __riscv_th_fsrd(v, p, i, k) __TH_STORE(fsrd, double, "f", v, p, i, k)
 #define __riscv_th_flurd(p, i, k) __TH_LOAD(flurd, double, "f", p, i, k)
 #define __riscv_th_fsurd(v, p, i, k) __TH_STORE(fsurd, double, "f", v, p, i, k)
+#endif
 #endif
 
 #if defined(__riscv_xtheadmempair)

@@ -92,5 +92,6 @@ __TH_ACC(mulsh, int64_t)
 #undef __TH_ACC
 #include <__riscv_thead_memory.h>
 #include <__riscv_thead_half.h>
+#include <__riscv_thead_system.h>
 #undef __TH_INLINE
 #endif
