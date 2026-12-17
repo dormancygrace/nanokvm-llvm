@@ -26,3 +26,9 @@ for lang in c c++; do
   fi
   grep -q 'T-Head immediate out of range or not constant' diagnostics
 done
+for lang in c c++; do
+  for opt in 0 2; do
+    "$cc" -x "$lang" -O"$opt" "${flags[@]}" -c "$d/cache.inc" -o "cache-$lang-$opt.o"
+  done
+done
+python3 "$d/audit.py" "$tool/bin/llvm-objdump"
