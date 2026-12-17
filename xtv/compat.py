@@ -81,9 +81,18 @@ def wide(name, ret, args, ctype):
     op = "sub" if "sub" in name else "add"
     scalar = len(args) - (3 if "_rm" in name else 2)
     value = f"__a{scalar}"
-    if fp and args[scalar] == "f16":
-        value = ("__riscv_vfmv_f_s_f32m2_f32(__riscv_vfwcvt_f_f_v_f32m2("
-                 f"__riscv_vfmv_v_f_f16m1({value}, 1), 1))")
+    if fp:
+        # Widening an sNaN sets NV. Do it once if any lane participates,
+        # and keep both widths in side-effecting vector operations so a
+        # scalar cast cannot be speculated or folded away.
+        vl = f"__a{len(args)-1}"
+        active = (f"__riscv_vcpop_m_{args[0]}(__a0, {vl})"
+                  if args[0].startswith("b") else vl)
+        dst = ret.split("m")[0]
+        yield (f"{ctype(dst)} __wide = {active} ? "
+               f"__riscv_vfmv_f_s_{dst}m2_{dst}(__riscv_vfwcvt_f_f_v_{dst}m2("
+               f"__riscv_vfmv_v_f_{args[scalar]}m1({value}, 1), 1)) : 0;")
+        value = "__wide"
     prefix = "vf" + op + "_vf" if fp else "v" + op + "_vx"
     call = "__riscv_" + prefix + "_" + ret + name.split(ret)[1]
     params = [f"__a{i}" for i in range(len(args))]
