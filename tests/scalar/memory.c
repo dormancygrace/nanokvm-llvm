@@ -11,7 +11,7 @@
     if (__riscv_th_lr##suffix(a, 2, shift) != a[2] ||                          \
         __riscv_th_lur##suffix(a, 0x100000003ULL, shift) != a[3])              \
       return __LINE__;                                                         \
-    if (__riscv_th_l##suffix##ia(&p, 1, shift) != a[2] || p != a + 3)          \
+    if (__riscv_th_l##suffix##ia(&p, 1u, shift) != a[2] || p != a + 3)         \
       return __LINE__;                                                         \
     if (__riscv_th_l##suffix##ib(&p, -1, shift) != a[2] || p != a + 2)         \
       return __LINE__;                                                         \
