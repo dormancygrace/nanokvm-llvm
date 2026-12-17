@@ -29,3 +29,9 @@ draft vectors implicitly.
 
 Memory operations are volatile with a compiler memory clobber. They do not
 replace atomic operations. Supply properly aligned, valid addresses.
+
+Scalar FP16 follows the standard Zfh mnemonics with dots replaced by
+underscores. For example `__riscv_th_fmadd_h(a, b, c)` computes a fused
+half-precision multiply-add. The operations use the current FRM where
+rounding applies, accrue floating exceptions and require Zfh. The two
+double conversions also require D.
