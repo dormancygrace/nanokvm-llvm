@@ -5,7 +5,7 @@ index 6afef3e..d128ae6 100644
 @@ -220,7 +220,12 @@ void RISCVTargetInfo::getTargetDefines(const LangOptions &Opts,
    if (ISAInfo->hasExtension("c"))
      Builder.defineMacro("__riscv_compressed");
- 
+
 -  if (ISAInfo->hasExtension("zve32x"))
 +  if (ISAInfo->hasExtension("xtheadvector") && Is64Bit) {
 +    Builder.defineMacro("__riscv_vector");
@@ -14,7 +14,7 @@ index 6afef3e..d128ae6 100644
 +    Builder.defineMacro("__riscv_v_elen_fp", "64");
 +  } else if (ISAInfo->hasExtension("zve32x"))
      Builder.defineMacro("__riscv_vector");
- 
+
    // Currently we support the v1.0 RISC-V V intrinsics.
 diff --git a/clang/lib/CodeGen/CGExpr.cpp b/clang/lib/CodeGen/CGExpr.cpp
 index d642d46..c8bc4fa 100644
@@ -31,7 +31,7 @@ index d642d46..c8bc4fa 100644
 @@ -6458,6 +6459,15 @@ RValue CodeGenFunction::EmitCallExpr(const CallExpr *E,
      }
    });
- 
+
 +  if (CGM.getTarget().hasFeature("xtheadvector"))
 +    if (const auto *FD = E->getDirectCallee())
 +      for (const auto *A : FD->specific_attrs<AnnotateAttr>()) {
@@ -72,7 +72,7 @@ index 26d0127..2f48b46 100644
 @@ -1548,6 +1548,15 @@ void SemaRISCV::checkRVVTypeSupport(QualType Ty, SourceLocation Loc, Decl *D,
    unsigned EltSize = SemaRef.Context.getTypeSize(Info.ElementType);
    unsigned MinElts = Info.EC.getKnownMinValue();
- 
+
 +  // XTheadVector uses the integral LMUL subset of the RVV sizeless types.
 +  if (FeatureMap.lookup("xtheadvector") &&
 +      SemaRef.Context.getTargetInfo().getTriple().isRISCV64() &&
@@ -109,7 +109,7 @@ index eff8afd..5dbb412 100644
 @@ -1114,8 +1114,74 @@ void RISCVDAGToDAGISel::Select(SDNode *Node) {
    SDLoc DL(Node);
    MVT VT = Node->getSimpleValueType(0);
- 
+
 +  // Unoptimized local RVV variables need whole-register stack accesses.
 +  if (Subtarget->hasVendorXTHeadVector() && Subtarget->is64Bit() &&
 +      (Opcode == ISD::LOAD || Opcode == ISD::STORE)) {
@@ -188,7 +188,7 @@ index 8967141..3356edf 100644
 @@ -223,7 +223,7 @@ RISCVTargetLowering::RISCVTargetLowering(const TargetMachine &TM,
        MVT::riscv_nxv8i8x8,  MVT::riscv_nxv16i8x2, MVT::riscv_nxv16i8x3,
        MVT::riscv_nxv16i8x4, MVT::riscv_nxv32i8x2};
- 
+
 -  if (useC906V071(Subtarget)) {
 +  if (Subtarget.is64Bit() && Subtarget.hasVendorXTHeadVector()) {
      addRegisterClass(MVT::nxv8i8, &RISCV::VRRegClass);

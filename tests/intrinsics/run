@@ -35,6 +35,6 @@ test "$(count off.s chain)" = 4
 test "$(count vl.s barrier)" = 2
 test "$(count vl.s fault)" = 2
 "$cc" "${flags[@]}" -O2 -flto=thin -c "$d/integer.c" -o integer.bc
-"$tool/bin/ld.lld" -static start.o integer.bc -o integer-lto
+"$tool/bin/ld.lld" -mllvm -mattr=+m,+a,+f,+d,+c,+xtheadvector -mllvm -verify-machineinstrs -static start.o integer.bc -o integer-lto
 "$emu" -cpu c906fdv ./integer-lto
 echo 'C906 intrinsic diagnostics, VL barriers and ThinLTO passed'
