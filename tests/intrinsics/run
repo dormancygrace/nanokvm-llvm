@@ -20,3 +20,8 @@ for src in "$d"/*.c; do
     done
   done
 done
+if "$cc" -x c "${flags[@]}" -fsyntax-only "$d/invalid.inc" 2>invalid.log; then
+  echo "expected VXRM diagnostic" >&2
+  exit 1
+fi
+grep -q 'VXRM must be a constant' invalid.log

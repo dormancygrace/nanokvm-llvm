@@ -8,7 +8,7 @@ ROOT = Path(__file__).parent
 
 
 def signatures():
-    for family in ("core",):
+    for family in ("core", "arithmetic", "mask"):
         spec = ROOT / (family + ".spec")
         sets = {}
         for line in spec.read_text().splitlines():
@@ -68,11 +68,69 @@ def recipe(name, ret, args):
         return "GPR", "CSRRS", 0, -1, [], -1, ["ReadVL"]
     if op.startswith("vsetvl"):
         return "GPR", "TH_VSETVLI", config(name.split("_")[1]), avl, [], -1, ["SetVL"]
-    t = ret if ret != "void" else args[regs[-1]]
+    policy = name.split("_")[-1]
+    mask = policy in ("m", "mu", "tum", "tumu")
+    if mask:
+        regs.pop(0)
+    if op in ("vmv_x_s", "th_vext_x_v", "vext_x_v", "vfmv_f_s"):
+        regs = list(range(len(args)))
+        avl = -1
+    if re.match(r"v(f?w?n?m(acc|add|sub|sac)|slideup)", op) or policy in (
+            "tu", "mu", "tum", "tumu"):
+        old = regs.pop(0)
+    if re.match(r"v(f?w?n?m(acc|add|sub|sac))", op):
+        flags.append("Accumulator")
+    if op.startswith(("vsadd", "vssub", "vsmul", "vnclip")):
+        flags.append("Sat")
+    if op.startswith(("vsmul", "vnclip", "vssrl", "vssra")):
+        regs.pop()
+        flags.append("Round")
     if ret == "void":
         regs.insert(0, regs.pop())
+    t = ret
+    if ret == "void" or "red" in op or ret.startswith("b") or "m" not in ret:
+        t = next((args[i] for i in regs if "m" in args[i]),
+                 next((args[i] for i in regs if args[i].startswith("b")), ret))
+    mode = config(t)
+    if op.startswith(("vw", "vfw")) and "red" not in op:
+        if mode % 4 == 0:
+            return None  # Narrow input would require fractional LMUL.
+        mode -= 5
+    if op in ("vmerge_vvm", "vmerge_vxm", "vfmerge_vfm") or op.endswith(("vvm", "vxm")):
+        flags.append("Mask")
+    elif op.startswith(("vmadc_", "vmsbc_")):
+        flags.append("ZeroMask")
+        op += "m"
+    if mask:
+        flags.append("Mask")
+        regs.append(0)
+    if re.match(r"vm(s|f)g[te]u?_vv", op):
+        op = op.replace("gt", "lt").replace("ge", "le")
+        regs[:2] = regs[1::-1]
+    if op.startswith("vmsge"):
+        op = op.replace("ge", "lt")
+        flags.append("Invert")
+    if op in ("vmclr_m", "vmset_m"):
+        flags.append("Self")
+        op = "vmxor_mm" if op == "vmclr_m" else "vmxnor_mm"
+    if op in ("vmmv_m", "vmnot_m"):
+        regs.insert(1, regs[0])
+        op = "vmand_mm" if op == "vmmv_m" else "vmnand_mm"
+    if op == "vnot_v":
+        op = "vxor_vi"
+        flags.append("MinusOne")
+    if op in ("vneg_v", "vmv_x_s", "vncvt_x_x_w", "vwcvt_x_x_v", "vwcvtu_x_x_v"):
+        flags.append("Zero")
+        op = {"vneg_v": "vrsub_vx", "vmv_x_s": "vext_x_v",
+              "vncvt_x_x_w": "vnsrl_vx", "vwcvt_x_x_v": "vwadd_vx",
+              "vwcvtu_x_x_v": "vwaddu_vx"}[op]
+    if op in ("vmv_s_x", "vfmv_s_f"):
+        flags.append("ScalarMove")
+    op = {"vcpop_m": "vmpopc_m", "vfirst_m": "vmfirst_m"}.get(op, op)
+    op = re.sub(r"^(vnsr[al])_w", r"\1_v", op)
     op = re.sub(r"e\d+_v$", "e_v", op)
-    return register(ret), "TH_" + op.upper(), config(t), avl, regs, old, flags
+    assert 0 <= mode <= 15, name
+    return register(ret), "TH_" + op.upper(), mode, avl, regs, old, flags
 
 
 def generate(headers, inc):
@@ -95,6 +153,10 @@ def generate(headers, inc):
             if spelling == "-":
                 continue
             attrs = attr if spelling == name else attr + ", __overloadable__"
+            if "Round" in flags:
+                arg = f"__a{avl-1}"
+                attrs += (f', __diagnose_if__(!__builtin_constant_p({arg}) || {arg} > 3, '
+                          '"VXRM must be a constant between 0 and 3", "error")')
             decls.append(f"{ctype(ret)} __riscv_{spelling}({params}) __attribute__(({attrs}));")
     with (headers / "riscv_vector.h").open("w") as h:
         print("""#if !defined(__riscv_xtheadvector) || __riscv_xlen != 64

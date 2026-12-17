@@ -16,3 +16,11 @@ backend models full physical vector registers even when VL is small.
 
 Only direct calls are supported. Use the intrinsic header from this build.
 This first group covers VL, integer unit/strided memory and basic ALU operations.
+
+The integer and mask group includes widening, narrowing, reductions, multiply
+accumulates, fixed-point rounding and predicate operations. Rounding arguments
+must be compile-time constants. Saturating operations preserve the caller's
+VXRM and VXSAT. Like NanoKVM GCC on C906, the policy suffixes select the
+old destination and predicate. Hardware clears the tail on ordinary ALU
+operations even with a tied destination. Do not depend on RVV 1.0 undisturbed
+tail semantics on this target.
