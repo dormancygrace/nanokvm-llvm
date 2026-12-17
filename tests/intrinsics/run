@@ -26,3 +26,4 @@ if "$cc" -x c "${flags[@]}" -fsyntax-only "$d/invalid.inc" 2>invalid.log; then
 fi
 grep -q 'VXRM must be a constant' invalid.log
 grep -q 'invalid constant vector field index' invalid.log
+grep -q 'FRM must be a constant' invalid.log

@@ -13,7 +13,7 @@ if (MI.getOpcode() >= RISCV::PseudoXTVAPI_FPR32 &&
     };
     if (R.Flags & (Sat | FaultFirst))
       Clobber(RISCV::X5);
-    if (R.Flags & Round)
+    if (R.Flags & (Round | FRM | RTZ))
       Clobber(RISCV::X6);
     if (R.Flags & (Mask | ZeroMask))
       Clobber(RISCV::V0);
@@ -51,15 +51,19 @@ if (MI.getOpcode() >= RISCV::PseudoXTVAPI_FPR32 &&
         BuildMI(BB, MI, DL, TII.get(RISCV::CSRRS), RISCV::X5)
             .addImm(9)
             .addReg(RISCV::X0);
-      if (R.Flags & Round)
+      if (R.Flags & (Round | FRM | RTZ))
         BuildMI(BB, MI, DL, TII.get(RISCV::CSRRWI), RISCV::X6)
-            .addImm(10)
-            .addImm(MI.getOperand(First + R.Count).getImm());
+            .addImm(R.Flags & Round ? 10 : 2)
+            .addImm(R.Flags & RTZ ? 1
+                                  : MI.getOperand(First + R.Count).getImm());
       auto B = BuildMI(BB, MI, DL, TII.get(R.Real));
       auto Add = [&](unsigned I) {
         auto MO = MI.getOperand(I);
         MO.clearParent();
         auto Reg = MO.getReg();
+        // T-Head MC uses the 32-bit name for all scalar FP encodings.
+        if (RISCV::FPR64RegClass.contains(Reg))
+          MO.setReg(TRI.getSubReg(Reg, RISCV::sub_32));
         if ((R.Flags & Tuple) && I == (Defs ? 0 : First)) {
           unsigned Sub = (R.Mode & 3) == 0   ? RISCV::sub_vrm1_0
                          : (R.Mode & 3) == 1 ? RISCV::sub_vrm2_0
@@ -94,6 +98,12 @@ if (MI.getOpcode() >= RISCV::PseudoXTVAPI_FPR32 &&
       auto PreserveGroup = [&](unsigned I) {
         auto MO = MI.getOperand(I);
         auto Reg = MO.getReg();
+        if (RISCV::FPR64RegClass.contains(Reg)) {
+          MO.clearParent();
+          MO.setImplicit();
+          B.add(MO);
+          return;
+        }
         if (((R.Flags & Tuple) && I == (Defs ? 0 : First)) ||
             RISCV::VRM2RegClass.contains(Reg) ||
             RISCV::VRM4RegClass.contains(Reg) ||
@@ -123,9 +133,9 @@ if (MI.getOpcode() >= RISCV::PseudoXTVAPI_FPR32 &&
             .addReg(Dst)
             .addReg(Pred ? Register(RISCV::V0) : Dst);
       }
-      if (R.Flags & Round)
+      if (R.Flags & (Round | FRM | RTZ))
         BuildMI(BB, MI, DL, TII.get(RISCV::CSRRW), RISCV::X0)
-            .addImm(10)
+            .addImm(R.Flags & Round ? 10 : 2)
             .addReg(RISCV::X6);
       if (R.Flags & Sat)
         BuildMI(BB, MI, DL, TII.get(RISCV::CSRRW), RISCV::X0)

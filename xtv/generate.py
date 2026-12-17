@@ -8,7 +8,7 @@ ROOT = Path(__file__).parent
 
 
 def signatures():
-    for family in ("core", "arithmetic", "mask", "groups", "memory"):
+    for family in ("core", "arithmetic", "mask", "groups", "memory", "fp"):
         spec = ROOT / (family + ".spec")
         sets = {}
         for line in spec.read_text().splitlines():
@@ -41,6 +41,8 @@ def group(t):
 
 
 def register(t):
+    if t in ("f16", "f32", "f64"):
+        return "FPR64" if t == "f64" else "FPR32"
     if t == "void":
         return "STORE"
     if "m" not in t and not t.startswith("b"):
@@ -92,6 +94,18 @@ def recipe(name, ret, args):
     if op.startswith(("vsmul", "vnclip", "vssrl", "vssra")):
         regs.pop()
         flags.append("Round")
+    if "_rm" in name:
+        regs.pop()
+        flags.append("FRM")
+    if "_rtz_" in op:
+        flags.append("RTZ")
+        op = op.replace("_rtz_", "_")
+    if "_rod_" in op:
+        return None
+    if op in ("vfneg_v", "vfabs_v"):
+        regs.append(regs[0])
+        op = "vfsgnjn_vv" if op == "vfneg_v" else "vfsgnjx_vv"
+    op = op.replace("redusum", "redsum")
     if ret == "void":
         regs.insert(0, regs.pop())
     t = ret
@@ -174,6 +188,10 @@ def generate(headers, inc):
                 limit = nf if nf > 1 else full // mode
                 attrs += (f', __diagnose_if__(!__builtin_constant_p(__a1) || __a1 >= {limit}, '
                           '"invalid constant vector field index", "error")')
+            if "FRM" in flags:
+                arg = f"__a{avl-1}"
+                attrs += (f', __diagnose_if__(!__builtin_constant_p({arg}) || {arg} > 4, '
+                          '"FRM must be a constant between 0 and 4", "error")')
             if "Round" in flags:
                 arg = f"__a{avl-1}"
                 attrs += (f', __diagnose_if__(!__builtin_constant_p({arg}) || {arg} > 3, '

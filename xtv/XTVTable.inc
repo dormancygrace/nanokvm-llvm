@@ -20,7 +20,9 @@ enum : unsigned {
   Truncate = 131072,
   Extend = 262144,
   Reinterpret = 524288,
-  Undefined = 1048576
+  Undefined = 1048576,
+  FRM = 2097152,
+  RTZ = 4194304
 };
 struct Recipe {
   unsigned Pseudo, Real, Mode;
