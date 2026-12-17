@@ -69,7 +69,7 @@ if (ID == Intrinsic::xtheadvector_api || ID == Intrinsic::xtheadvector_write) {
     Ops.push_back(Arg(R.Old));
   for (unsigned J = 0; J < R.Count; ++J)
     Ops.push_back(Arg(R.Order[J]));
-  if (R.Flags & Round)
+  if (R.Flags & (Round | FRM))
     Ops.push_back(CurDAG->getTargetConstant(
         cast<ConstantSDNode>(Arg(R.AVL - 1))->getZExtValue(), DL, XLenVT));
   Ops.push_back(Node->getOperand(0));

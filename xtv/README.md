@@ -30,3 +30,8 @@ equal-SEW index, fault-only-first and T-Head narrow memory operations. The
 C906 indexed instruction reads indices at the data SEW. Mixed index widths
 are deliberately unavailable. In a GCC 16.2 probe, a byte gather with
 32-bit indices [0, 3, 2, 1] read byte 0 instead of byte 3 in lane 1.
+
+FP16, FP32 and FP64 use scalar FPR operands and the same full vector
+register carriers. A half operand is NaN-boxed without scalar Zfh.
+Explicit rounding and RTZ save and restore FRM. Floating-point exception
+flags remain observable.
