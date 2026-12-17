@@ -57,3 +57,4 @@ xtv-packed-peel.patch
 xtv-branch-instructions.patch
 xtv-c-api.patch
 c906-scalar-features.patch
+xtv-api-overlap.patch

@@ -980,5 +980,22 @@ for level in 2 3; do
   done
 done
 echo "Q7/Q15/Q31 dynamic tails and spills PASS"
+# An element-wise accumulator needs no register copy or VL setup in its loop.
+riscv64-linux-gnu-gcc -march=rv64gc -mabi=lp64d -O2 -ffreestanding -DORACLE \
+  -c "$d/accumulate.c" -o accumulate-ref.o
+for level in 2 3; do
+  "$cc" "${isa[@]}" "${xt[@]}" -O"$level" -c "$d/accumulate.c" -o accumulate.o
+  "$tool/bin/llvm-objdump" -d -M no-aliases accumulate.o >accumulate.dump
+  grep -Fq th.vfmax.vv accumulate.dump
+  if grep -Fq th.vmv.v.v accumulate.dump; then exit 1; fi
+  # The setup before the loop carries into it and past it.
+  for fn in fmax_rows add_rows; do
+    sed -n "/<$fn>:/,/^$/p" accumulate.dump >part.dump
+    test "$(grep -c th.vsetvli part.dump)" = 1
+  done
+  "$ld" -static start.o accumulate-ref.o accumulate.o -o "accumulate-$level"
+  "$emu" -cpu c906fdv "./accumulate-$level"
+  echo "accumulate O$level PASS"
+done
 bash "$d/intrinsics/run" "$tool" "$emu" "$work/intrinsics"
 bash "$d/scalar/run" "$tool" "$emu" "$work/scalar"

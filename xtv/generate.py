@@ -164,6 +164,25 @@ def recipe(name, ret, args):
     return register(ret), "TH_" + op.upper(), mode, avl, regs, old, flags
 
 
+# Element-wise operations whose sources and result share SEW and LMUL. Draft
+# 0.7.1 lets their destination reuse a source group, so an accumulator such
+# as t = vfmax(t, x) stays in one register. Widening, narrowing, compares,
+# reductions, slides, gathers and masked or tied forms keep the early clobber.
+SAME = re.compile(r"TH_V(ADD|SUB|RSUB|AND|OR|XOR|SLL|SRL|SRA|MINU?|MAXU?|MUL|"
+                  r"MULHU?|MULHSU|DIVU?|REMU?|F(ADD|SUB|RSUB|MUL|DIV|RDIV|MIN|"
+                  r"MAX|SGNJ|SGNJN|SGNJX))_V[VXIF]$|TH_VMV_V_[VXI]$|"
+                  r"TH_VFMV_V_F$|TH_VL(S)?E_V$")
+
+
+def overlaps(rc, opcode, flags, ret, args):
+    if rc not in ("VRNoV0", "VRM2NoV0", "VRM4NoV0", "VRM8NoV0"):
+        return False
+    if set(flags) - {"Zero", "MinusOne"} or not SAME.match(opcode):
+        return False
+    return all(config(t) == config(ret) for t in args
+               if "m" in t and not t.endswith("*"))
+
+
 def generate(headers, inc):
     recipes, decls, types = {}, [], set()
     extra = []
@@ -173,7 +192,8 @@ def generate(headers, inc):
             extra.extend(wrappers(name, alias, ret, args, ctype))
             continue
         rc, opcode, mode, avl, regs, old, flags = info
-        pseudo = "PseudoXTVAPI_" + ("TIED_" if old >= 0 else "") + rc
+        pseudo = "PseudoXTVAPI_" + ("TIED_" if old >= 0 else
+                                    "SAME_" if overlaps(rc, opcode, flags, ret, args) else "") + rc
         index = ", ".join(map(str, regs))
         bits = " | ".join(flags) or "0"
         row = (f"{{RISCV::{pseudo}, RISCV::{opcode}, {mode}, {avl}, {old}, "
