@@ -19,6 +19,7 @@ ln -s "$X/lib" sdk-lib
 mkdir -p tool/lib/clang
 cp -a "$X/lib/clang/23" tool/lib/clang/
 headers=tool/lib/clang/23/include
+cp "$d"/../scalar/*.h "$headers/"
 mv "$headers/riscv_vector.h" "$headers/__riscv_vector_std.h"
 cp "$d"/../xtv/*.inc inc/
 python3 "$d/../xtv/generate.py" "$headers" inc
