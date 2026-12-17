@@ -32,3 +32,11 @@ for lang in c c++; do
   done
 done
 python3 "$d/audit.py" "$tool/bin/llvm-objdump"
+for lang in c c++; do
+  "$cc" -x "$lang" "${flags[@]}" -O2 -c "$d/counters.inc" -o counters.o
+  "$tool/bin/llvm-objdump" -d -M no-aliases counters.o >counters.dump
+  for reg in cycle time instret hpmcounter3 hpmcounter31; do
+    grep -Eq "csrrs[[:space:]]+[^,]+, $reg, zero" counters.dump
+  done
+done
+echo 'C906 counter operands passed'

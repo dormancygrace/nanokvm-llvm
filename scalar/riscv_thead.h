@@ -10,7 +10,8 @@
 #define __TH_INLINE                                                            \
   static __inline__ __attribute__((__always_inline__, __nodebug__))
 #define __TH_RANGE(x, lo, hi)                                                  \
-  _Static_assert(__builtin_constant_p(x) && (x) >= (lo) && (x) <= (hi),        \
+  _Static_assert(__builtin_constant_p(x) && (__int128)(x) >= (lo) &&           \
+                     (__int128)(x) <= (hi),                                    \
                  "T-Head immediate out of range or not constant")
 
 #if defined(__riscv_xtheadba)
@@ -90,8 +91,9 @@ __TH_ACC(mulah, int64_t)
 __TH_ACC(mulsh, int64_t)
 #endif
 #undef __TH_ACC
-#include <__riscv_thead_memory.h>
+#include <__riscv_thead_csr.h>
 #include <__riscv_thead_half.h>
+#include <__riscv_thead_memory.h>
 #include <__riscv_thead_system.h>
 #undef __TH_INLINE
 #endif

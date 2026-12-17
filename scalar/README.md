@@ -51,3 +51,13 @@ Cache operations use the instruction name with underscores and accept a
 have compiler memory clobbers. Check the execution mode and platform policy
 before use. The test suite only compiles and disassembles cache operations.
 It never executes them.
+
+## Standard CSR and counter forms
+
+The header also covers the six Zicsr instructions, a read-only CSR accessor,
+`fence.i`, `rdcycle`, `rdtime`, `rdinstret` and `rdhpmcounter(n)` for n=3..31.
+Use the same `__riscv_th_` prefix. CSR numbers and immediate arguments must be
+constants. Read/modify/write calls return the old value. CSR instructions
+do not grant access to privileged registers. A counter may trap if firmware
+or Linux has not enabled user access. Runtime tests operate on FFLAGS and
+restore its original value. Counter tests check object operands only.
