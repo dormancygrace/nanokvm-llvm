@@ -1,0 +1,67 @@
+--- a/llvm/lib/Target/RISCV/RISCVXTheadVector071.h
++++ b/llvm/lib/Target/RISCV/RISCVXTheadVector071.h
+@@ -3135,6 +3135,54 @@
+ #include "RISCVXTVLast.h"
+ } // namespace
+ 
++// Clang writes a rotate of a vector as llvm.fshl or llvm.fshr. C906Tree has
++// no funnel shift, and one unsupported operation leaves the whole tree to
++// scalar legalization: a vector_size SHA-1 round became 96 scalar
++// instructions. Rewrite fixed integer vector funnel shifts as the shifts and
++// OR that the tree lowers; a constant amount keeps the .vi forms. A tree that
++// still falls back legalizes these as before, since the DAG combiner forms
++// the scalar rotates again.
++static bool expandC906FunnelShifts(Function &F) {
++  SmallVector<IntrinsicInst *> Work;
++  for (BasicBlock &BB : F)
++    for (Instruction &I : BB)
++      if (auto *II = dyn_cast<IntrinsicInst>(&I))
++        if ((II->getIntrinsicID() == Intrinsic::fshl ||
++             II->getIntrinsicID() == Intrinsic::fshr) &&
++            isa<FixedVectorType>(II->getType()) &&
++            isPowerOf2_32(II->getType()->getScalarSizeInBits()))
++          Work.push_back(II);
++  for (IntrinsicInst *II : Work) {
++    IRBuilder<> B(II);
++    Type *Ty = II->getType();
++    unsigned W = Ty->getScalarSizeInBits();
++    bool Left = II->getIntrinsicID() == Intrinsic::fshl;
++    Value *Hi = II->getArgOperand(0), *Lo = II->getArgOperand(1);
++    Value *Amount = II->getArgOperand(2), *R;
++    if (auto *C = dyn_cast_or_null<ConstantInt>(getSplatValue(Amount))) {
++      unsigned S = C->getValue().urem(W);
++      // fshl shifts Hi left by S, fshr by W - S; Lo takes the rest.
++      unsigned L = Left ? S : W - S;
++      R = !S ? (Left ? Hi : Lo)
++             : B.CreateOr(B.CreateShl(Hi, ConstantInt::get(Ty, L)),
++                          B.CreateLShr(Lo, ConstantInt::get(Ty, W - L)));
++    } else {
++      // Split the complementary shift so that an amount of 0 gives 0, not
++      // the poison of a shift by W.
++      Value *Mask = ConstantInt::get(Ty, W - 1), *One = ConstantInt::get(Ty, 1);
++      Value *S = B.CreateAnd(Amount, Mask), *Rest = B.CreateXor(S, Mask);
++      R = Left ? B.CreateOr(B.CreateShl(Hi, S),
++                            B.CreateLShr(B.CreateLShr(Lo, One), Rest))
++               : B.CreateOr(B.CreateShl(B.CreateShl(Hi, One), Rest),
++                            B.CreateLShr(Lo, S));
++    }
++    R->takeName(II);
++    II->replaceAllUsesWith(R);
++    II->eraseFromParent();
++  }
++  return !Work.empty();
++}
++
+ // Run before LLVM scalarizes masked operations. All unsupported shapes
+ // (notably dynamic masks) continue through that normal scalarizer.
+ struct C906GatherPass final : FunctionPass {
+@@ -3183,7 +3231,8 @@
+         if (C906Strip::run(F, &BB))
+           return true;
+     }
+-    bool Changed = lowerXTVSegments(F);
++    bool Changed = expandC906FunnelShifts(F);
++    Changed |= lowerXTVSegments(F);
+     SmallVector<StoreInst *> Stores;
+     for (auto &BB : F)
+       for (auto &I : BB)
