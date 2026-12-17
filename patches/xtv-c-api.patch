@@ -103,10 +103,10 @@ index 5e072db..2339db9 100644
 +              [IntrHasSideEffects, ImmArg<ArgIndex<0>>]>;
 +}
 diff --git a/llvm/lib/Target/RISCV/RISCVISelDAGToDAG.cpp b/llvm/lib/Target/RISCV/RISCVISelDAGToDAG.cpp
-index eff8afd..021b69c 100644
+index eff8afd..5dbb412 100644
 --- a/llvm/lib/Target/RISCV/RISCVISelDAGToDAG.cpp
 +++ b/llvm/lib/Target/RISCV/RISCVISelDAGToDAG.cpp
-@@ -1114,8 +1114,36 @@ void RISCVDAGToDAGISel::Select(SDNode *Node) {
+@@ -1114,8 +1114,74 @@ void RISCVDAGToDAGISel::Select(SDNode *Node) {
    SDLoc DL(Node);
    MVT VT = Node->getSimpleValueType(0);
  
@@ -115,13 +115,51 @@ index eff8afd..021b69c 100644
 +      (Opcode == ISD::LOAD || Opcode == ISD::STORE)) {
 +    auto *Mem = cast<MemSDNode>(Node);
 +    bool Store = Opcode == ISD::STORE;
-+    unsigned Op = 0;
++    unsigned Op = 0, Fields = 0, Sub = 0, RC = 0, Bytes = 0;
++    MVT Field;
 +    switch (Mem->getMemoryVT().getSimpleVT().SimpleTy) {
++#define XTV_SEG(N, G, B) \
++    case MVT::riscv_nxv##B##i8x##N: \
++      Fields = N; Sub = RISCV::sub_vrm##G##_0; Bytes = 16 * G; \
++      Field = MVT::nxv##B##i8; RC = RISCV::VRN##N##M##G##NoV0RegClassID; \
++      Op = Store ? RISCV::VS##G##R_V : RISCV::VL##G##RE8_V; \
++      break;
++#include "RISCVXTVSegments.def"
++#undef XTV_SEG
 +    case MVT::nxv8i8: Op = Store ? RISCV::VS1R_V : RISCV::VL1RE8_V; break;
 +    case MVT::nxv16i8: Op = Store ? RISCV::VS2R_V : RISCV::VL2RE8_V; break;
 +    case MVT::nxv32i8: Op = Store ? RISCV::VS4R_V : RISCV::VL4RE8_V; break;
 +    case MVT::nxv64i8: Op = Store ? RISCV::VS8R_V : RISCV::VL8RE8_V; break;
 +    default: break;
++    }
++    // Unlike frame-index spill pseudos, addressable tuple locals can have
++    // any base register. Walk their contiguous 128-bit C906 registers.
++    if (Fields) {
++      SDValue Base = Node->getOperand(Store ? 2 : 1);
++      SDValue Chain = Node->getOperand(0);
++      SmallVector<SDValue, 17> Seq;
++      Seq.push_back(CurDAG->getTargetConstant(RC, DL, MVT::i32));
++      for (unsigned I = 0; I < Fields; ++I) {
++        SDValue Addr = Base;
++        if (I)
++          Addr = SDValue(CurDAG->getMachineNode(RISCV::ADDI, DL, XLenVT, Base,
++              CurDAG->getTargetConstant(I * Bytes, DL, XLenVT)), 0);
++        if (Store) {
++          SDValue Part = CurDAG->getTargetExtractSubreg(Sub + I, DL, Field, Node->getOperand(1));
++          Chain = SDValue(CurDAG->getMachineNode(Op, DL, MVT::Other, Part, Addr, Chain), 0);
++        } else {
++          auto *Load = CurDAG->getMachineNode(Op, DL, Field, MVT::Other, Addr, Chain);
++          Seq.push_back(SDValue(Load, 0));
++          Seq.push_back(CurDAG->getTargetConstant(Sub + I, DL, MVT::i32));
++          Chain = SDValue(Load, 1);
++        }
++      }
++      if (!Store)
++        ReplaceUses(SDValue(Node, 0), SDValue(CurDAG->getMachineNode(
++            TargetOpcode::REG_SEQUENCE, DL, VT, Seq), 0));
++      ReplaceUses(SDValue(Node, !Store), Chain);
++      CurDAG->RemoveDeadNode(Node);
++      return;
 +    }
 +    if (Op && Mem->getMemoryVT() == (Store ? Node->getOperand(1).getValueType()
 +                                           : Node->getValueType(0))) {

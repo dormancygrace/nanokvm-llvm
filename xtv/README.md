@@ -24,3 +24,9 @@ VXRM and VXSAT. Like NanoKVM GCC on C906, the policy suffixes select the
 old destination and predicate. Hardware clears the tail on ordinary ALU
 operations even with a tied destination. Do not depend on RVV 1.0 undisturbed
 tail semantics on this target.
+
+Tuple and memory forms include constant field access, segment, strided,
+equal-SEW index, fault-only-first and T-Head narrow memory operations. The
+C906 indexed instruction reads indices at the data SEW. Mixed index widths
+are deliberately unavailable. In a GCC 16.2 probe, a byte gather with
+32-bit indices [0, 3, 2, 1] read byte 0 instead of byte 3 in lane 1.
