@@ -1,0 +1,15 @@
+--- a/llvm/lib/Target/RISCV/RISCVProcessors.td
++++ b/llvm/lib/Target/RISCV/RISCVProcessors.td
+@@ -1143,9 +1143,10 @@
+ def THEAD_C906 : RISCVProcessorModel<"thead-c906", C906Model,
+     [Feature64Bit, FeatureStdExtI, FeatureStdExtM, FeatureStdExtA,
+      FeatureStdExtF, FeatureStdExtD, FeatureStdExtC, FeatureStdExtZicsr,
+-     FeatureStdExtZifencei, FeatureVendorXTHeadBa, FeatureVendorXTHeadBb,
++     FeatureStdExtZifencei, FeatureStdExtZfh, FeatureStdExtZicntr,
++     FeatureStdExtZihpm, FeatureVendorXTHeadBa, FeatureVendorXTHeadBb,
+      FeatureVendorXTHeadBs, FeatureVendorXTHeadCmo, FeatureVendorXTHeadCondMov,
+-     FeatureVendorXTHeadMac, FeatureVendorXTHeadMemIdx,
++     FeatureVendorXTHeadMac, FeatureVendorXTHeadMemIdx, FeatureVendorXTHeadFMemIdx,
+      FeatureVendorXTHeadMemPair, FeatureVendorXTHeadSync],
+     [TunePostRAScheduler, FeatureUnalignedScalarMem]>, RISCVTuneInfo {
+   let CacheLineSize = 64;
