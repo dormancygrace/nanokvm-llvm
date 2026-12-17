@@ -40,3 +40,15 @@ for lang in c c++; do
   done
 done
 echo 'C906 counter operands passed'
+for lang in c c++; do
+  "$cc" -x "$lang" "${flags[@]}" -march=rv64gc_zfh_xtheadvector \
+    -O2 -c "$d/mixed.inc" -o "mixed-$lang.o"
+  "$tool/bin/ld.lld" -static start.o "mixed-$lang.o" -o "mixed-$lang"
+  "$emu" -cpu c906fdv "./mixed-$lang"
+done
+if "$cc" -x c "${flags[@]}" -march=rv64gcv -fsyntax-only -include riscv_th_vector.h \
+    /dev/null 2>wrong-isa.log; then
+  exit 1
+fi
+grep -q 'requires RV64 XTheadVector' wrong-isa.log
+echo 'C906 scalar and draft vector half interoperability passed'

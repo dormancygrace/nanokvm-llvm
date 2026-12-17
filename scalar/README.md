@@ -61,3 +61,10 @@ constants. Read/modify/write calls return the old value. CSR instructions
 do not grant access to privileged registers. A counter may trap if firmware
 or Linux has not enabled user access. Runtime tests operate on FFLAGS and
 restore its original value. Counter tests check object operands only.
+
+Scalar and vector operations can share a translation unit. Include
+`<riscv_thead.h>` for scalars and `<riscv_vector.h>` for vectors.
+`<riscv_th_vector.h>` explicitly requires RV64 XTheadVector and includes
+the same vector declarations. To use both scalar and vector FP16, select
+`-march=rv64gc_zfh_xtheadvector -mtune=thead-c906` and include any other
+required vendor extensions in the architecture string.
