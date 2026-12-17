@@ -11,7 +11,16 @@ enum : unsigned {
   MinusOne = 256,
   Invert = 512,
   Accumulator = 1024,
-  ScalarMove = 2048
+  ScalarMove = 2048,
+  Tuple = 4096,
+  FaultFirst = 8192,
+  Extract = 16384,
+  Insert = 32768,
+  Make = 65536,
+  Truncate = 131072,
+  Extend = 262144,
+  Reinterpret = 524288,
+  Undefined = 1048576
 };
 struct Recipe {
   unsigned Pseudo, Real, Mode;

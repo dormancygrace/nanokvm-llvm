@@ -8,7 +8,7 @@ ROOT = Path(__file__).parent
 
 
 def signatures():
-    for family in ("core", "arithmetic", "mask"):
+    for family in ("core", "arithmetic", "mask", "groups", "memory"):
         spec = ROOT / (family + ".spec")
         sets = {}
         for line in spec.read_text().splitlines():
@@ -68,6 +68,13 @@ def recipe(name, ret, args):
         return "GPR", "CSRRS", 0, -1, [], -1, ["ReadVL"]
     if op.startswith("vsetvl"):
         return "GPR", "TH_VSETVLI", config(name.split("_")[1]), avl, [], -1, ["SetVL"]
+    if op in ("vget_v", "vset_v", "vcreate_v", "vlmul_trunc_v", "vlmul_ext_v",
+              "vreinterpret_v", "vundefined"):
+        kind = {"vget_v": "Extract", "vset_v": "Insert", "vcreate_v": "Make",
+                "vlmul_trunc_v": "Truncate", "vlmul_ext_v": "Extend",
+                "vreinterpret_v": "Reinterpret", "vundefined": "Undefined"}[op]
+        part = ret if kind in ("Extract", "Truncate", "Undefined") else args[-1]
+        return register(ret), register(ret) + "RegClassID", group(part)[0], -1, [], -1, [kind]
     policy = name.split("_")[-1]
     mask = policy in ("m", "mu", "tum", "tumu")
     if mask:
@@ -91,6 +98,15 @@ def recipe(name, ret, args):
     if ret == "void" or "red" in op or ret.startswith("b") or "m" not in ret:
         t = next((args[i] for i in regs if "m" in args[i]),
                  next((args[i] for i in regs if args[i].startswith("b")), ret))
+    index = re.search(r"ei(\d+)", op)
+    if index:
+        if int(index[1]) != int(re.search(r"\d+", t)[0]):
+            return None  # Draft vector hardware has only one SEW.
+        op = re.sub(r"ei\d+", "e", op.replace("ox", "x"))
+    if "ff_v" in op:
+        flags.append("FaultFirst")
+    if "seg" in op:
+        flags.append("Tuple")
     mode = config(t)
     if op.startswith(("vw", "vfw")) and "red" not in op:
         if mode % 4 == 0:
@@ -128,7 +144,7 @@ def recipe(name, ret, args):
         flags.append("ScalarMove")
     op = {"vcpop_m": "vmpopc_m", "vfirst_m": "vmfirst_m"}.get(op, op)
     op = re.sub(r"^(vnsr[al])_w", r"\1_v", op)
-    op = re.sub(r"e\d+_v$", "e_v", op)
+    op = re.sub(r"e\d+(?=(?:ff)?_v$)", "e", op)
     assert 0 <= mode <= 15, name
     return register(ret), "TH_" + op.upper(), mode, avl, regs, old, flags
 
@@ -153,6 +169,11 @@ def generate(headers, inc):
             if spelling == "-":
                 continue
             attrs = attr if spelling == name else attr + ", __overloadable__"
+            if "Extract" in flags or "Insert" in flags:
+                full, nf = group(args[0])
+                limit = nf if nf > 1 else full // mode
+                attrs += (f', __diagnose_if__(!__builtin_constant_p(__a1) || __a1 >= {limit}, '
+                          '"invalid constant vector field index", "error")')
             if "Round" in flags:
                 arg = f"__a{avl-1}"
                 attrs += (f', __diagnose_if__(!__builtin_constant_p({arg}) || {arg} > 3, '

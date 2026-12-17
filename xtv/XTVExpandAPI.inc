@@ -11,7 +11,7 @@ if (MI.getOpcode() >= RISCV::PseudoXTVAPI_FPR32 &&
                                                    RegState::EarlyClobber);
       Changed = true;
     };
-    if (R.Flags & Sat)
+    if (R.Flags & (Sat | FaultFirst))
       Clobber(RISCV::X5);
     if (R.Flags & Round)
       Clobber(RISCV::X6);
@@ -20,7 +20,7 @@ if (MI.getOpcode() >= RISCV::PseudoXTVAPI_FPR32 &&
     continue;
   }
   unsigned First = Defs + 2 + (R.Old >= 0);
-  unsigned N = R.Count - !!(R.Flags & Mask);
+  unsigned N = R.Count - !!(R.Flags & Mask) - !!(R.Flags & FaultFirst);
   DebugLoc DL = MI.getDebugLoc();
   Register Length =
       R.AVL < 0 ? Register(RISCV::X0) : MI.getOperand(Defs).getReg();
@@ -37,7 +37,7 @@ if (MI.getOpcode() >= RISCV::PseudoXTVAPI_FPR32 &&
           .addImm(0);
       if (R.Flags & Mask)
         BuildMI(BB, MI, DL, TII.get(RISCV::TH_VMV_V_V), RISCV::V0)
-            .addReg(MI.getOperand(First + N).getReg());
+            .addReg(MI.getOperand(First + R.Count - 1).getReg());
       else
         BuildMI(BB, MI, DL, TII.get(RISCV::TH_VMV_V_I), RISCV::V0).addImm(0);
     }
@@ -60,6 +60,13 @@ if (MI.getOpcode() >= RISCV::PseudoXTVAPI_FPR32 &&
         auto MO = MI.getOperand(I);
         MO.clearParent();
         auto Reg = MO.getReg();
+        if ((R.Flags & Tuple) && I == (Defs ? 0 : First)) {
+          unsigned Sub = (R.Mode & 3) == 0   ? RISCV::sub_vrm1_0
+                         : (R.Mode & 3) == 1 ? RISCV::sub_vrm2_0
+                                             : RISCV::sub_vrm4_0;
+          Reg = TRI.getSubReg(Reg, Sub);
+          MO.setReg(Reg);
+        }
         if (RISCV::VRM2RegClass.contains(Reg) ||
             RISCV::VRM4RegClass.contains(Reg) ||
             RISCV::VRM8RegClass.contains(Reg))
@@ -83,6 +90,32 @@ if (MI.getOpcode() >= RISCV::PseudoXTVAPI_FPR32 &&
               TII.get(R.Real).implicit_uses().size() <
           TII.get(R.Real).getNumOperands())
         B.addReg(R.Flags & (Mask | ZeroMask) ? RISCV::V0 : 0);
+      // Keep register-unit liveness for subsequent subregister extracts.
+      auto PreserveGroup = [&](unsigned I) {
+        auto MO = MI.getOperand(I);
+        auto Reg = MO.getReg();
+        if (((R.Flags & Tuple) && I == (Defs ? 0 : First)) ||
+            RISCV::VRM2RegClass.contains(Reg) ||
+            RISCV::VRM4RegClass.contains(Reg) ||
+            RISCV::VRM8RegClass.contains(Reg)) {
+          MO.clearParent();
+          MO.setImplicit();
+          B.add(MO);
+        }
+      };
+      if (Defs)
+        PreserveGroup(0);
+      for (unsigned J = 0; J < N; ++J)
+        PreserveGroup(First + J);
+      if (R.Flags & FaultFirst) {
+        BuildMI(BB, MI, DL, TII.get(RISCV::CSRRS), RISCV::X5)
+            .addImm(0xc20)
+            .addReg(RISCV::X0);
+        BuildMI(BB, MI, DL, TII.get(RISCV::SD))
+            .addReg(RISCV::X5)
+            .addReg(MI.getOperand(First + N).getReg())
+            .addImm(0);
+      }
       if (R.Flags & Invert) {
         bool Pred = R.Flags & Mask;
         BuildMI(BB, MI, DL,
