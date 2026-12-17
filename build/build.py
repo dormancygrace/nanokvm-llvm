@@ -25,12 +25,13 @@ pool link_pool
 def group(paths):
  names=[]
  for p in paths:
-  name='obj/'+p.stem+'.o'
+  name='obj/'+('Clang' if 'clang/lib/' in str(p) else '')+p.stem+'.o'
   out.append(f'build {name}: compile {p}')
   names.append(name)
  return ' '.join(names)
 common=group([S/'llvm/lib/IR/Intrinsics.cpp',S/'llvm/lib/TargetParser/RISCVISAInfo.cpp',S/'llvm/lib/TargetParser/RISCVTargetParser.cpp',*sorted(L.rglob('*.cpp'))])
-for tool,files,extra in [('llvm-mca',sorted((T/'llvm-mca').rglob('*.cpp')),''),('llvm-exegesis',[T/'llvm-exegesis/llvm-exegesis.cpp',*sorted((T/'llvm-exegesis/lib/RISCV').glob('*.cpp'))],''),('llvm-mc',list((T/'llvm-mc').glob('*.cpp')),''),('llc',list((T/'llc').glob('*.cpp')),''),('clang',[O/'clang-main.cpp',*(S/'clang/tools/driver').glob('*.cpp')],'libclang*.a'),('ld.lld',[O/'lld-main.cpp',S/'lld/tools/lld/lld.cpp'],'liblld*.a')]:
+frontend=[S/'clang/lib'/f for f in ('Sema/SemaRISCV.cpp','CodeGen/CodeGenTypes.cpp','CodeGen/CGExpr.cpp','Basic/Targets/RISCV.cpp')]
+for tool,files,extra in [('llvm-mca',sorted((T/'llvm-mca').rglob('*.cpp')),''),('llvm-exegesis',[T/'llvm-exegesis/llvm-exegesis.cpp',*sorted((T/'llvm-exegesis/lib/RISCV').glob('*.cpp'))],''),('llvm-mc',list((T/'llvm-mc').glob('*.cpp')),''),('llc',list((T/'llc').glob('*.cpp')),''),('clang',[O/'clang-main.cpp',*frontend,*(S/'clang/tools/driver').glob('*.cpp')],'libclang*.a'),('ld.lld',[O/'lld-main.cpp',S/'lld/tools/lld/lld.cpp'],'liblld*.a')]:
  objs=group(files)
  out.append(f'build tool/bin/{tool}: link {objs} {common}\n  extra = '+(str(X/'lib'/extra) if extra else ''))
 

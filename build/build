@@ -11,11 +11,17 @@ export PATH="$X/bin:$PATH"
 S="$B/llvm-project-23.1.7.src"
 L="$S/llvm/lib/Target/RISCV"
 export X S L B
-tar -xf "$src" -C "$B" llvm-project-23.1.7.src/{llvm/LICENSE.TXT,llvm/include,llvm/lib/Target/RISCV,llvm/lib/TargetParser,llvm/lib/IR,llvm/cmake/modules,llvm/tools/llvm-mc,llvm/tools/llc,llvm/tools/llvm-objdump,llvm/tools/llvm-ar,llvm/tools/llvm-nm,llvm/tools/llvm-objcopy,llvm/tools/llvm-readobj,llvm/tools/llvm-size,llvm/tools/llvm-mca,llvm/tools/llvm-exegesis,clang/tools/driver,lld/tools/lld}
+tar -xf "$src" -C "$B" llvm-project-23.1.7.src/{llvm/LICENSE.TXT,llvm/include,llvm/lib/Target/RISCV,llvm/lib/TargetParser,llvm/lib/IR,llvm/cmake/modules,llvm/tools/llvm-mc,llvm/tools/llc,llvm/tools/llvm-objdump,llvm/tools/llvm-ar,llvm/tools/llvm-nm,llvm/tools/llvm-objcopy,llvm/tools/llvm-readobj,llvm/tools/llvm-size,llvm/tools/llvm-mca,llvm/tools/llvm-exegesis,clang/tools/driver,clang/lib/CodeGen,clang/lib/Sema,clang/lib/Basic,clang/lib/AST,lld/tools/lld}
 while read -r p;do patch -p1 --fuzz=0 -d "$S" <"$d/../patches/$p";done <"$d/../patches/series"
 cd "$B"
 mkdir -p inc/llvm/{IR,TargetParser,Config} obj tool/bin
-ln -s "$X/lib" tool/lib
+ln -s "$X/lib" sdk-lib
+mkdir -p tool/lib/clang
+cp -a "$X/lib/clang/23" tool/lib/clang/
+headers=tool/lib/clang/23/include
+mv "$headers/riscv_vector.h" "$headers/__riscv_vector_std.h"
+cp "$d"/../xtv/*.inc inc/
+python3 "$d/../xtv/generate.py" "$headers" inc
 # Use the matching PassBuilder header for the target pipeline callback.
 install -D -m644 "$S/llvm/include/llvm/Passes/PassBuilder.h" inc/llvm/Passes/PassBuilder.h
 echo '#include "llvm/Config/llvm-config.h"' >inc/llvm/Config/config.h

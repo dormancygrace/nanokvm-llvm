@@ -980,3 +980,4 @@ for level in 2 3; do
   done
 done
 echo "Q7/Q15/Q31 dynamic tails and spills PASS"
+bash "$d/intrinsics/run" "$tool" "$emu" "$work/intrinsics"

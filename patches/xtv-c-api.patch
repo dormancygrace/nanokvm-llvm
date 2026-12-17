@@ -1,0 +1,204 @@
+diff --git a/clang/lib/Basic/Targets/RISCV.cpp b/clang/lib/Basic/Targets/RISCV.cpp
+index 6afef3e..d128ae6 100644
+--- a/clang/lib/Basic/Targets/RISCV.cpp
++++ b/clang/lib/Basic/Targets/RISCV.cpp
+@@ -220,7 +220,12 @@ void RISCVTargetInfo::getTargetDefines(const LangOptions &Opts,
+   if (ISAInfo->hasExtension("c"))
+     Builder.defineMacro("__riscv_compressed");
+ 
+-  if (ISAInfo->hasExtension("zve32x"))
++  if (ISAInfo->hasExtension("xtheadvector") && Is64Bit) {
++    Builder.defineMacro("__riscv_vector");
++    Builder.defineMacro("__riscv_v_min_vlen", "128");
++    Builder.defineMacro("__riscv_v_elen", "64");
++    Builder.defineMacro("__riscv_v_elen_fp", "64");
++  } else if (ISAInfo->hasExtension("zve32x"))
+     Builder.defineMacro("__riscv_vector");
+ 
+   // Currently we support the v1.0 RISC-V V intrinsics.
+diff --git a/clang/lib/CodeGen/CGExpr.cpp b/clang/lib/CodeGen/CGExpr.cpp
+index d642d46..c8bc4fa 100644
+--- a/clang/lib/CodeGen/CGExpr.cpp
++++ b/clang/lib/CodeGen/CGExpr.cpp
+@@ -39,6 +39,7 @@
+ #include "clang/Basic/CodeGenOptions.h"
+ #include "clang/Basic/Module.h"
+ #include "clang/Basic/SourceManager.h"
++#include "llvm/IR/IntrinsicsXTV.h"
+ #include "llvm/ADT/STLExtras.h"
+ #include "llvm/ADT/ScopeExit.h"
+ #include "llvm/ADT/StringExtras.h"
+@@ -6458,6 +6459,15 @@ RValue CodeGenFunction::EmitCallExpr(const CallExpr *E,
+     }
+   });
+ 
++  if (CGM.getTarget().hasFeature("xtheadvector"))
++    if (const auto *FD = E->getDirectCallee())
++      for (const auto *A : FD->specific_attrs<AnnotateAttr>()) {
++        StringRef Tag = A->getAnnotation();
++        if (!Tag.consume_front("xtv:"))
++          continue;
++#include "XTVBuiltin.inc"
++      }
++
+   // Builtins never have block type.
+   if (E->getCallee()->getType()->isBlockPointerType())
+     return EmitBlockCallExpr(E, ReturnValue, CallOrInvoke);
+diff --git a/clang/lib/CodeGen/CodeGenTypes.cpp b/clang/lib/CodeGen/CodeGenTypes.cpp
+index 55fe216..c220a0f 100644
+--- a/clang/lib/CodeGen/CodeGenTypes.cpp
++++ b/clang/lib/CodeGen/CodeGenTypes.cpp
+@@ -559,6 +559,16 @@ llvm::Type *CodeGenTypes::ConvertType(QualType T) {
+                   llvm::Type::getInt8Ty(getLLVMContext()), I8EltCount),
+               Info.NumVectors);
+         }
++        // Keep C types distinct but use the same register carriers as
++        // the draft-vector backend. Masks occupy one complete register.
++        if (Target.hasFeature("xtheadvector")) {
++          unsigned Bits = Context.getTypeSize(Info.ElementType);
++          unsigned Bytes = Info.ElementType->isBooleanType()
++                               ? 8
++                               : Bits * Info.EC.getKnownMinValue() / 8;
++          return llvm::ScalableVectorType::get(
++              llvm::Type::getInt8Ty(getLLVMContext()), Bytes);
++        }
+         return llvm::ScalableVectorType::get(ConvertType(Info.ElementType),
+                                              Info.EC.getKnownMinValue());
+       }
+diff --git a/clang/lib/Sema/SemaRISCV.cpp b/clang/lib/Sema/SemaRISCV.cpp
+index 26d0127..2f48b46 100644
+--- a/clang/lib/Sema/SemaRISCV.cpp
++++ b/clang/lib/Sema/SemaRISCV.cpp
+@@ -1548,6 +1548,15 @@ void SemaRISCV::checkRVVTypeSupport(QualType Ty, SourceLocation Loc, Decl *D,
+   unsigned EltSize = SemaRef.Context.getTypeSize(Info.ElementType);
+   unsigned MinElts = Info.EC.getKnownMinValue();
+ 
++  // XTheadVector uses the integral LMUL subset of the RVV sizeless types.
++  if (FeatureMap.lookup("xtheadvector") &&
++      SemaRef.Context.getTargetInfo().getTriple().isRISCV64() &&
++      (Info.ElementType->isBooleanType() ||
++       (EltSize * MinElts >= 64 &&
++        (Info.ElementType->isIntegerType() ||
++         (EltSize >= 16 && !Info.ElementType->isBFloat16Type())))))
++    return;
++
+   auto IsOFP8Type = [](const BuiltinType *BT) {
+     switch (BT->getKind()) {
+ #define RVV_VECTOR_TYPE_OFP8(Name, Id, SingletonId, NumEls, E5m2)              \
+diff --git a/llvm/include/llvm/IR/IntrinsicsXTV.td b/llvm/include/llvm/IR/IntrinsicsXTV.td
+index 5e072db..2339db9 100644
+--- a/llvm/include/llvm/IR/IntrinsicsXTV.td
++++ b/llvm/include/llvm/IR/IntrinsicsXTV.td
+@@ -405,3 +405,12 @@ let TargetPrefix = "xtheadvector" in
+ def int_xtheadvector_vmul_vx_m4_avl : Intrinsic<[LLVMType<nxv32i8>],
+     [LLVMType<nxv32i8>, llvm_i64_ty, llvm_i64_ty, llvm_i64_ty],
+     [IntrHasSideEffects, ImmArg<ArgIndex<3>>, IntrNoMem]>;
++
++let TargetPrefix = "xtheadvector" in {
++def int_xtheadvector_api :
++    Intrinsic<[llvm_any_ty], [llvm_i64_ty, llvm_vararg_ty],
++              [IntrHasSideEffects, ImmArg<ArgIndex<0>>]>;
++def int_xtheadvector_write :
++    Intrinsic<[], [llvm_i64_ty, llvm_vararg_ty],
++              [IntrHasSideEffects, ImmArg<ArgIndex<0>>]>;
++}
+diff --git a/llvm/lib/Target/RISCV/RISCVISelDAGToDAG.cpp b/llvm/lib/Target/RISCV/RISCVISelDAGToDAG.cpp
+index eff8afd..021b69c 100644
+--- a/llvm/lib/Target/RISCV/RISCVISelDAGToDAG.cpp
++++ b/llvm/lib/Target/RISCV/RISCVISelDAGToDAG.cpp
+@@ -1114,8 +1114,36 @@ void RISCVDAGToDAGISel::Select(SDNode *Node) {
+   SDLoc DL(Node);
+   MVT VT = Node->getSimpleValueType(0);
+ 
++  // Unoptimized local RVV variables need whole-register stack accesses.
++  if (Subtarget->hasVendorXTHeadVector() && Subtarget->is64Bit() &&
++      (Opcode == ISD::LOAD || Opcode == ISD::STORE)) {
++    auto *Mem = cast<MemSDNode>(Node);
++    bool Store = Opcode == ISD::STORE;
++    unsigned Op = 0;
++    switch (Mem->getMemoryVT().getSimpleVT().SimpleTy) {
++    case MVT::nxv8i8: Op = Store ? RISCV::VS1R_V : RISCV::VL1RE8_V; break;
++    case MVT::nxv16i8: Op = Store ? RISCV::VS2R_V : RISCV::VL2RE8_V; break;
++    case MVT::nxv32i8: Op = Store ? RISCV::VS4R_V : RISCV::VL4RE8_V; break;
++    case MVT::nxv64i8: Op = Store ? RISCV::VS8R_V : RISCV::VL8RE8_V; break;
++    default: break;
++    }
++    if (Op && Mem->getMemoryVT() == (Store ? Node->getOperand(1).getValueType()
++                                           : Node->getValueType(0))) {
++      SmallVector<SDValue, 3> Args;
++      if (Store)
++        Args.push_back(Node->getOperand(1));
++      Args.push_back(Node->getOperand(Store ? 2 : 1));
++      Args.push_back(Node->getOperand(0));
++      auto *M = CurDAG->getMachineNode(Op, DL, Node->getVTList(), Args);
++      CurDAG->setNodeMemRefs(M, {Mem->getMemOperand()});
++      ReplaceNode(Node, M);
++      return;
++    }
++  }
++
+   if (Opcode == ISD::INTRINSIC_W_CHAIN || Opcode == ISD::INTRINSIC_VOID) {
+     unsigned ID = Node->getConstantOperandVal(1);
++#include "XTVDAG.inc"
+     if (ID >= Intrinsic::xtheadvector_vadd_vi && ID <= Intrinsic::xtheadvector_vxor_vx_m4_avl) {
+       if (!Subtarget->is64Bit() || !useC906V071(*Subtarget))
+         report_fatal_error("XTheadVector instruction without RV64 XTheadVector");
+diff --git a/llvm/lib/Target/RISCV/RISCVISelLowering.cpp b/llvm/lib/Target/RISCV/RISCVISelLowering.cpp
+index 8967141..3356edf 100644
+--- a/llvm/lib/Target/RISCV/RISCVISelLowering.cpp
++++ b/llvm/lib/Target/RISCV/RISCVISelLowering.cpp
+@@ -223,7 +223,7 @@ RISCVTargetLowering::RISCVTargetLowering(const TargetMachine &TM,
+       MVT::riscv_nxv8i8x8,  MVT::riscv_nxv16i8x2, MVT::riscv_nxv16i8x3,
+       MVT::riscv_nxv16i8x4, MVT::riscv_nxv32i8x2};
+ 
+-  if (useC906V071(Subtarget)) {
++  if (Subtarget.is64Bit() && Subtarget.hasVendorXTHeadVector()) {
+     addRegisterClass(MVT::nxv8i8, &RISCV::VRRegClass);
+     addRegisterClass(MVT::nxv16i8, &RISCV::VRM2RegClass);
+     addRegisterClass(MVT::nxv32i8, &RISCV::VRM4RegClass);
+diff --git a/llvm/lib/Target/RISCV/RISCVXTVExpand.h b/llvm/lib/Target/RISCV/RISCVXTVExpand.h
+index 0fc2bd6..e81682d 100644
+--- a/llvm/lib/Target/RISCV/RISCVXTVExpand.h
++++ b/llvm/lib/Target/RISCV/RISCVXTVExpand.h
+@@ -490,7 +490,7 @@ public:
+   }
+   bool runOnMachineFunction(MachineFunction &MF) override {
+     const auto &ST = MF.getSubtarget<RISCVSubtarget>();
+-    if (!useC906V071(ST))
++    if (!ST.is64Bit() || !ST.hasVendorXTHeadVector())
+       return false;
+     const auto &TII = *ST.getInstrInfo();
+     const auto &TRI = *ST.getRegisterInfo();
+@@ -503,6 +503,7 @@ public:
+       Register AVL = RISCV::X0;
+       for (auto I = BB.begin(); I != BB.end();) {
+         MachineInstr &MI = *I++;
++#include "XTVExpandAPI.inc"
+         if (!BeforeRA && Strip && MI.getOpcode() == RISCV::TH_VMACC_VV) {
+           if (Current != 8 || AVL != RISCV::X0) {
+             BuildMI(BB, MI, MI.getDebugLoc(), TII.get(RISCV::TH_VSETVLI),
+diff --git a/llvm/lib/Target/RISCV/RISCVXTVPseudos.td b/llvm/lib/Target/RISCV/RISCVXTVPseudos.td
+index 36e1cd5..66ff199 100644
+--- a/llvm/lib/Target/RISCV/RISCVXTVPseudos.td
++++ b/llvm/lib/Target/RISCV/RISCVXTVPseudos.td
+@@ -1734,3 +1734,20 @@ let hasSideEffects = 1, mayLoad = 0, mayStore = 0 in
+ def PseudoXTV_VMUL_VX_M4_AVL : Pseudo<(outs VRM4NoV0:$dst),
+     (ins VRM4NoV0:$s0, GPR:$s1, GPRNoX0:$avl, uimm5:$vtype), []>,
+     Sched<[WriteVIMulX_M4]>;
++
++// Clang C906 builtins. The recipe describes the input carriers. The
++// destination and optional passthrough have explicit register constraints.
++let hasSideEffects = 1, mayLoad = 1, mayStore = 1, hasNoSchedulingInfo = 1 in {
++  def PseudoXTVAPI_STORE : Pseudo<(outs), (ins GPRNoX0:$avl, i64imm:$id, variable_ops), []>;
++  foreach rc = [GPR, FPR32, FPR64, VRNoV0, VRM2NoV0, VRM4NoV0, VRM8NoV0,
++                VRN2M1NoV0, VRN3M1NoV0, VRN4M1NoV0, VRN5M1NoV0,
++                VRN6M1NoV0, VRN7M1NoV0, VRN8M1NoV0, VRN2M2NoV0,
++                VRN3M2NoV0, VRN4M2NoV0, VRN2M4NoV0] in {
++    let Constraints = "@earlyclobber $dst" in
++    def PseudoXTVAPI_#rc : Pseudo<(outs rc:$dst),
++       (ins GPRNoX0:$avl, i64imm:$id, variable_ops), []>;
++    let Constraints = "@earlyclobber $dst, $dst = $old" in
++    def PseudoXTVAPI_TIED_#rc : Pseudo<(outs rc:$dst),
++       (ins GPRNoX0:$avl, i64imm:$id, rc:$old, variable_ops), []>;
++  }
++}
