@@ -43,9 +43,14 @@ if (MI.getOpcode() >= RISCV::PseudoXTVAPI_FPR32 &&
     }
     Register RD =
         R.Flags & SetVL ? MI.getOperand(0).getReg() : Register(RISCV::X0);
-    BuildMI(BB, MI, DL, TII.get(RISCV::TH_VSETVLI), RD)
-        .addReg(Length)
-        .addImm(R.Mode);
+    // Only a known unchanged AVL and mode can reuse a setup. Explicit queries
+    // must produce their result. Copying a packed mask changed the mode.
+    if (C906VL == cl::boolOrDefault::BOU_FALSE ||
+        (R.Flags & (SetVL | Mask | ZeroMask)) ||
+        APIType != int(R.Mode) || APILength != Length)
+      BuildMI(BB, MI, DL, TII.get(RISCV::TH_VSETVLI), RD)
+          .addReg(Length)
+          .addImm(R.Mode);
     if (!(R.Flags & SetVL)) {
       if (R.Flags & Sat)
         BuildMI(BB, MI, DL, TII.get(RISCV::CSRRS), RISCV::X5)
@@ -142,6 +147,17 @@ if (MI.getOpcode() >= RISCV::PseudoXTVAPI_FPR32 &&
             .addImm(9)
             .addReg(RISCV::X5);
     }
+  }
+  APIType = R.Mode;
+  APILength = Length;
+  if (R.Flags & SetVL) {
+    // Reapplying VL as AVL with identical VTYPE would be an identity.
+    APILength = MI.getOperand(0).getReg();
+    if (APILength == RISCV::X0)
+      APIType = -1;
+  } else if ((R.Flags & (ReadVL | FaultFirst)) ||
+             (Length != RISCV::X0 && MI.modifiesRegister(Length, &TRI))) {
+    APIType = -1;
   }
   Current = -1;
   MI.eraseFromParent();

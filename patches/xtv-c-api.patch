@@ -195,7 +195,7 @@ index 8967141..3356edf 100644
      addRegisterClass(MVT::nxv16i8, &RISCV::VRM2RegClass);
      addRegisterClass(MVT::nxv32i8, &RISCV::VRM4RegClass);
 diff --git a/llvm/lib/Target/RISCV/RISCVXTVExpand.h b/llvm/lib/Target/RISCV/RISCVXTVExpand.h
-index 0fc2bd6..e81682d 100644
+index 0fc2bd6..5dc9d80 100644
 --- a/llvm/lib/Target/RISCV/RISCVXTVExpand.h
 +++ b/llvm/lib/Target/RISCV/RISCVXTVExpand.h
 @@ -490,7 +490,7 @@ public:
@@ -207,11 +207,33 @@ index 0fc2bd6..e81682d 100644
        return false;
      const auto &TII = *ST.getInstrInfo();
      const auto &TRI = *ST.getRegisterInfo();
-@@ -503,6 +503,7 @@ public:
+@@ -499,10 +499,29 @@ public:
+     SmallVector<std::pair<MachineInstr *, bool>> Saturating;
+     bool Changed = BeforeRA && Strip && fuseMAC(MF, TII);
+     for (auto &BB : MF) {
++      int APIType = -1;
++      Register APILength;
+       int Current = -1;
        Register AVL = RISCV::X0;
        for (auto I = BB.begin(); I != BB.end();) {
          MachineInstr &MI = *I++;
 +#include "XTVExpandAPI.inc"
++        // Pointer arithmetic can be scheduled between consecutive memory
++        // operations. Only cross scalar instructions with known effects.
++        if (APIType >= 0) {
++          switch (MI.getOpcode()) {
++          case RISCV::ADDI:
++          case RISCV::ADD:
++          case RISCV::SUB:
++          case RISCV::SLLI:
++          case RISCV::SRLI:
++            if (MI.isBundled() || MI.modifiesRegister(APILength, &TRI))
++              APIType = -1;
++            break;
++          default:
++            APIType = -1;
++          }
++        }
          if (!BeforeRA && Strip && MI.getOpcode() == RISCV::TH_VMACC_VV) {
            if (Current != 8 || AVL != RISCV::X0) {
              BuildMI(BB, MI, MI.getDebugLoc(), TII.get(RISCV::TH_VSETVLI),
