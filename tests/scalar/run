@@ -1,0 +1,28 @@
+#!/bin/bash
+set -euo pipefail
+d=$(cd "$(dirname "$0")" && pwd)
+tool=$(realpath "$1")
+emu=$(realpath "$2")
+mkdir -p "$3"
+cd "$3"
+cc="$tool/bin/clang"
+flags=(--target=riscv64-linux-gnu -mcpu=thead-c906 -ffreestanding -mabi=lp64d
+       -mllvm -verify-machineinstrs -Xclang -llvm-verify-each)
+"$cc" --target=riscv64-linux-gnu -march=rv64gc -c "$d/../start.S" -o start.o
+for src in "$d"/*.c; do
+  for lang in c c++; do
+    for opt in 0 2; do
+      name=$(basename "$src" .c)-$lang-$opt
+      "$cc" -x "$lang" -O"$opt" "${flags[@]}" -c "$src" -o "$name.o"
+      "$tool/bin/ld.lld" -static start.o "$name.o" -o "$name"
+      "$emu" -cpu c906fdv "./$name"
+      echo "scalar $name passed"
+    done
+  done
+done
+for lang in c c++; do
+  if "$cc" -x "$lang" "${flags[@]}" -fsyntax-only "$d/invalid.inc" 2>diagnostics; then
+    exit 1
+  fi
+  grep -q 'T-Head immediate out of range or not constant' diagnostics
+done

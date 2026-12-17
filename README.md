@@ -525,3 +525,5 @@ is shared. Different residues and shorter arrays retain the packed loop.
 This option increases code size and is off by default.
 
 See [C906 C and C++ intrinsics](xtv/README.md) for the experimental GCC-compatible API.
+
+See [C906 scalar intrinsics](scalar/README.md) for the processor-specific C and C++ header.
