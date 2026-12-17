@@ -55,3 +55,4 @@ xtv-packed-cost.patch
 xtv-packed-align.patch
 xtv-packed-peel.patch
 xtv-branch-instructions.patch
+xtv-c-api.patch

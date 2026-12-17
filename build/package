@@ -4,10 +4,10 @@ work=$(realpath "${1:?provide the build directory}")
 out=$(realpath -m "${2:?provide an output archive name}")
 stage=$(mktemp -d)
 trap 'rm -rf -- "$stage"' EXIT
-sdk=$(dirname "$(realpath "$work/tool/lib")")
+sdk=$(dirname "$(realpath "$work/sdk-lib")")
 mkdir -p "$stage/bin" "$stage/lib/clang"
 cp -a "$work/tool/bin/." "$stage/bin/"
-cp -a "$sdk/lib/clang/23" "$stage/lib/clang/"
+cp -a "$work/tool/lib/clang/23" "$stage/lib/clang/"
 cp "$work/llvm-project-23.1.7.src/llvm/LICENSE.TXT" "$stage/"
 find "$stage/bin" -type f -exec "$sdk/bin/llvm-strip" {} +
 cd "$stage"

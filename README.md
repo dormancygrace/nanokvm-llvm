@@ -523,3 +523,5 @@ path handles one to seven bytes scalarly, runs an aligned e8 loop and
 finishes the group range with an exact byte AVL. The ordinary remainder
 is shared. Different residues and shorter arrays retain the packed loop.
 This option increases code size and is off by default.
+
+See [C906 C and C++ intrinsics](xtv/README.md) for the experimental GCC-compatible API.
