@@ -59,3 +59,27 @@ for f in out/matrix/*.c; do
   done
 done
 ```
+
+## Dynamic VL reuse
+
+An unchanged VL result or AVL register can carry over to the next intrinsic
+with identical SEW and LMUL. Only explicitly recognized integer pointer
+arithmetic can intervene. Mask setup, fault-only-first, register changes,
+calls and inline assembly require a fresh setup. Compare with
+`-mllvm -riscv-c906-reuse-vl=false`.
+
+PCIe r5, NanoKVM-OS 5c7ecf6d, C++23 `base64::detail::encode_groups`,
+-O2, 786,432 input bytes per sample. The harness alternated three builds
+in one process and verified every output against scalar Base64. Values are
+median process CPU nanoseconds per input byte over 30 measurements after
+three warmups. The Clang loop went from 17 VL setups to one.
+
+| Input bytes | GCC 16.2 | Clang before | Clang after |
+| ---: | ---: | ---: | ---: |
+| 96 | 2.589 | 2.533 | 2.547 |
+| 768 | 2.603 | 2.412 | 2.365 |
+| 6144 | 2.562 | 2.422 | 2.382 |
+| 49152 | 2.651 | 2.473 | 2.429 |
+
+The smallest input showed no consistent improvement. The measurements cover
+the vector encoding loop, excluding string allocation and padding.

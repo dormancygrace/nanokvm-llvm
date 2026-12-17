@@ -27,3 +27,14 @@ fi
 grep -q 'VXRM must be a constant' invalid.log
 grep -q 'invalid constant vector field index' invalid.log
 grep -q 'FRM must be a constant' invalid.log
+"$cc" -x c "${flags[@]}" -O2 -S "$d/vl.inc" -o vl.s
+"$cc" -x c "${flags[@]}" -mllvm -riscv-c906-reuse-vl=false -O2 -S "$d/vl.inc" -o off.s
+count() { sed -n "/^$2:/,/^[[:space:]]*\.size/p" "$1" | grep -c 'th.vsetvli'; }
+test "$(count vl.s chain)" = 1
+test "$(count off.s chain)" = 4
+test "$(count vl.s barrier)" = 2
+test "$(count vl.s fault)" = 2
+"$cc" "${flags[@]}" -O2 -flto=thin -c "$d/integer.c" -o integer.bc
+"$tool/bin/ld.lld" -mllvm -mattr=+m,+a,+f,+d,+c,+xtheadvector -mllvm -verify-machineinstrs -static start.o integer.bc -o integer-lto
+"$emu" -cpu c906fdv ./integer-lto
+echo 'C906 intrinsic diagnostics, VL barriers and ThinLTO passed'
