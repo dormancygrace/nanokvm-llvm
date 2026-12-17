@@ -3,6 +3,7 @@
 import re
 import sys
 from pathlib import Path
+from compat import wrappers
 
 ROOT = Path(__file__).parent
 
@@ -165,9 +166,11 @@ def recipe(name, ret, args):
 
 def generate(headers, inc):
     recipes, decls, types = {}, [], set()
+    extra = []
     for name, alias, ret, args in signatures():
         info = recipe(name, ret, args)
         if not info:
+            extra.extend(wrappers(name, alias, ret, args, ctype))
             continue
         rc, opcode, mode, avl, regs, old, flags = info
         pseudo = "PseudoXTVAPI_" + ("TIED_" if old >= 0 else "") + rc
@@ -211,7 +214,7 @@ enum __RISCV_VXRM { __RISCV_VXRM_RNU, __RISCV_VXRM_RNE,
 #define __riscv_vlenb() ((size_t)16)""", file=h)
         for t in sorted(types):
             print(f"typedef __rvv_{t[1:]} {t};", file=h)
-        print(*decls, "#endif", sep="\n", file=h)
+        print(*decls, *extra, "#endif", sep="\n", file=h)
     (inc / "XTVRecipes.inc").write_text("\n".join(recipes) + "\n")
 
 

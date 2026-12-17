@@ -15,7 +15,7 @@ C/C++ call and lowers it directly to a side-effecting LLVM intrinsic. The
 backend models full physical vector registers even when VL is small.
 
 Only direct calls are supported. Use the intrinsic header from this build.
-This first group covers VL, integer unit/strided memory and basic ALU operations.
+The core group covers VL, integer unit/strided memory and basic ALU operations.
 
 The integer and mask group includes widening, narrowing, reductions, multiply
 accumulates, fixed-point rounding and predicate operations. Rounding arguments
@@ -28,10 +28,34 @@ tail semantics on this target.
 Tuple and memory forms include constant field access, segment, strided,
 equal-SEW index, fault-only-first and T-Head narrow memory operations. The
 C906 indexed instruction reads indices at the data SEW. Mixed index widths
-are deliberately unavailable. In a GCC 16.2 probe, a byte gather with
+use a separate lane-by-lane implementation. In a GCC 16.2 probe, a byte gather with
 32-bit indices [0, 3, 2, 1] read byte 0 instead of byte 3 in lane 1.
 
 FP16, FP32 and FP64 use scalar FPR operands and the same full vector
 register carriers. A half operand is NaN-boxed without scalar Zfh.
 Explicit rounding and RTZ save and restore FRM. Floating-point exception
 flags remain observable.
+
+## Compatibility forms
+
+The generated interface covers 35,802 explicit names, 34,548 overloads and
+`__riscv_vlenb()` from the integral LMUL GCC inventory. Of the explicit
+forms, 33,470 use direct register recipes. The remaining 2,332 use inline
+helpers. Mixed-width indexed operations preserve byte offsets and ordered
+stores with a bounded stack buffer. Wide m1 scalar forms extend the scalar
+exactly. Round-to-odd uses RTZ and sets the low bit on inexact non-NaN lanes.
+These helpers prioritize correct results and can cost more than a native
+equal-SEW operation.
+
+To compile all spellings with the machine verifier from a checkout:
+
+```sh
+python3 tests/intrinsics/matrix.py out/matrix
+for f in out/matrix/*.c; do
+  for lang in c c++; do
+    out/tool/bin/clang --target=riscv64-linux-gnu -march=rv64gc_xtheadvector \
+      -mtune=thead-c906 -ffreestanding -mllvm -verify-machineinstrs \
+      -O2 -x "$lang" -c "$f" -o "$f.$lang.o"
+  done
+done
+```
