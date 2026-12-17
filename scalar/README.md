@@ -12,3 +12,20 @@ assembler. They force the requested instruction at -O0 and -O2. Immediate
 forms use expression macros with compile-time range checks. Other pure
 forms are inline functions. Use ordinary C expressions when constant
 folding, instruction selection and target scheduling are preferable.
+
+## Memory operands
+
+The C906 model includes XTheadFMemIdx, scalar Zfh and the counter extensions.
+OS policy determines counter access. Enabling the model does not enable
+draft vectors implicitly.
+
+* Indexed loads take `(base, index, shift)`. Stores prepend the value.
+  UR uses the low 32 bits of the index. Shift ranges from 0 to 3.
+* IA and IB operations take a pointer to a pointer, a signed displacement
+  from -16 to 15 and a shift. IA updates after access, IB before access.
+* Pair loads take `(base, pair_index)` and return `__riscv_th_pair_t` with
+  two XLEN fields. LWD sign-extends, LWUD zero-extends. Pair indices range
+  from 0 to 3. Stores prepend both values.
+
+Memory operations are volatile with a compiler memory clobber. They do not
+replace atomic operations. Supply properly aligned, valid addresses.
