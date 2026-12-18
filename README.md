@@ -66,6 +66,7 @@ authentication or nonce management.
 | xtv-wide-mac | Widening multiply-add on loaded accumulators at destination LMUL ≥ 2 |
 | xtv-narrow | Narrowing shifts inside integer vector expressions |
 | xtv-index-load | Indexed loads for small lookup tables |
+| xtv-funnel-shift | Fixed-vector rotates and funnel shifts as XTheadVector shifts |
 
 Widening MAC needs a destination group of at least m2. The default
 128-bit vector width (m1) is too small. Use
@@ -406,8 +407,12 @@ A mask or shift pair restores narrow arithmetic before extension.
 Bitwise operations can extend both inputs directly.
 
 Other narrow calculations followed by an extension, a per-element
-absolute value, byte swap or
-unsupported rotate can lose the whole vector store. For simple unhinted
+absolute value or byte swap can lose the whole vector store. Rotates and
+funnel shifts of fixed vectors, such as those Clang emits for
+`vector_size` code, lower to shifts and OR: an immediate amount uses
+`.vi` forms, a variable one masks it and splits the complementary shift.
+The loop cost model still prices a rotate as scalar unless
+`-mllvm -riscv-c906-rotate` is given. For simple unhinted
 maps the C906 cost model charges for lane transfers and the loop policy
 limits independent scalar work to four copies by default or sixteen with
 auto LMUL. Both loop vectorization and interleaving must be enabled in the

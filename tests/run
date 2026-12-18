@@ -607,6 +607,26 @@ for level in 2 3; do
     done
   done
 done
+# Rotates and funnel shifts of fixed vectors become XTheadVector shifts
+# instead of scalarizing the whole tree.
+riscv64-linux-gnu-gcc -march=rv64gc -mabi=lp64d -O2 -ffreestanding -DORACLE \
+  -c "$d/rotate.c" -o rotate-ref.o
+for level in 2 3; do
+  "$cc" "${isa[@]}" "${xt[@]}" -O"$level" -c "$d/rotate.c" -o rotate.o
+  "$tool/bin/llvm-objdump" -d -M no-aliases rotate.o >rotate.dump
+  for fn in rol32 ror64 rol16 funnel8 funnel32 sha1; do
+    sed -n "/<$fn>:/,/^$/p" rotate.dump >part.dump
+    grep -Fq th.vsll part.dump
+    grep -Fq th.vsrl part.dump
+  done
+  for fn in rol32 ror64 funnel8; do
+    sed -n "/<$fn>:/,/^$/p" rotate.dump >part.dump
+    grep -Fwq th.vsrl.vi part.dump
+  done
+  "$ld" -static start.o rotate-ref.o rotate.o -o "rotate-$level"
+  "$emu" -cpu c906fdv "./rotate-$level"
+  echo "rotate O$level PASS"
+done
 (
   xt+=(-ffast-math -fno-unroll-loops)
   for level in 2 3; do
