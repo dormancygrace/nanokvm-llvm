@@ -1,0 +1,175 @@
+--- a/llvm/lib/Target/RISCV/RISCVXTVExpand.h
++++ b/llvm/lib/Target/RISCV/RISCVXTVExpand.h
+@@ -4,6 +4,8 @@
+ #ifndef LLVM_LIB_TARGET_RISCV_XTVEXPAND_H
+ #define LLVM_LIB_TARGET_RISCV_XTVEXPAND_H
+ #include "RISCVInstrInfo.h"
++#include "llvm/ADT/DenseMap.h"
++#include "llvm/ADT/PostOrderIterator.h"
+ #include "llvm/ADT/SmallPtrSet.h"
+ #include "llvm/CodeGen/MachineFunctionPass.h"
+ #include "llvm/CodeGen/MachineInstrBuilder.h"
+@@ -481,6 +483,113 @@
+     }
+   }
+ 
++  // VL and VTYPE of the last expanded intrinsic: its mode and AVL register.
++  struct APIState {
++    int Type = -1;
++    Register Length;
++    bool operator==(const APIState &O) const {
++      return Type == O.Type && (Type < 0 || Length == O.Length);
++    }
++  };
++  // Scalar code between intrinsics keeps VL and VTYPE. Calls, inline
++  // assembly, CSR accesses, VL or VTYPE writes and any other vector
++  // instruction, including expanded copies and spills, need a fresh setup,
++  // as does a change of the AVL register.
++  static bool keepsAPISetup(const MachineInstr &MI, Register Length,
++                            const TargetRegisterInfo &TRI) {
++    bool Vector = llvm::any_of(MI.operands(), [&](const MachineOperand &MO) {
++      return MO.isReg() && MO.getReg().isPhysical() &&
++             (RISCV::VRRegClass.contains(MO.getReg()) ||
++              RISCV::VRM2RegClass.contains(MO.getReg()) ||
++              RISCV::VRM4RegClass.contains(MO.getReg()) ||
++              RISCV::VRM8RegClass.contains(MO.getReg()));
++    });
++    return !(MI.isBundled() || MI.isCall() || MI.isInlineAsm() || Vector ||
++             MI.hasUnmodeledSideEffects() ||
++             MI.modifiesRegister(RISCV::VL, &TRI) ||
++             MI.modifiesRegister(RISCV::VTYPE, &TRI) ||
++             MI.modifiesRegister(Length, &TRI));
++  }
++  // The setup after BB, given the setup before it. Mirrors the updates in
++  // XTVExpandAPI.inc and the check above.
++  static APIState apiTransfer(const MachineBasicBlock &BB, APIState S,
++                              const TargetRegisterInfo &TRI) {
++#include "XTVTable.inc"
++    for (const MachineInstr &MI : BB) {
++      if (MI.getOpcode() >= RISCV::PseudoXTVAPI_FPR32 &&
++          MI.getOpcode() <= RISCV::PseudoXTVAPI_VRNoV0) {
++        unsigned Defs = MI.getNumExplicitDefs();
++        const auto &R = Recipes[MI.getOperand(Defs + 1).getImm()];
++        Register Length =
++            R.AVL < 0 ? Register(RISCV::X0) : MI.getOperand(Defs).getReg();
++        S = {int(R.Mode), Length};
++        if (R.Flags & SetVL) {
++          S.Length = MI.getOperand(0).getReg();
++          if (S.Length == RISCV::X0)
++            S.Type = -1;
++        } else if ((R.Flags & (ReadVL | FaultFirst)) ||
++                   (Length != RISCV::X0 && MI.modifiesRegister(Length, &TRI))) {
++          S.Type = -1;
++        }
++        continue;
++      }
++      if (S.Type >= 0 && !keepsAPISetup(MI, S.Length, TRI))
++        S.Type = -1;
++    }
++    if (S.Type < 0)
++      S.Length = Register();
++    return S;
++  }
++  // A block starts with a known setup only if every predecessor ends with
++  // it. Iterate to a fixed point from optimistic loop back edges.
++  static DenseMap<const MachineBasicBlock *, APIState>
++  apiEntryStates(const MachineFunction &MF, const TargetRegisterInfo &TRI) {
++    DenseMap<const MachineBasicBlock *, APIState> In, Out;
++    bool Any = false;
++    for (auto &BB : MF)
++      for (auto &MI : BB)
++        Any |= MI.getOpcode() >= RISCV::PseudoXTVAPI_FPR32 &&
++               MI.getOpcode() <= RISCV::PseudoXTVAPI_VRNoV0;
++    if (!Any)
++      return In;
++    ReversePostOrderTraversal<const MachineFunction *> RPOT(&MF);
++    for (bool Changed = true; Changed;) {
++      Changed = false;
++      for (const MachineBasicBlock *BB : RPOT) {
++        APIState S;
++        bool Seen = false;
++        if (BB != &MF.front() && !BB->isEHPad() &&
++            !BB->hasAddressTaken() && !BB->pred_empty()) {
++          bool Unknown = false;
++          for (const MachineBasicBlock *P : BB->predecessors()) {
++            auto It = Out.find(P);
++            if (It == Out.end())
++              continue; // Not reached yet: optimistic.
++            if (!Seen)
++              S = It->second;
++            else if (!(S == It->second))
++              Unknown = true;
++            Seen = true;
++          }
++          if (Unknown)
++            S = APIState();
++        }
++        auto Old = In.find(BB);
++        if (Old == In.end() || !(Old->second == S)) {
++          In[BB] = S;
++          Changed = true;
++        }
++        APIState X = apiTransfer(*BB, S, TRI);
++        auto OldOut = Out.find(BB);
++        if (OldOut == Out.end() || !(OldOut->second == X)) {
++          Out[BB] = X;
++          Changed = true;
++        }
++      }
++    }
++    return In;
++  }
++
+ public:
+   static char ID;
+   explicit XTVExpand(bool Before = false) : MachineFunctionPass(ID), BeforeRA(Before) {}
+@@ -498,30 +607,20 @@
+     SmallPtrSet<MachineInstr *, 8> MaskConfigs;
+     SmallVector<std::pair<MachineInstr *, bool>> Saturating;
+     bool Changed = BeforeRA && Strip && fuseMAC(MF, TII);
++    DenseMap<const MachineBasicBlock *, APIState> Entry;
++    if (!BeforeRA)
++      Entry = apiEntryStates(MF, TRI);
+     for (auto &BB : MF) {
+-      int APIType = -1;
+-      Register APILength;
++      APIState In = Entry.lookup(&BB);
++      int APIType = In.Type;
++      Register APILength = In.Length;
+       int Current = -1;
+       Register AVL = RISCV::X0;
+       for (auto I = BB.begin(); I != BB.end();) {
+         MachineInstr &MI = *I++;
+ #include "XTVExpandAPI.inc"
+-        // Pointer arithmetic can be scheduled between consecutive memory
+-        // operations. Only cross scalar instructions with known effects.
+-        if (APIType >= 0) {
+-          switch (MI.getOpcode()) {
+-          case RISCV::ADDI:
+-          case RISCV::ADD:
+-          case RISCV::SUB:
+-          case RISCV::SLLI:
+-          case RISCV::SRLI:
+-            if (MI.isBundled() || MI.modifiesRegister(APILength, &TRI))
+-              APIType = -1;
+-            break;
+-          default:
+-            APIType = -1;
+-          }
+-        }
++        if (APIType >= 0 && !keepsAPISetup(MI, APILength, TRI))
++          APIType = -1;
+         if (!BeforeRA && Strip && MI.getOpcode() == RISCV::TH_VMACC_VV) {
+           if (Current != 8 || AVL != RISCV::X0) {
+             BuildMI(BB, MI, MI.getDebugLoc(), TII.get(RISCV::TH_VSETVLI),
+--- a/llvm/lib/Target/RISCV/RISCVXTVPseudos.td
++++ b/llvm/lib/Target/RISCV/RISCVXTVPseudos.td
+@@ -1750,4 +1750,8 @@
+     def PseudoXTVAPI_TIED_#rc : Pseudo<(outs rc:$dst),
+        (ins GPRNoX0:$avl, i64imm:$id, rc:$old, variable_ops), []>;
+   }
++  // Element-wise operations at one SEW and LMUL may reuse a source group.
++  foreach rc = [VRNoV0, VRM2NoV0, VRM4NoV0, VRM8NoV0] in
++  def PseudoXTVAPI_SAME_#rc : Pseudo<(outs rc:$dst),
++     (ins GPRNoX0:$avl, i64imm:$id, variable_ops), []>;
+ }

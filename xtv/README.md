@@ -63,10 +63,34 @@ done
 ## Dynamic VL reuse
 
 An unchanged VL result or AVL register can carry over to the next intrinsic
-with identical SEW and LMUL. Only explicitly recognized integer pointer
-arithmetic can intervene. Mask setup, fault-only-first, register changes,
-calls and inline assembly require a fresh setup. Compare with
+with identical SEW and LMUL, also into a block whose predecessors all end
+with that setup, such as a loop. Scalar instructions can intervene. Mask
+setup, fault-only-first, a change of the AVL register, calls, inline
+assembly, CSR accesses and other vector instructions, including register
+copies and spills, require a fresh setup. Compare with
 `-mllvm -riscv-c906-reuse-vl=false`.
+
+## Register reuse
+
+Element-wise operations whose sources and result share SEW and LMUL may
+write a source register: integer and floating-point arithmetic, logic,
+shifts, minimum and maximum, moves and unit-stride or strided loads.
+Widening, narrowing, compares, reductions, slides, gathers and masked or
+tied forms keep a separate destination. An accumulator such as
+`t = __riscv_vfmax_vv_f32m4(t, x, vl)` stays in one register group, so its
+loop needs neither a copy nor a VL setup.
+
+SG2002, NanoKVM-OS OCR helper `argmax` (e32, m4, reduce 64 vectors, then
+scan the winning block), static benchmark binary, time per call, two
+alternating runs of each build at the same uptime:
+
+| Classes | Before | After | Inline assembly |
+| ---: | ---: | ---: | ---: |
+| 97 | 218 ns | 181 ns | 163 ns |
+| 6625 | 7.34–7.83 µs | 4.06–4.09 µs | 3.97–4.04 µs |
+
+The inner loop went from a load, the maximum, an e8 register copy and two
+VL setups to a load and the maximum.
 
 PCIe r5, NanoKVM-OS 5c7ecf6d, C++23 `base64::detail::encode_groups`,
 -O2, 786,432 input bytes per sample. The harness alternated three builds
