@@ -5,7 +5,7 @@ d=$(cd "$(dirname "$0")" && pwd)
 X=$(realpath "$1"); src=$(realpath "$2")
 mkdir -p "$3"; B=$(realpath "$3")
 test -z "$(ls -A "$B")" || { echo 'Use an empty output directory' >&2;exit 1; }
-echo "dad1251bcc0b96000c6dc68097b571b7de9794cb77c30c0adbd35d297de6923c  $src"|sha256sum -c -
+echo "3c29e3e3f31b01df916fabbbf3590bb1901e6e88f96daa1891f9722a33916433  $src"|sha256sum -c -
 test "$("$X/bin/llvm-config" --version)" = 23.1.8
 export PATH="$X/bin:$PATH"
 S="$B/llvm-project-23.1.8.src"

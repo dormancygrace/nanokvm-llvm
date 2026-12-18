@@ -40,12 +40,25 @@ def main():
         if count != 1:
             sys.exit(f"Expected one pin for {archive.format(current)} in build/fetch")
 
+    # The extraction command also names the SDK archive.
+    extract = f"tar xf LLVM-{current}-Linux-X64.tar.xz"
+    if updated_fetch.count(extract) != 1:
+        sys.exit("LLVM extraction command missing in build/fetch")
+    updated_fetch = updated_fetch.replace(extract, extract.replace(current, candidate))
     changes = {fetch: updated_fetch.replace(f"llvmorg-{current}/", f"llvmorg-{candidate}/")}
+    source_sha = digests[f"llvm-project-{candidate}.src.tar.xz"][7:]
     for filename in ("build/build", "build/package"):
         path = Path(filename)
         text = path.read_text()
         if current not in text:
             sys.exit(f"LLVM version pin missing in {filename}")
+        if filename == "build/build":
+            # Keep the standalone build's source verification in sync with fetch.
+            text, count = re.subn(
+                r'^echo "[0-9a-f]{64}  \$src"', f'echo "{source_sha}  $src"', text, flags=re.M
+            )
+            if count != 1:
+                sys.exit("Expected one source checksum in build/build")
         changes[path] = text.replace(current, candidate)
     readme = Path("README.md")
     intro, section, rest = readme.read_text().partition("## Code generation")
