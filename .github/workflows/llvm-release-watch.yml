@@ -1,0 +1,56 @@
+name: LLVM release watch
+
+on:
+  schedule:
+    - cron: '37 5 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: llvm-release-watch
+  cancel-in-progress: false
+
+jobs:
+  propose:
+    if: github.repository == 'dormancygrace/nanokvm-llvm' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@v7
+      - name: Propose the latest stable LLVM release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          version=$(gh api repos/llvm/llvm-project/releases/latest | python3 .github/scripts/update-llvm.py)
+          if [[ -z "$version" ]]; then
+            echo 'The pinned LLVM version is current.'
+            exit 0
+          fi
+          branch="deps/llvm-$version"
+          existing=$(gh pr list --state all --base main --head "$branch" --json number --jq length)
+          if [[ "$existing" != 0 ]]; then
+            echo "A proposal for LLVM $version already exists."
+            exit 0
+          fi
+          # The branch may already exist if a previous run pushed it and failed to open the PR.
+          remote_branch=$(git ls-remote --heads origin "refs/heads/$branch")
+          if [[ -z "$remote_branch" ]]; then
+            git config --local user.name 'github-actions[bot]'
+            git config --local user.email '41898282+github-actions[bot]@users.noreply.github.com'
+            git add build/fetch build/build build/package README.md
+            git commit -m "Update LLVM to $version"
+            git push origin "HEAD:refs/heads/$branch"
+          fi
+          body="$RUNNER_TEMP/llvm-update.md"
+          {
+            printf 'Propose [LLVM %s](https://github.com/llvm/llvm-project/releases/tag/llvmorg-%s).\n\n' "$version" "$version"
+            printf 'The source and Linux x86-64 toolchain archives use the SHA-256 digests published in the GitHub release metadata.\n\n'
+            printf 'Before marking ready, run the build and checks against the C906 patch series. Update the downstream NanoKVM OS LLVM version and build paths when adopting this release.\n'
+          } > "$body"
+          gh pr create --draft --base main --head "$branch" --title "Update LLVM to $version" --body-file "$body"
