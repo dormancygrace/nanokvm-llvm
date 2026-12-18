@@ -1,17 +1,17 @@
 #!/bin/bash
-# Usage: bash build/build LLVM-23.1.7-Linux-X64 llvm-project-23.1.7.src.tar.xz EMPTY_OUTPUT
+# Usage: bash build/build LLVM-23.1.8-Linux-X64 llvm-project-23.1.8.src.tar.xz EMPTY_OUTPUT
 set -euo pipefail
 d=$(cd "$(dirname "$0")" && pwd)
 X=$(realpath "$1"); src=$(realpath "$2")
 mkdir -p "$3"; B=$(realpath "$3")
 test -z "$(ls -A "$B")" || { echo 'Use an empty output directory' >&2;exit 1; }
-echo "dad1251bcc0b96000c6dc68097b571b7de9794cb77c30c0adbd35d297de6923c  $src"|sha256sum -c -
-test "$("$X/bin/llvm-config" --version)" = 23.1.7
+echo "3c29e3e3f31b01df916fabbbf3590bb1901e6e88f96daa1891f9722a33916433  $src"|sha256sum -c -
+test "$("$X/bin/llvm-config" --version)" = 23.1.8
 export PATH="$X/bin:$PATH"
-S="$B/llvm-project-23.1.7.src"
+S="$B/llvm-project-23.1.8.src"
 L="$S/llvm/lib/Target/RISCV"
 export X S L B
-tar -xf "$src" -C "$B" llvm-project-23.1.7.src/{llvm/LICENSE.TXT,llvm/include,llvm/lib/Target/RISCV,llvm/lib/TargetParser,llvm/lib/IR,llvm/cmake/modules,llvm/tools/llvm-mc,llvm/tools/llc,llvm/tools/llvm-objdump,llvm/tools/llvm-ar,llvm/tools/llvm-nm,llvm/tools/llvm-objcopy,llvm/tools/llvm-readobj,llvm/tools/llvm-size,llvm/tools/llvm-mca,llvm/tools/llvm-exegesis,clang/tools/driver,clang/lib/CodeGen,clang/lib/Sema,clang/lib/Basic,clang/lib/AST,lld/tools/lld}
+tar -xf "$src" -C "$B" llvm-project-23.1.8.src/{llvm/LICENSE.TXT,llvm/include,llvm/lib/Target/RISCV,llvm/lib/TargetParser,llvm/lib/IR,llvm/cmake/modules,llvm/tools/llvm-mc,llvm/tools/llc,llvm/tools/llvm-objdump,llvm/tools/llvm-ar,llvm/tools/llvm-nm,llvm/tools/llvm-objcopy,llvm/tools/llvm-readobj,llvm/tools/llvm-size,llvm/tools/llvm-mca,llvm/tools/llvm-exegesis,clang/tools/driver,clang/lib/CodeGen,clang/lib/Sema,clang/lib/Basic,clang/lib/AST,lld/tools/lld}
 while read -r p;do patch -p1 --fuzz=0 -d "$S" <"$d/../patches/$p";done <"$d/../patches/series"
 cd "$B"
 mkdir -p inc/llvm/{IR,TargetParser,Config} obj tool/bin
