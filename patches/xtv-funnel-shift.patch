@@ -1,6 +1,17 @@
 --- a/llvm/lib/Target/RISCV/RISCVXTheadVector071.h
 +++ b/llvm/lib/Target/RISCV/RISCVXTheadVector071.h
-@@ -3135,6 +3135,54 @@
+@@ -1866,6 +1866,10 @@
+     return Diff;
+   }
+   unsigned build(Value *V) {
++    // A register load materializes one concrete value for both shifts.
++    if (auto *FI = dyn_cast<FreezeInst>(V))
++      if (FI->hasOneUse() && isa<LoadInst>(FI->getOperand(0)))
++        return emit(FI->getOperand(0));
+     if (auto *LI = dyn_cast<LoadInst>(V))
+       return load(LI);
+     if (auto *II = dyn_cast<IntrinsicInst>(V)) {
+@@ -3135,6 +3139,61 @@
  #include "RISCVXTVLast.h"
  } // namespace
  
@@ -28,14 +39,20 @@
 +    bool Left = II->getIntrinsicID() == Intrinsic::fshl;
 +    Value *Hi = II->getArgOperand(0), *Lo = II->getArgOperand(1);
 +    Value *Amount = II->getArgOperand(2), *R;
-+    if (auto *C = dyn_cast_or_null<ConstantInt>(getSplatValue(Amount))) {
-+      unsigned S = C->getValue().urem(W);
++    // A one-bit lane always has shift count zero. Splitting off a
++    // one-bit shift in that case would already shift by the lane width.
++    if (auto *C = dyn_cast_or_null<ConstantInt>(getSplatValue(Amount));
++        W == 1 || C) {
++      unsigned S = W == 1 ? 0 : C->getValue().urem(W);
 +      // fshl shifts Hi left by S, fshr by W - S; Lo takes the rest.
 +      unsigned L = Left ? S : W - S;
 +      R = !S ? (Left ? Hi : Lo)
 +             : B.CreateOr(B.CreateShl(Hi, ConstantInt::get(Ty, L)),
 +                          B.CreateLShr(Lo, ConstantInt::get(Ty, W - L)));
 +    } else {
++      // Both shifts must see the same count even for an undef lane.
++      if (!isGuaranteedNotToBeUndefOrPoison(Amount))
++        Amount = B.CreateFreeze(Amount);
 +      // Split the complementary shift so that an amount of 0 gives 0, not
 +      // the poison of a shift by W.
 +      Value *Mask = ConstantInt::get(Ty, W - 1), *One = ConstantInt::get(Ty, 1);
@@ -45,7 +62,8 @@
 +               : B.CreateOr(B.CreateShl(B.CreateShl(Hi, One), Rest),
 +                            B.CreateLShr(Lo, S));
 +    }
-+    R->takeName(II);
++    if (R != Hi && R != Lo)
++      R->takeName(II);
 +    II->replaceAllUsesWith(R);
 +    II->eraseFromParent();
 +  }
@@ -55,7 +73,7 @@
  // Run before LLVM scalarizes masked operations. All unsupported shapes
  // (notably dynamic masks) continue through that normal scalarizer.
  struct C906GatherPass final : FunctionPass {
-@@ -3183,7 +3231,8 @@
+@@ -3183,7 +3242,8 @@
          if (C906Strip::run(F, &BB))
            return true;
      }
