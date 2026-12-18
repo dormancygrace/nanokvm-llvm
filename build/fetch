@@ -4,12 +4,12 @@ mkdir -p "${1:?provide a download directory}"
 cd "$1"
 get() {
   if [[ ! -f $1 ]]; then
-    curl -fL --retry 3 "https://github.com/llvm/llvm-project/releases/download/llvmorg-23.1.7/$1" -o "$1.part"
+    curl -fL --retry 3 "https://github.com/llvm/llvm-project/releases/download/llvmorg-23.1.8/$1" -o "$1.part"
     echo "$2  $1.part" | sha256sum -c -
     mv "$1.part" "$1"
   fi
   echo "$2  $1" | sha256sum -c -
 }
-get llvm-project-23.1.7.src.tar.xz dad1251bcc0b96000c6dc68097b571b7de9794cb77c30c0adbd35d297de6923c
-get LLVM-23.1.7-Linux-X64.tar.xz 18d3b71c62d87d2593e10fb8043b2c7484f3467fd2628c0055ff4629bfe48d78
+get llvm-project-23.1.8.src.tar.xz 3c29e3e3f31b01df916fabbbf3590bb1901e6e88f96daa1891f9722a33916433
+get LLVM-23.1.8-Linux-X64.tar.xz 086f7f95f2273575072ad9adaabb5336eaa81ea3a9636543c08ef956de4e3d9e
 tar xf LLVM-23.1.7-Linux-X64.tar.xz

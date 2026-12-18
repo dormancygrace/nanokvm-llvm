@@ -1,6 +1,6 @@
 # NanoKVM LLVM
 
-An experimental LLVM 23.1.7 toolchain for the single-core T-Head C906 in the SG2002.
+An experimental LLVM 23.1.8 toolchain for the single-core T-Head C906 in the SG2002.
 The repository carries an ordered patch series and a Linux x86-64 build recipe.
 It rebuilds LLVM's RISC-V target, intrinsic tables, target parser and tool drivers
 against the matching upstream release archives. Keep the two upstream versions
@@ -14,8 +14,8 @@ Use absolute paths without spaces. Choose an empty build directory.
 
 ```sh
 bash build/fetch "$PWD/downloads"
-JOBS=8 bash build/build "$PWD/downloads/LLVM-23.1.7-Linux-X64" \
-  "$PWD/downloads/llvm-project-23.1.7.src.tar.xz" "$PWD/out"
+JOBS=8 bash build/build "$PWD/downloads/LLVM-23.1.8-Linux-X64" \
+  "$PWD/downloads/llvm-project-23.1.8.src.tar.xz" "$PWD/out"
 bash build/check "$PWD/out/tool"
 bash build/package "$PWD/out" "$PWD/out/nanokvm-llvm.tar.zst"
 ```

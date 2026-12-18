@@ -8,7 +8,7 @@ sdk=$(dirname "$(realpath "$work/sdk-lib")")
 mkdir -p "$stage/bin" "$stage/lib/clang"
 cp -a "$work/tool/bin/." "$stage/bin/"
 cp -a "$work/tool/lib/clang/23" "$stage/lib/clang/"
-cp "$work/llvm-project-23.1.7.src/llvm/LICENSE.TXT" "$stage/"
+cp "$work/llvm-project-23.1.8.src/llvm/LICENSE.TXT" "$stage/"
 find "$stage/bin" -type f -exec "$sdk/bin/llvm-strip" {} +
 cd "$stage"
 sha256sum bin/* >SHA256SUMS
