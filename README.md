@@ -1,8 +1,8 @@
 # NanoKVM LLVM
 
-An experimental LLVM 23.1.8 toolchain for the single-core T-Head C906 in the SG2002.
+An experimental LLVM 23.1.8 toolchain for SG2002 (T-Head C906) and AX630C (Cortex-A53).
 The repository carries an ordered patch series and a Linux x86-64 build recipe.
-It rebuilds LLVM's RISC-V target, intrinsic tables, target parser and tool drivers
+It rebuilds LLVM's RISC-V target, selected AArch64 objects, intrinsic tables, target parser and tool drivers
 against the matching upstream release archives. Keep the two upstream versions
 in sync. A system LLVM installation is insufficient for this build.
 
@@ -532,3 +532,17 @@ This option increases code size and is off by default.
 See [C906 C and C++ intrinsics](xtv/README.md) for the experimental GCC-compatible API.
 
 See [C906 scalar intrinsics](scalar/README.md) for the processor-specific C and C++ header.
+
+## NanoKVM Pro
+
+Use `clang --target=aarch64-alpine-linux-musl -mcpu=ax630c -O3` with an
+appropriate sysroot. This selects Armv8.0-A, FP, NEON and CRC32 and tunes
+for the two Cortex-A53 r0p4 cores on the Pro. The board lacks AES, PMULL
+and SHA instructions. An explicit `-march` can override the ISA selection.
+Use `-mtune=ax630c` alone only when selecting the ISA separately.
+
+The model inherits the pinned A53 schedule with overrides for measured
+integer and NEON operations. It distinguishes accumulator and source
+dependencies for MLA and FMLA. The vectorizer favors eight lanes for an
+unmasked load of even bytes from a two-way interleave. Short loops can
+regress. Stock Cortex-A53 scheduling remains available for comparison.

@@ -1,0 +1,39 @@
+--- a/llvm/lib/Target/AArch64/AArch64.td
++++ b/llvm/lib/Target/AArch64/AArch64.td
+@@ -125,5 +125,6 @@
+ include "AArch64SchedA320.td"
+ include "AArch64SchedA53.td"
++include "AArch64SchedAX630C.td"
+ include "AArch64SchedA55.td"
+ include "AArch64SchedA510.td"
+ include "AArch64SchedA57.td"
+--- a/llvm/lib/Target/AArch64/AArch64Processors.td
++++ b/llvm/lib/Target/AArch64/AArch64Processors.td
+@@ -1300,6 +1300,9 @@
+                      [TuneA35]>;
+ def : ProcessorModel<"cortex-a320", CortexA320Model, ProcessorFeatures.A320,
+                      [TuneA320]>;
++def : ProcessorModel<"ax630c", AX630CModel,
++                     [HasV8_0aOps, FeatureCRC, FeatureFPARMv8,
++                      FeatureNEON, FeaturePerfMon], [TuneA53]>;
+ def : ProcessorModel<"cortex-a53", CortexA53Model, ProcessorFeatures.A53,
+                      [TuneA53]>;
+ def : ProcessorModel<"cortex-a55", CortexA55Model, ProcessorFeatures.A55,
+--- a/llvm/lib/Target/AArch64/AArch64TargetTransformInfo.cpp
++++ b/llvm/lib/Target/AArch64/AArch64TargetTransformInfo.cpp
+@@ -5454,6 +5454,15 @@
+     ElementCount EC = VecVTy->getElementCount();
+     auto *SubVecTy = VectorType::get(VecVTy->getElementType(),
+                                      EC.divideCoefficientBy(Factor));
++
++    // On AX630C a single stream of alternate bytes can lower to a
++    // 31-byte load and lane inserts for VF16. Prefer the 8-byte LD2 form.
++    if (ST->getTuneCPU() == "ax630c" &&
++        CostKind == TTI::TCK_RecipThroughput && Opcode == Instruction::Load &&
++        Factor == 2 && Indices.size() == 1 && Indices.front() == 0 &&
++        VecVTy->getElementType()->isIntegerTy(8) && !EC.isScalable() &&
++        EC.getFixedValue() >= 32)
++      return 8 * (EC.getFixedValue() / 16);
+
+     // ldN/stN only support legal vector types of size 64 or 128 in bits.
+     // Accesses having vector types that are a multiple of 128 bits can be

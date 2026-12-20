@@ -43,3 +43,28 @@ checked llvm-readelf -h "$out/copy.o" >"$out/header"
 grep -q RISC-V "$out/header"
 checked llvm-size "$out/copy.o"
 echo 'C906 code generation checks passed'
+
+arm=(--target=aarch64-alpine-linux-musl -mcpu=ax630c)
+checked clang "${arm[@]}" -dM -E -x c /dev/null >"$out/macros"
+grep -qx '#define __ARM_ARCH 8' "$out/macros"
+grep -qx '#define __ARM_FEATURE_CRC32 1' "$out/macros"
+grep -qx '#define __ARM_NEON 1' "$out/macros"
+if grep -E '^#define __ARM_FEATURE_(AES|SHA2|CRYPTO) ' "$out/macros"; then
+  exit 1
+fi
+cat >"$out/stream.c" <<'SRC'
+void extract(unsigned char *restrict dst, const unsigned char *restrict src,
+             unsigned long n) {
+  for (unsigned long i = 0; i < n; ++i)
+    dst[i] = src[2*i];
+}
+SRC
+checked clang "${arm[@]}" -O3 -S "$out/stream.c" -o "$out/stream.s"
+grep -Eq 'ld2[[:space:]].*\.8b' "$out/stream.s"
+for cpu in ax630c cortex-a53; do
+  echo 'add v0.16b, v0.16b, v1.16b' |
+    checked llvm-mca -mtriple=aarch64 -mcpu="$cpu" -iterations=1000 >"$out/$cpu"
+done
+grep -Eq '^Total Cycles: +200[0-9]$' "$out/ax630c"
+grep -Eq '^Total Cycles: +600[0-9]$' "$out/cortex-a53"
+echo 'AX630C code generation and schedule checks passed'

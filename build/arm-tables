@@ -1,0 +1,13 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$S/llvm/lib/Target/AArch64"
+generate() {
+  llvm-tblgen --write-if-changed -I . -I "$S/llvm/include" AArch64.td "-gen-$2" -o "$B/inc/$1.inc"
+}
+generate llvm/TargetParser/AArch64TargetParserDef arm-target-def
+generate AArch64GenSubtargetInfo subtarget
+generate AArch64GenInstrInfo instr-info
+generate AArch64GenRegisterInfo register-info
+generate AArch64GenSystemOperands searchable-tables
+generate AArch64GenRegisterBank register-bank
+generate AArch64GenSDNodeInfo sd-node-info

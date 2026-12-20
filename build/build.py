@@ -14,7 +14,7 @@ for name in utilities:
   sp.run(['llvm-tblgen','--write-if-changed','-I',S/'llvm/include','-I',td.parent,'-gen-opt-parser-defs',td,'-o',td.with_suffix('.inc')],check=True)
 cflags=sp.check_output(['llvm-config','--cxxflags'],text=True).strip()
 out=['''rule compile
-  command = clang++ -I'''+str(T/'llvm-mca')+''' -Iinc -I'''+str(L)+' -I'+str(L/'GISel')+' '+cflags+''' -DNDEBUG -Werror -O1 -fvisibility=hidden -ffunction-sections -fdata-sections -MMD -MF $out.d -c $in -o $out
+  command = clang++ -I'''+str(T/'llvm-mca')+''' -Iinc -I'''+str(L)+' -I'+str(L/'GISel')+' '+cflags+''' -DNDEBUG -Werror -O1 -fvisibility=hidden -ffunction-sections -fdata-sections -MMD -MF $out.d $target_include -c $in -o $out
   depfile = $out.d
   deps = gcc
 rule link
@@ -22,14 +22,20 @@ rule link
   pool = link_pool
 pool link_pool
   depth = 2''']
-def group(paths):
+def group(paths, include=None):
  names=[]
  for p in paths:
   name='obj/'+('Clang' if 'clang/lib/' in str(p) else '')+p.stem+'.o'
   out.append(f'build {name}: compile {p}')
+  if include:
+   out.append(f'  target_include = -I{include}')
   names.append(name)
  return ' '.join(names)
 common=group([S/'llvm/lib/IR/Intrinsics.cpp',S/'llvm/lib/TargetParser/RISCVISAInfo.cpp',S/'llvm/lib/TargetParser/RISCVTargetParser.cpp',*sorted(L.rglob('*.cpp'))])
+arm=S/'llvm/lib/Target/AArch64'
+common+=' '+group([S/'llvm/lib/TargetParser/AArch64TargetParser.cpp',
+                   arm/'MCTargetDesc/AArch64MCTargetDesc.cpp',
+                   arm/'AArch64Subtarget.cpp',arm/'AArch64TargetTransformInfo.cpp'],arm)
 frontend=[S/'clang/lib'/f for f in ('Sema/SemaRISCV.cpp','CodeGen/CodeGenTypes.cpp','CodeGen/CGExpr.cpp','Basic/Targets/RISCV.cpp')]
 for tool,files,extra in [('llvm-mca',sorted((T/'llvm-mca').rglob('*.cpp')),''),('llvm-exegesis',[T/'llvm-exegesis/llvm-exegesis.cpp',*sorted((T/'llvm-exegesis/lib/RISCV').glob('*.cpp'))],''),('llvm-mc',list((T/'llvm-mc').glob('*.cpp')),''),('llc',list((T/'llc').glob('*.cpp')),''),('clang',[O/'clang-main.cpp',*frontend,*(S/'clang/tools/driver').glob('*.cpp')],'libclang*.a'),('ld.lld',[O/'lld-main.cpp',S/'lld/tools/lld/lld.cpp'],'liblld*.a')]:
  objs=group(files)

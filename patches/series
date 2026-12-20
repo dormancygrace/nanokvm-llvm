@@ -59,3 +59,4 @@ xtv-c-api.patch
 c906-scalar-features.patch
 xtv-funnel-shift.patch
 xtv-api-overlap.patch
+ax630c.patch
