@@ -11,7 +11,7 @@ export PATH="$X/bin:$PATH"
 S="$B/llvm-project-23.1.8.src"
 L="$S/llvm/lib/Target/RISCV"
 export X S L B
-tar -xf "$src" -C "$B" llvm-project-23.1.8.src/{llvm/LICENSE.TXT,llvm/include,llvm/lib/Target/RISCV,llvm/lib/TargetParser,llvm/lib/IR,llvm/cmake/modules,llvm/tools/llvm-mc,llvm/tools/llc,llvm/tools/llvm-objdump,llvm/tools/llvm-ar,llvm/tools/llvm-nm,llvm/tools/llvm-objcopy,llvm/tools/llvm-readobj,llvm/tools/llvm-size,llvm/tools/llvm-mca,llvm/tools/llvm-exegesis,clang/tools/driver,clang/lib/CodeGen,clang/lib/Sema,clang/lib/Basic,clang/lib/AST,lld/tools/lld}
+tar -xf "$src" -C "$B" llvm-project-23.1.8.src/{llvm/LICENSE.TXT,llvm/include,llvm/lib/Target/RISCV,llvm/lib/Target/AArch64,llvm/lib/TargetParser,llvm/lib/IR,llvm/cmake/modules,llvm/tools/llvm-mc,llvm/tools/llc,llvm/tools/llvm-objdump,llvm/tools/llvm-ar,llvm/tools/llvm-nm,llvm/tools/llvm-objcopy,llvm/tools/llvm-readobj,llvm/tools/llvm-size,llvm/tools/llvm-mca,llvm/tools/llvm-exegesis,clang/tools/driver,clang/lib/CodeGen,clang/lib/Sema,clang/lib/Basic,clang/lib/AST,lld/tools/lld}
 while read -r p;do patch -p1 --fuzz=0 -d "$S" <"$d/../patches/$p";done <"$d/../patches/series"
 cd "$B"
 mkdir -p inc/llvm/{IR,TargetParser,Config} obj tool/bin
@@ -28,6 +28,8 @@ install -D -m644 "$S/llvm/include/llvm/Passes/PassBuilder.h" inc/llvm/Passes/Pas
 echo '#include "llvm/Config/llvm-config.h"' >inc/llvm/Config/config.h
 bash "$d/irgen"
 python3 "$d/gens"
+python3 "$d/ax630c.py" "$S/llvm/lib/Target/AArch64"
+bash "$d/arm-tables"
 python3 "$d/build.py"
 ninja -j "${JOBS:-8}" tool/bin/{clang,ld.lld,llvm-objdump,llvm-ar,llvm-nm,llvm-objcopy,llvm-readobj,llvm-size,llvm-mc,llc,llvm-mca,llvm-exegesis}
 ln -s clang tool/bin/clang++
