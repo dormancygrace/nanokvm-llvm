@@ -20,7 +20,8 @@ bash build/check "$PWD/out/tool"
 bash build/package "$PWD/out" "$PWD/out/nanokvm-llvm.tar.zst"
 ```
 
-The download script checks both SHA-256 digests. The package includes Clang,
+The download script checks both SHA-256 digests. `build/check TOOL c906` or
+`build/check TOOL ax630c` checks the code for one processor only. The package includes Clang,
 LLD, llc, llvm-mc, llvm-objdump, llvm-mca, llvm-exegesis, llvm-ar, llvm-ranlib,
 llvm-nm, llvm-objcopy, llvm-strip, llvm-readobj, llvm-readelf, llvm-size and
 Clang resource headers. Linux applications still need a RISC-V sysroot and C library.
