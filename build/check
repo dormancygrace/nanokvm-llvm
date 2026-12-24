@@ -1,79 +1,96 @@
 #!/usr/bin/env bash
+# check TOOL [c906|ax630c]...: the code of the compiler in TOOL for these processors, or for both.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 tool=$(realpath "${1:?absolute path to tool directory}")
+shift
 out=$(mktemp -d)
 trap 'rm -rf -- "$out"' EXIT
 cc=$tool/bin/clang
-opts=(--target=riscv64-linux-gnu -march=rv64gc_xtheadbb_xtheadvector -mabi=lp64d -mtune=thead-c906
-      -O3 -fno-unroll-loops -ffreestanding -fno-builtin -fno-slp-vectorize -fno-vectorize
-      -mllvm -verify-machineinstrs -mllvm -riscv-c906-reuse-vl -mllvm -riscv-c906-mix)
-for n in 0 4 5;do
-  "$cc" "${opts[@]}" -mllvm -riscv-c906-group-blocks=$n -DNAME=example -S examples/chacha.c -o "$out/$n.s"
-done
-if grep -q 'th\.v' "$out/0.s"; then exit 1; fi
-for n in 4 5;do
-  for op in vmacc.vv:32 vlse.v:16 vsse.v:16;do
-    test "$(grep -Fc "th.${op%:*}" "$out/$n.s")" = "${op#*:}"
-  done
-done
-test "$(grep -Fc th.srriw "$out/5.s")" = 64
-"$cc" "${opts[@]}" -fvectorize -mllvm -riscv-c906-auto-lmul -mllvm -riscv-c906-vector-carry -DSUF=_v -c examples/loops.c -o "$out/loops.o"
-"$tool/bin/llvm-objdump" --mattr=+xtheadvector -d "$out/loops.o" >"$out/loops.asm"
-grep -q th.vred "$out/loops.asm"
-"$cc" "${opts[@]}" -DNAME=example -flto=thin -c examples/chacha.c -o "$out/test.bc"
-"$tool/bin/ld.lld" -r --lto-O3 -mllvm=-mattr=+f,+d -mllvm=-vectorize-slp=false -mllvm=-vectorize-loops=false -mllvm=-riscv-c906-group-blocks=5 -mllvm=-riscv-c906-reuse-vl -mllvm=-riscv-c906-mix -mllvm=-verify-machineinstrs "$out/test.bc" -o "$out/test.o"
-"$tool/bin/llvm-objdump" --mattr=+xtheadvector -d "$out/test.o" >"$out/test.asm"
-test "$(grep -Fc th.vsse.v "$out/test.asm")" = 16
-# Open ThinLTO bitcode with our target parser. Stock tools can succeed
-# while warning that they ignored a target feature.
+# Stock tools can succeed while warning that they ignored a target feature.
 checked() {
   local command=$1
   shift
   "$tool/bin/$command" "$@" 2>"$out/tool.err" || { cat "$out/tool.err" >&2; return 1; }
   if test -s "$out/tool.err"; then cat "$out/tool.err" >&2; return 1; fi
 }
-checked llvm-ar rc "$out/libtest.a" "$out/test.bc"
-checked llvm-ranlib "$out/libtest.a"
-checked llvm-nm "$out/libtest.a" >"$out/symbols"
-grep -qw example "$out/symbols"
-checked llvm-objcopy "$out/test.o" "$out/copy.o"
-checked llvm-strip --strip-debug "$out/copy.o"
-checked llvm-readelf -h "$out/copy.o" >"$out/header"
-grep -q RISC-V "$out/header"
-checked llvm-size "$out/copy.o"
-echo 'C906 code generation checks passed'
 
-arm=(--target=aarch64-alpine-linux-musl -mcpu=ax630c)
-checked clang "${arm[@]}" -dM -E -x c /dev/null >"$out/macros"
-grep -qx '#define __ARM_ARCH 8' "$out/macros"
-grep -qx '#define __ARM_FEATURE_CRC32 1' "$out/macros"
-grep -qx '#define __ARM_NEON 1' "$out/macros"
-if grep -E '^#define __ARM_FEATURE_(AES|SHA2|CRYPTO) ' "$out/macros"; then
-  exit 1
-fi
-cat >"$out/stream.c" <<'SRC'
+c906() {
+  local n op
+  opts=(--target=riscv64-linux-gnu -march=rv64gc_xtheadbb_xtheadvector -mabi=lp64d -mtune=thead-c906
+        -O3 -fno-unroll-loops -ffreestanding -fno-builtin -fno-slp-vectorize -fno-vectorize
+        -mllvm -verify-machineinstrs -mllvm -riscv-c906-reuse-vl -mllvm -riscv-c906-mix)
+  for n in 0 4 5;do
+    "$cc" "${opts[@]}" -mllvm -riscv-c906-group-blocks=$n -DNAME=example -S examples/chacha.c -o "$out/$n.s"
+  done
+  if grep -q 'th\.v' "$out/0.s"; then exit 1; fi
+  for n in 4 5;do
+    for op in vmacc.vv:32 vlse.v:16 vsse.v:16;do
+      test "$(grep -Fc "th.${op%:*}" "$out/$n.s")" = "${op#*:}"
+    done
+  done
+  test "$(grep -Fc th.srriw "$out/5.s")" = 64
+  "$cc" "${opts[@]}" -fvectorize -mllvm -riscv-c906-auto-lmul -mllvm -riscv-c906-vector-carry -DSUF=_v -c examples/loops.c -o "$out/loops.o"
+  "$tool/bin/llvm-objdump" --mattr=+xtheadvector -d "$out/loops.o" >"$out/loops.asm"
+  grep -q th.vred "$out/loops.asm"
+  "$cc" "${opts[@]}" -DNAME=example -flto=thin -c examples/chacha.c -o "$out/test.bc"
+  "$tool/bin/ld.lld" -r --lto-O3 -mllvm=-mattr=+f,+d -mllvm=-vectorize-slp=false -mllvm=-vectorize-loops=false -mllvm=-riscv-c906-group-blocks=5 -mllvm=-riscv-c906-reuse-vl -mllvm=-riscv-c906-mix -mllvm=-verify-machineinstrs "$out/test.bc" -o "$out/test.o"
+  "$tool/bin/llvm-objdump" --mattr=+xtheadvector -d "$out/test.o" >"$out/test.asm"
+  test "$(grep -Fc th.vsse.v "$out/test.asm")" = 16
+  # Open ThinLTO bitcode with our target parser.
+  checked llvm-ar rc "$out/libtest.a" "$out/test.bc"
+  checked llvm-ranlib "$out/libtest.a"
+  checked llvm-nm "$out/libtest.a" >"$out/symbols"
+  grep -qw example "$out/symbols"
+  checked llvm-objcopy "$out/test.o" "$out/copy.o"
+  checked llvm-strip --strip-debug "$out/copy.o"
+  checked llvm-readelf -h "$out/copy.o" >"$out/header"
+  grep -q RISC-V "$out/header"
+  checked llvm-size "$out/copy.o"
+  echo 'C906 code generation checks passed'
+}
+
+ax630c() {
+  local cpu insn
+  arm=(--target=aarch64-alpine-linux-musl -mcpu=ax630c)
+  checked clang "${arm[@]}" -dM -E -x c /dev/null >"$out/macros"
+  grep -qx '#define __ARM_ARCH 8' "$out/macros"
+  grep -qx '#define __ARM_FEATURE_CRC32 1' "$out/macros"
+  grep -qx '#define __ARM_NEON 1' "$out/macros"
+  if grep -E '^#define __ARM_FEATURE_(AES|SHA2|CRYPTO) ' "$out/macros"; then
+    exit 1
+  fi
+  cat >"$out/stream.c" <<'SRC'
 void extract(unsigned char *restrict dst, const unsigned char *restrict src,
              unsigned long n) {
   for (unsigned long i = 0; i < n; ++i)
     dst[i] = src[2*i];
 }
 SRC
-checked clang "${arm[@]}" -O3 -S "$out/stream.c" -o "$out/stream.s"
-grep -Eq 'ld2[[:space:]].*\.8b' "$out/stream.s"
-for cpu in ax630c cortex-a53; do
-  echo 'add v0.16b, v0.16b, v1.16b' |
-    checked llvm-mca -mtriple=aarch64 -mcpu="$cpu" -iterations=1000 >"$out/$cpu"
+  checked clang "${arm[@]}" -O3 -S "$out/stream.c" -o "$out/stream.s"
+  grep -Eq 'ld2[[:space:]].*\.8b' "$out/stream.s"
+  for cpu in ax630c cortex-a53; do
+    echo 'add v0.16b, v0.16b, v1.16b' |
+      checked llvm-mca -mtriple=aarch64 -mcpu="$cpu" -iterations=1000 >"$out/$cpu"
+  done
+  grep -Eq '^Total Cycles: +200[0-9]$' "$out/ax630c"
+  grep -Eq '^Total Cycles: +600[0-9]$' "$out/cortex-a53"
+  # Independent D-register adds pair, while a Q-register add takes both slots.
+  for insn in 'add v0.8b, v0.8b, v1.8b' 'add v0.8b, v1.8b, v2.8b' 'add v0.16b, v1.16b, v2.16b'; do
+    echo "$insn" | checked llvm-mca -mtriple=aarch64 -mcpu=ax630c -iterations=1000 >"$out/adds"
+    grep '^Total Cycles:' "$out/adds" >>"$out/add-cycles"
+  done
+  awk 'NR == 1 { ok = $3 >= 2000 && $3 < 2010 }
+       NR == 2 { ok = ok && $3 >= 500 && $3 < 510 }
+       NR == 3 { ok = ok && $3 >= 1000 && $3 < 1010 }
+       END { exit !(ok && NR == 3) }' "$out/add-cycles"
+  echo 'AX630C code generation and schedule checks passed'
+}
+
+[[ $# != 0 ]] || set -- c906 ax630c
+for chip in "$@"; do
+  case $chip in
+    c906|ax630c) "$chip" ;;
+    *) echo "Unknown processor: $chip" >&2; exit 2 ;;
+  esac
 done
-grep -Eq '^Total Cycles: +200[0-9]$' "$out/ax630c"
-grep -Eq '^Total Cycles: +600[0-9]$' "$out/cortex-a53"
-# Independent D-register adds pair, while a Q-register add takes both slots.
-for insn in 'add v0.8b, v0.8b, v1.8b' 'add v0.8b, v1.8b, v2.8b' 'add v0.16b, v1.16b, v2.16b'; do
-  echo "$insn" | checked llvm-mca -mtriple=aarch64 -mcpu=ax630c -iterations=1000 >"$out/adds"
-  grep '^Total Cycles:' "$out/adds" >>"$out/add-cycles"
-done
-awk 'NR == 1 { ok = $3 >= 2000 && $3 < 2010 }
-     NR == 2 { ok = ok && $3 >= 500 && $3 < 510 }
-     NR == 3 { ok = ok && $3 >= 1000 && $3 < 1010 }
-     END { exit !(ok && NR == 3) }' "$out/add-cycles"
-echo 'AX630C code generation and schedule checks passed'
