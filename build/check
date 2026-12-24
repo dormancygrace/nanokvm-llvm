@@ -78,8 +78,8 @@ SRC
   # Independent D-register adds pair, while a Q-register add takes both slots.
   for insn in 'add v0.8b, v0.8b, v1.8b' 'add v0.8b, v1.8b, v2.8b' 'add v0.16b, v1.16b, v2.16b'; do
     echo "$insn" | checked llvm-mca -mtriple=aarch64 -mcpu=ax630c -iterations=1000 >"$out/adds"
-    grep '^Total Cycles:' "$out/adds" >>"$out/add-cycles"
-  done
+    grep '^Total Cycles:' "$out/adds"
+  done >"$out/add-cycles"
   awk 'NR == 1 { ok = $3 >= 2000 && $3 < 2010 }
        NR == 2 { ok = ok && $3 >= 500 && $3 < 510 }
        NR == 3 { ok = ok && $3 >= 1000 && $3 < 1010 }
