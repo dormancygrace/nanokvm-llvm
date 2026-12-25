@@ -542,8 +542,18 @@ for the two Cortex-A53 r0p4 cores on the Pro. The board lacks AES, PMULL
 and SHA instructions. An explicit `-march` can override the ISA selection.
 Use `-mtune=ax630c` alone only when selecting the ISA separately.
 
-The model inherits the pinned A53 schedule with overrides for measured
-integer and NEON operations. It distinguishes accumulator and source
-dependencies for MLA and FMLA. The vectorizer favors eight lanes for an
+The costs in the model were measured on the chip: how often each kind of
+instruction can issue, alone and beside another one, and how long each kind
+of reader waits for each kind of result. The NEON unit is two halves of 64
+bits, so two operations with 64-bit results issue together. A load of 128
+bits takes two cycles. The adders and the logic read their operands a cycle
+later than the shifts and the permutations.
+
+The model leaves two things out. A 64-bit operation cannot issue beside a
+128-bit one, and a multiply-accumulate gets its accumulator early from the
+instruction directly before it. LLVM's scheduler made slower code when told
+the first, and has no rule for the second.
+
+The vectorizer favors eight lanes for an
 unmasked load of even bytes from a two-way interleave. Short loops can
 regress. Stock Cortex-A53 scheduling remains available for comparison.

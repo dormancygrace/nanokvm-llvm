@@ -51,7 +51,7 @@ c906() {
 }
 
 ax630c() {
-  local cpu insn
+  local cycles insns
   arm=(--target=aarch64-alpine-linux-musl -mcpu=ax630c)
   checked clang "${arm[@]}" -dM -E -x c /dev/null >"$out/macros"
   grep -qx '#define __ARM_ARCH 8' "$out/macros"
@@ -69,21 +69,40 @@ void extract(unsigned char *restrict dst, const unsigned char *restrict src,
 SRC
   checked clang "${arm[@]}" -O3 -S "$out/stream.c" -o "$out/stream.s"
   grep -Eq 'ld2[[:space:]].*\.8b' "$out/stream.s"
-  for cpu in ax630c cortex-a53; do
-    echo 'add v0.16b, v0.16b, v1.16b' |
-      checked llvm-mca -mtriple=aarch64 -mcpu="$cpu" -iterations=1000 >"$out/$cpu"
-  done
-  grep -Eq '^Total Cycles: +200[0-9]$' "$out/ax630c"
-  grep -Eq '^Total Cycles: +600[0-9]$' "$out/cortex-a53"
-  # Independent D-register adds pair, while a Q-register add takes both slots.
-  for insn in 'add v0.8b, v0.8b, v1.8b' 'add v0.8b, v1.8b, v2.8b' 'add v0.16b, v1.16b, v2.16b'; do
-    echo "$insn" | checked llvm-mca -mtriple=aarch64 -mcpu=ax630c -iterations=1000 >"$out/adds"
-    grep '^Total Cycles:' "$out/adds"
-  done >"$out/add-cycles"
-  awk 'NR == 1 { ok = $3 >= 2000 && $3 < 2010 }
-       NR == 2 { ok = ok && $3 >= 500 && $3 < 510 }
-       NR == 3 { ok = ok && $3 >= 1000 && $3 < 1010 }
-       END { exit !(ok && NR == 3) }' "$out/add-cycles"
+  # Cycles of a loop of these instructions, as measured on the chip.
+  while read -r cycles insns; do
+    tr ';' '\n' <<<"$insns" | checked llvm-mca -mtriple=aarch64 -mcpu=ax630c -iterations=1000 >"$out/mca"
+    awk -v want="$cycles" -v insns="$insns" '
+      /^Total Cycles:/ { got = $3 / 1000 }
+      END { if (got < want - 0.02 || got > want + 0.02) { print insns ": " got " cycles, not " want; exit 1 } }' "$out/mca"
+  done <<'COSTS'
+0.5 add v0.8b, v1.8b, v2.8b
+1 add v0.16b, v1.16b, v2.16b
+2 add v0.16b, v0.16b, v1.16b
+1 eor v0.16b, v0.16b, v1.16b
+4 mul v0.8h, v0.8h, v1.8h
+1 mul v0.8h, v1.8h, v2.h[1]
+4 mla v0.8h, v0.8h, v2.8h
+4 fmla v0.4s, v1.4s, v2.4s
+8 fmla v0.4s, v0.4s, v2.4s
+2 uaba v0.16b, v1.16b, v2.16b
+0.5 xtn v0.8b, v1.8h
+1 ushll v0.8h, v1.8b, #0
+3 tbl v0.16b, {v1.16b, v2.16b, v3.16b}, v4.16b
+2 ldr q0, [x1]
+1 ldr d0, [x1]
+9 ld4 {v0.16b-v3.16b}, [x1]
+5 st4 {v0.16b-v3.16b}, [x1]
+1 add v0.16b, v1.16b, v2.16b; add x3, x4, x5
+1 mul v0.4h, v1.4h, v2.4h; ushr v3.2s, v4.2s, #3
+3 mul v0.8h, v1.8h, v2.8h; ldr q3, [x1]
+4 add v0.8h, v0.8h, v1.8h; shl v0.8h, v0.8h, #1
+6 uaddw v0.8h, v0.8h, v1.8b; sqxtun v0.8b, v0.8h
+COSTS
+  # The model is this chip's alone.
+  echo 'add v0.16b, v0.16b, v1.16b' |
+    checked llvm-mca -mtriple=aarch64 -mcpu=cortex-a53 -iterations=1000 >"$out/mca"
+  grep -Eq '^Total Cycles: +600[0-9]$' "$out/mca"
   echo 'AX630C code generation and schedule checks passed'
 }
 
